@@ -1,0 +1,40 @@
+using System;
+using System.Linq;
+using System.Windows;
+
+namespace LarpLauncher;
+
+public partial class App : Application
+{
+    /// <summary>
+    /// `LarpLauncher.exe --start` starts the game with the settings file as it is, without the window, and
+    /// returns (the game does not depend on the launcher). Exit code 1 when something a start needs is missing.
+    /// </summary>
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        if (e.Args.Any(a => a == "--start"))
+        {
+            var config = Config.Load();
+            Log.Dir = config.LogDir;
+            Game.Dir = config.LarpDir;
+            var missing = Checks.Run(config).Where(c => c.Needed && !c.Ok).ToList();
+            if (missing.Count > 0)
+            {
+                Log.Line("--start: missing " + string.Join(", ", missing.Select(c => c.Detail)));
+                Shutdown(1);
+                return;
+            }
+            if (Game.Running().Length > 0)
+            {
+                Log.Line("--start: larp already runs");
+                Shutdown(2);
+                return;
+            }
+            try { Game.Start(config); Shutdown(0); }
+            catch (Exception ex) { Log.Line($"--start failed: {ex}"); Shutdown(3); }
+            return;
+        }
+        base.OnStartup(e);
+        new MainWindow().Show();
+    }
+}

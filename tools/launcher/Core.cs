@@ -1,0 +1,404 @@
+// What the launcher does, apart from its window: its configuration, larp's settings file, the checks
+// before a start, the start itself and the end of a game, and the pads it sees.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+
+namespace LarpLauncher;
+
+/// <summary>The launcher's own options, in launcher.json beside it.</summary>
+public sealed class Config
+{
+    /// <summary>The folder of larp.exe, with fsr\, nvngx_dlss.dll, SDL3.dll and shader-replace\.</summary>
+    public string LarpDir { get; set; } = @"E:\larp\jeu\larp";
+    public string GameDir { get; set; } = @"F:\GTA VI\GTA 6";
+    public string DataDir { get; set; } = @"E:\larp\data";
+    public string CacheDir { get; set; } = @"E:\larp\cache";
+    public string LogDir { get; set; } = @"E:\larp\runs\jeu";
+    public string Console { get; set; } = "series-s";
+    /// <summary>sdl: every pad SDL3 knows (Xbox, PlayStation, Switch Pro); xinput: Xbox pads only.</summary>
+    public string Pads { get; set; } = "sdl";
+    public bool PerfPanel { get; set; } = false;
+    /// <summary>Close the launcher once the game runs.</summary>
+    public bool CloseOnStart { get; set; } = false;
+
+    public string LarpExe => Path.Combine(LarpDir, "larp.exe");
+    public string GameExe => Path.Combine(GameDir, "game_scarlett_master.exe");
+    public string SettingsFile => Path.Combine(DataDir, "7952987A", "settings.ini");
+
+    static string FilePath => Path.Combine(AppContext.BaseDirectory, "launcher.json");
+    static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
+
+    public static Config Load()
+    {
+        try
+        {
+            if (File.Exists(FilePath))
+                return JsonSerializer.Deserialize<Config>(File.ReadAllText(FilePath)) ?? new Config();
+        }
+        catch (Exception e)
+        {
+            Log.Line($"launcher.json not read ({e.Message}): defaults used");
+        }
+        return new Config();
+    }
+
+    public void Save()
+    {
+        try { File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json)); }
+        catch (Exception e) { Log.Line($"launcher.json not written: {e.Message}"); }
+    }
+}
+
+/// <summary>The launcher's log, launcher.log in the log folder.</summary>
+public static class Log
+{
+    public static string Dir = @"E:\larp\runs\jeu";
+
+    public static void Line(string text)
+    {
+        try
+        {
+            Directory.CreateDirectory(Dir);
+            File.AppendAllText(Path.Combine(Dir, "launcher.log"), $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {text}\n");
+        }
+        catch { }
+    }
+}
+
+/// <summary>
+/// larp's settings file, kept as its lines: a value set replaces its one `key = value` line (the last one
+/// of that key, as larp reads it) and every comment stays; a key not in the file goes after the last entry
+/// of [picture], as larp's own menu puts it.
+/// </summary>
+public sealed class Ini
+{
+    readonly string path;
+    readonly List<string> lines;
+    readonly string newline;
+
+    Ini(string path, string text)
+    {
+        this.path = path;
+        newline = text.Contains("\r\n") ? "\r\n" : "\n";
+        lines = text.Replace("\r\n", "\n").Split('\n').ToList();
+        if (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
+    }
+
+    public static Ini Open(string path) => new(path, File.Exists(path) ? File.ReadAllText(path) : "[picture]\n");
+
+    static (string key, string value)? Entry(string line)
+    {
+        var t = line.Trim();
+        if (t.Length == 0 || t[0] == ';' || t[0] == '#' || t[0] == '[') return null;
+        var eq = t.IndexOf('=');
+        if (eq < 0) return null;
+        var value = t[(eq + 1)..];
+        var cut = value.IndexOfAny(new[] { ';', '#' });
+        if (cut >= 0) value = value[..cut];
+        return (t[..eq].Trim(), value.Trim());
+    }
+
+    public string Get(string key)
+    {
+        for (int i = lines.Count - 1; i >= 0; i--)
+            if (Entry(lines[i]) is { } e && e.key == key) return e.value;
+        return "default";
+    }
+
+    public void Set(string key, string value)
+    {
+        var line = $"{key} = {value}";
+        for (int i = lines.Count - 1; i >= 0; i--)
+            if (Entry(lines[i]) is { } e && e.key == key) { lines[i] = line; return; }
+        int start = lines.FindIndex(l => l.Trim() == "[picture]");
+        if (start < 0) { lines.Add(""); lines.Add("[picture]"); lines.Add(line); return; }
+        int end = lines.FindIndex(start + 1, l => l.TrimStart().StartsWith('['));
+        if (end < 0) end = lines.Count;
+        int after = start;
+        for (int i = end - 1; i > start; i--)
+            if (Entry(lines[i]) is not null) { after = i; break; }
+        lines.Insert(after + 1, line);
+    }
+
+    public void Save()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var text = string.Join(newline, lines) + newline;
+        var tmp = path + ".new";
+        File.WriteAllText(tmp, text, new UTF8Encoding(false));
+        File.Move(tmp, path, true);
+    }
+}
+
+/// <summary>One thing a start needs, and whether it is there.</summary>
+public sealed record Check(string Name, bool Ok, string Detail, bool Needed);
+
+public static class Checks
+{
+    public static List<Check> Run(Config c)
+    {
+        var fsr = Path.Combine(c.LarpDir, "fsr", "amd_fidelityfx_loader_dx12.dll");
+        var sdl = Path.Combine(c.LarpDir, "SDL3.dll");
+        var dlss = Path.Combine(c.LarpDir, "nvngx_dlss.dll");
+        var replace = Path.Combine(c.LarpDir, "shader-replace");
+        return new()
+        {
+            new("larp", File.Exists(c.LarpExe), c.LarpExe, true),
+            new("Jeu", File.Exists(c.GameExe), c.GameExe, true),
+            new("Shaders corrigés", Directory.Exists(replace), replace, true),
+            new("FSR (frame gen)", File.Exists(fsr), fsr, false),
+            new("DLSS", File.Exists(dlss), dlss, false),
+            new("SDL3 (manettes)", File.Exists(sdl), sdl, false),
+        };
+    }
+}
+
+/// <summary>Starts larp and finds it, and ends it the way its window expects.</summary>
+public static class Game
+{
+    /// <summary>The play folder, whose larp.exe counts as the game (other larp builds and tools do not).</summary>
+    public static string Dir = "";
+
+    public static Process[] Running() => Process.GetProcessesByName("larp").Where(p =>
+    {
+        try { return Dir.Length == 0 || (p.MainModule?.FileName ?? "").StartsWith(Dir, StringComparison.OrdinalIgnoreCase); }
+        catch { return false; }
+    }).ToArray();
+
+    /// <summary>
+    /// Starts larp through cmd, which writes its output to the log files: the game does not depend on the
+    /// launcher, which may close while it runs. Returns the log file of the run.
+    /// </summary>
+    public static string Start(Config c)
+    {
+        Directory.CreateDirectory(c.LogDir);
+        Directory.CreateDirectory(c.CacheDir);
+        Prune(c.LogDir);
+        var stamp = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
+        var log = Path.Combine(c.LogDir, $"jeu_{stamp}.log");
+        var err = Path.Combine(c.LogDir, $"jeu_{stamp}.err");
+
+        var cmd = Environment.GetEnvironmentVariable("ComSpec") ?? @"C:\Windows\System32\cmd.exe";
+        var line = $"\"\"{c.LarpExe}\" run \"{c.GameExe}\" --execute --console {c.Console} 1>\"{log}\" 2>\"{err}\"\"";
+        var psi = new ProcessStartInfo(cmd, "/d /s /c " + line)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = c.LarpDir,
+        };
+        foreach (var key in psi.Environment.Keys.Where(k => k.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)).ToList())
+            psi.Environment.Remove(key);
+        psi.Environment["LARP_GAME_DIR"] = c.GameDir;
+        psi.Environment["LARP_CACHE_DIR"] = c.CacheDir;
+        psi.Environment["LARP_DATA_DIR"] = c.DataDir;
+        psi.Environment["LARP_LOG"] = "info";
+        // xinput: SDL3 looked for in a folder without it, so larp reads Xbox pads through XInput.
+        if (c.Pads == "xinput") psi.Environment["LARP_SDL_PATH"] = Path.Combine(c.LarpDir, "sans-sdl");
+        if (c.PerfPanel) psi.Environment["LARP_PERF_OVERLAY"] = "1";
+
+        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}; pads {c.Pads}; perf panel {c.PerfPanel}; log {err}");
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException("cmd ne démarre pas");
+        return err;
+    }
+
+    /// <summary>Keeps the last runs' logs.</summary>
+    static void Prune(string dir)
+    {
+        try
+        {
+            foreach (var f in new DirectoryInfo(dir).GetFiles("jeu_*.*").OrderByDescending(f => f.LastWriteTimeUtc).Skip(12))
+                f.Delete();
+        }
+        catch { }
+    }
+
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr h, uint m, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+
+    static List<IntPtr> Windows(int pid)
+    {
+        var found = new List<IntPtr>();
+        EnumWindows((h, _) =>
+        {
+            GetWindowThreadProcessId(h, out var owner);
+            if (owner == pid)
+            {
+                var s = new StringBuilder(256);
+                GetWindowTextW(h, s, 256);
+                if (s.ToString().Contains("larp")) found.Add(h);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    /// <summary>
+    /// Asks larp to end as its window procedure expects (WM_SYSCOMMAND SC_CLOSE to the title's window), so
+    /// its pipeline cache and creation list are written on the way out. Never killed.
+    /// </summary>
+    public static int Close()
+    {
+        int asked = 0;
+        foreach (var p in Running())
+            foreach (var h in Windows(p.Id))
+            {
+                PostMessageW(h, 0x0112, (IntPtr)0xF060, IntPtr.Zero);
+                asked++;
+            }
+        Log.Line($"close: SC_CLOSE to {asked} window(s)");
+        return asked;
+    }
+
+    public static void Show()
+    {
+        foreach (var p in Running())
+            foreach (var h in Windows(p.Id))
+            {
+                if (IsIconic(h)) ShowWindow(h, 9);
+                SetForegroundWindow(h);
+                return;
+            }
+    }
+}
+
+/// <summary>
+/// The pads the game will see: SDL3's list (Xbox, PlayStation, Switch Pro) on a thread of its own, or
+/// XInput's slots. SDL is shut down before the game starts, so the two never hold a pad at once.
+/// </summary>
+public sealed class Pads : IDisposable
+{
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate byte SetHintFn([MarshalAs(UnmanagedType.LPUTF8Str)] string n, [MarshalAs(UnmanagedType.LPUTF8Str)] string v);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate byte InitFn(uint flags);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void VoidFn();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate IntPtr GetGamepadsFn(out int count);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate IntPtr NameForIdFn(uint id);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate void FreeFn(IntPtr p);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate IntPtr ErrorFn();
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)] delegate int VersionFn();
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct XState { public uint Packet; public ushort Buttons; public byte LT, RT; public short LX, LY, RX, RY; }
+    [DllImport("xinput1_4.dll")] static extern uint XInputGetState(uint slot, out XState state);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Msg { public IntPtr Hwnd; public uint Message; public IntPtr W, L; public uint Time; public int X, Y; }
+    [DllImport("user32.dll")] static extern bool PeekMessageW(out Msg m, IntPtr h, uint min, uint max, uint remove);
+    [DllImport("user32.dll")] static extern bool TranslateMessage(ref Msg m);
+    [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref Msg m);
+
+    readonly string mode;
+    readonly string sdlPath;
+    readonly Thread thread;
+    volatile bool stop;
+    readonly object gate = new();
+    List<string> names = new();
+    string note = "";
+
+    /// <summary>The pads seen, and a note (the source, or why it has none).</summary>
+    public (List<string> names, string note) Now { get { lock (gate) return (names.ToList(), note); } }
+
+    public Pads(string mode, string larpDir)
+    {
+        this.mode = mode;
+        sdlPath = Path.Combine(larpDir, "SDL3.dll");
+        thread = new Thread(Run) { IsBackground = true, Name = "pads" };
+        thread.Start();
+    }
+
+    void Publish(List<string> n, string why) { lock (gate) { names = n; note = why; } }
+
+    void Run()
+    {
+        if (mode == "sdl" && File.Exists(sdlPath) && RunSdl()) return;
+        if (mode == "sdl" && !File.Exists(sdlPath)) Publish(new(), "SDL3.dll absent : Xbox seulement");
+        while (!stop)
+        {
+            var found = new List<string>();
+            for (uint i = 0; i < 4; i++)
+                if (XInputGetState(i, out _) == 0) found.Add($"Manette Xbox (XInput {i + 1})");
+            Publish(found, "XInput");
+            for (int i = 0; i < 10 && !stop; i++) Thread.Sleep(100);
+        }
+    }
+
+    T Fn<T>(IntPtr lib, string name) where T : Delegate =>
+        Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(lib, name));
+
+    bool RunSdl()
+    {
+        IntPtr lib;
+        try { lib = NativeLibrary.Load(sdlPath); }
+        catch (Exception e) { Publish(new(), $"SDL3 ne se charge pas ({e.Message})"); return false; }
+        try
+        {
+            var setHint = Fn<SetHintFn>(lib, "SDL_SetHint");
+            var init = Fn<InitFn>(lib, "SDL_Init");
+            var quit = Fn<VoidFn>(lib, "SDL_Quit");
+            var update = Fn<VoidFn>(lib, "SDL_UpdateGamepads");
+            var list = Fn<GetGamepadsFn>(lib, "SDL_GetGamepads");
+            var name = Fn<NameForIdFn>(lib, "SDL_GetGamepadNameForID");
+            var free = Fn<FreeFn>(lib, "SDL_free");
+            var error = Fn<ErrorFn>(lib, "SDL_GetError");
+            var version = Fn<VersionFn>(lib, "SDL_GetVersion")();
+            setHint("SDL_TIMER_RESOLUTION", "0");
+            setHint("SDL_NO_SIGNAL_HANDLERS", "1");
+            setHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
+            if (init(0x2000) == 0)
+            {
+                Publish(new(), $"SDL3 ne démarre pas ({Marshal.PtrToStringUTF8(error())})");
+                return false;
+            }
+            var src = $"SDL {version / 1000000}.{version / 1000 % 1000}.{version % 1000}";
+            var next = DateTime.MinValue;
+            while (!stop)
+            {
+                while (PeekMessageW(out var m, IntPtr.Zero, 0, 0, 1)) { TranslateMessage(ref m); DispatchMessageW(ref m); }
+                update();
+                if (DateTime.UtcNow >= next)
+                {
+                    next = DateTime.UtcNow.AddMilliseconds(500);
+                    var found = new List<string>();
+                    var ids = list(out var count);
+                    if (ids != IntPtr.Zero)
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            var id = (uint)Marshal.ReadInt32(ids, i * 4);
+                            found.Add(Marshal.PtrToStringUTF8(name(id)) ?? "Manette");
+                        }
+                        free(ids);
+                    }
+                    Publish(found, src);
+                }
+                Thread.Sleep(30);
+            }
+            quit();
+            return true;
+        }
+        catch (Exception e)
+        {
+            Publish(new(), $"SDL3 : {e.Message}");
+            return false;
+        }
+    }
+
+    /// <summary>Stops the thread and SDL with it, before the game takes the pads.</summary>
+    public void Dispose()
+    {
+        stop = true;
+        thread.Join(3000);
+    }
+}
