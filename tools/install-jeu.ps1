@@ -31,6 +31,7 @@ dotnet publish $launcher -c Release -r win-x64 --self-contained false -p:Publish
 if ($LASTEXITCODE) { throw "dotnet publish: $LASTEXITCODE" }
 Remove-Item (Join-Path $Jeu '*.pdb') -ErrorAction SilentlyContinue
 
-$commit = git -C $Src log -1 --format='%h %ci %s'
-"larp $commit`ninstalled $(Get-Date -Format 'yyyy-MM-dd HH:mm')" | Set-Content -Encoding utf8 (Join-Path $Jeu 'VERSION.txt')
+$built = (Get-Item (Join-Path $Target 'larp.exe')).LastWriteTime.ToString('yyyy-MM-dd HH:mm')
+$branch = git -C $Src branch --show-current
+"larp.exe from $Target, built $built (source tree on $branch)`ninstalled $(Get-Date -Format 'yyyy-MM-dd HH:mm')" | Set-Content -Encoding utf8 (Join-Path $Jeu 'VERSION.txt')
 Get-ChildItem $Jeu, $larp | Select-Object FullName, Length | Format-Table -AutoSize | Out-String -Width 200
