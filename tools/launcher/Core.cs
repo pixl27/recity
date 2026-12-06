@@ -137,6 +137,47 @@ public sealed class Ini
     }
 }
 
+/// <summary>
+/// The launcher's choices, as larp's settings file names them: read with larp's own defaults (and 1080p for
+/// the title's 4K), written back as `key = value` lines. The Play button and `--start` both go through it.
+/// </summary>
+public sealed class Choices
+{
+    public string Fps = "default", Fg = "off", Reflex = "on", Res = "1920x1080", Upscaler = "dlss", Mode = "performance";
+    public bool Vsync;
+
+    public static Choices Read(Ini ini)
+    {
+        string V(string key, string fallback) { var v = ini.Get(key); return v == "default" ? fallback : v; }
+        return new Choices
+        {
+            Fps = ini.Get("frame_rate"),
+            Fg = V("frame_generation", "off") == "off" ? "off" : "fsr",
+            Vsync = V("vsync", "off") == "on",
+            Reflex = V("reflex", "on"),
+            // The title's own output is 4K; every measured run here was at the screen's 1080p.
+            Res = V("resolution", "1920x1080"),
+            Upscaler = V("upscaler", "dlss"),
+            Mode = V("upscaler_mode", "performance"),
+        };
+    }
+
+    public void Write(string settingsFile)
+    {
+        var ini = Ini.Open(settingsFile);
+        ini.Set("frame_rate", Fps);
+        ini.Set("frame_generation", Fg == "off" || Upscaler == "off" ? "off" : "2x");
+        if (Fg != "off") ini.Set("frame_generator", "fsr");
+        ini.Set("vsync", Vsync ? "on" : "off");
+        ini.Set("reflex", Reflex);
+        ini.Set("resolution", Res);
+        ini.Set("upscaler", Upscaler);
+        ini.Set("upscaler_mode", Mode);
+        ini.Save();
+        Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}, vsync {Vsync}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}");
+    }
+}
+
 /// <summary>One thing a start needs, and whether it is there.</summary>
 public sealed record Check(string Name, bool Ok, string Detail, bool Needed);
 
@@ -153,6 +194,7 @@ public static class Checks
             new("larp", File.Exists(c.LarpExe), c.LarpExe, true),
             new("Jeu", File.Exists(c.GameExe), c.GameExe, true),
             new("Shaders corrigés", Directory.Exists(replace), replace, true),
+            new("Runtime D3D12", File.Exists(Path.Combine(c.LarpDir, "D3D12", "D3D12Core.dll")), Path.Combine(c.LarpDir, "D3D12"), true),
             new("FSR (frame gen)", File.Exists(fsr), fsr, false),
             new("DLSS", File.Exists(dlss), dlss, false),
             new("SDL3 (manettes)", File.Exists(sdl), sdl, false),

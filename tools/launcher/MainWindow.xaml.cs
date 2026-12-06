@@ -22,8 +22,7 @@ public partial class MainWindow : Window
     string lastLog = "";
 
     // The choices, as larp's settings file names them.
-    string fps = "default", fg = "off", reflex = "on", res = "default", upscaler = "dlss", mode = "performance";
-    bool vsync;
+    Choices c = new();
     readonly List<RadioButton> fgButtons = new();
 
     sealed record CheckRow(string Text, Brush Dot, string Detail);
@@ -42,34 +41,9 @@ public partial class MainWindow : Window
         Closed += (_, _) => { pads?.Dispose(); config.Save(); };
     }
 
-    /// <summary>The settings file's values, its defaults as larp takes them.</summary>
-    void Read()
-    {
-        string V(string key, string fallback) { var v = ini.Get(key); return v == "default" ? fallback : v; }
-        fps = ini.Get("frame_rate");
-        fg = V("frame_generation", "off") == "off" ? "off" : "fsr";
-        vsync = V("vsync", "off") == "on";
-        reflex = V("reflex", "on");
-        // The title's own output is 4K; every measured run here was at the screen's 1080p.
-        res = V("resolution", "1920x1080");
-        upscaler = V("upscaler", "dlss");
-        mode = V("upscaler_mode", "performance");
-    }
+    void Read() => c = Choices.Read(ini);
 
-    void Write()
-    {
-        ini = Ini.Open(config.SettingsFile);
-        ini.Set("frame_rate", fps);
-        ini.Set("frame_generation", fg == "off" || upscaler == "off" ? "off" : "2x");
-        if (fg != "off") ini.Set("frame_generator", "fsr");
-        ini.Set("vsync", vsync ? "on" : "off");
-        ini.Set("reflex", reflex);
-        ini.Set("resolution", res);
-        ini.Set("upscaler", upscaler);
-        ini.Set("upscaler_mode", mode);
-        ini.Save();
-        Log.Line($"settings.ini: frame_rate {fps}, frame generation {fg}, vsync {vsync}, reflex {reflex}, resolution {res}, upscaler {upscaler} {mode}");
-    }
+    void Write() => c.Write(config.SettingsFile);
 
     // ---- building the rows ----
 
@@ -126,23 +100,23 @@ public partial class MainWindow : Window
     void Build()
     {
         Row(RowFps, "Limite d'images", "Ce que le jeu vise. 30 se tient ici (mesuré), 60 non.",
-            Seg(fps, v => fps = v, null, ("30", "30", true, ""), ("40", "40", true, ""), ("60", "60", true, ""), ("default", "Jeu", true, "La valeur du jeu")));
+            Seg(c.Fps, v => c.Fps = v, null, ("30", "30", true, ""), ("40", "40", true, ""), ("60", "60", true, ""), ("default", "Jeu", true, "La valeur du jeu")));
         Row(RowFg, "Génération d'images", "Une image créée entre deux du jeu : 30 → 60 affichées.",
-            Seg(fg, v => fg = v, fgButtons,
+            Seg(c.Fg, v => c.Fg = v, fgButtons,
                 ("off", "Off", true, ""),
                 ("fsr", "FSR 2x", true, "AMD FSR frame generation : marche sur la RTX 3060 Ti (mesuré : 60 images/s pour 30 du jeu)"),
                 ("dlss", "DLSS", false, "DLSS Frame Generation : refusée par la RTX 3060 Ti (le pilote répond 0xBAD0000B ; il faut une RTX 40 ou plus)")));
         Row(RowVsync, "VSync", "Ton écran est en 100 Hz : avec VSync, 30 fps deviennent 25 (mesuré). Coupé, l'image peut déchirer.",
-            Switch(vsync, v => vsync = v));
+            Switch(c.Vsync, v => c.Vsync = v));
         Row(RowReflex, "NVIDIA Reflex", "Moins de latence à la manette. Boost garde la carte à fond.",
-            Seg(reflex, v => reflex = v, null, ("off", "Off", true, ""), ("on", "On", true, ""), ("boost", "Boost", true, "")));
+            Seg(c.Reflex, v => c.Reflex = v, null, ("off", "Off", true, ""), ("on", "On", true, ""), ("boost", "Boost", true, "")));
 
         Row(RowRes, "Résolution", "Taille de sortie ; prise en compte au prochain démarrage.",
-            Seg(res, v => res = v, null, ("1280x720", "720p", true, ""), ("1920x1080", "1080p", true, "Celle de ton écran"), ("2560x1440", "1440p", true, ""), ("default", "Jeu", true, "La valeur du jeu (4K)")));
+            Seg(c.Res, v => c.Res = v, null, ("1280x720", "720p", true, ""), ("1920x1080", "1080p", true, "Celle de ton écran"), ("2560x1440", "1440p", true, ""), ("default", "Jeu", true, "La valeur du jeu (4K)")));
         Row(RowUpscaler, "Upscaler", "DLSS ou FSR remplace l'upscaler du jeu. La génération d'images en a besoin.",
-            Seg(upscaler, v => { upscaler = v; FgEnabled(); }, null, ("dlss", "DLSS", true, ""), ("fsr", "FSR", true, ""), ("off", "Jeu", true, "L'upscaler du jeu (2/3 de la taille)")));
+            Seg(c.Upscaler, v => { c.Upscaler = v; FgEnabled(); }, null, ("dlss", "DLSS", true, ""), ("fsr", "FSR", true, ""), ("off", "Jeu", true, "L'upscaler du jeu (2/3 de la taille)")));
         Row(RowMode, "Qualité de l'upscaler", "Taille de rendu : Performance = la moitié de chaque côté.",
-            Seg(mode, v => mode = v, null, ("quality", "Qualité", true, ""), ("balanced", "Équilibré", true, ""), ("performance", "Performance", true, ""), ("ultra performance", "Ultra perf", true, "")));
+            Seg(c.Mode, v => c.Mode = v, null, ("quality", "Qualité", true, ""), ("balanced", "Équilibré", true, ""), ("performance", "Performance", true, ""), ("ultra performance", "Ultra perf", true, "")));
 
         Row(RowPads, "Manettes lues", "Toutes passe par SDL3 : Xbox, PlayStation et Switch Pro.",
             Seg(config.Pads, v => { config.Pads = v; config.Save(); RestartPads(); }, null,
@@ -162,8 +136,8 @@ public partial class MainWindow : Window
     void FgEnabled()
     {
         foreach (var b in fgButtons)
-            if ((string)b.Tag == "fsr") b.IsEnabled = upscaler != "off";
-        if (upscaler == "off" && fg != "off")
+            if ((string)b.Tag == "fsr") b.IsEnabled = c.Upscaler != "off";
+        if (c.Upscaler == "off" && c.Fg != "off")
             fgButtons.First(b => (string)b.Tag == "off").IsChecked = true;
     }
 
@@ -183,10 +157,10 @@ public partial class MainWindow : Window
                 Child = new TextBlock { Text = text, FontSize = 12 },
             });
         }
-        Chip(fps == "default" ? "FPS du jeu" : $"{fps} FPS");
-        Chip(fg == "fsr" && upscaler != "off" ? "FSR FG 2x" : "Sans FG");
-        Chip(vsync ? "VSync" : "Sans VSync");
-        Chip((res == "default" ? "Résolution du jeu" : res.Replace("x", "×")) + (upscaler == "off" ? "" : $" · {upscaler.ToUpperInvariant()}"));
+        Chip(c.Fps == "default" ? "FPS du jeu" : $"{c.Fps} FPS");
+        Chip(c.Fg == "fsr" && c.Upscaler != "off" ? "FSR FG 2x" : "Sans FG");
+        Chip(c.Vsync ? "VSync" : "Sans VSync");
+        Chip((c.Res == "default" ? "Résolution du jeu" : c.Res.Replace("x", "×")) + (c.Upscaler == "off" ? "" : $" · {c.Upscaler.ToUpperInvariant()}"));
     }
 
     // ---- pads ----

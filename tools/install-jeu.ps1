@@ -15,6 +15,8 @@ New-Item -ItemType Directory -Force $larp | Out-Null
 Copy-Item (Join-Path $Target 'larp.exe') $larp -Force
 foreach ($f in 'nvngx_dlss.dll') { if (Test-Path (Join-Path $Target $f)) { Copy-Item (Join-Path $Target $f) $larp -Force } }
 if (Test-Path (Join-Path $Target 'fsr')) { Copy-Item (Join-Path $Target 'fsr') $larp -Recurse -Force }
+# The Agility SDK runtime larp.exe names in its D3D12SDKPath export (.\D3D12\).
+if (Test-Path (Join-Path $Target 'D3D12')) { Copy-Item (Join-Path $Target 'D3D12') $larp -Recurse -Force }
 if (Test-Path (Join-Path $Sdl 'SDL3.dll')) { Copy-Item (Join-Path $Sdl 'SDL3.dll') $larp -Force; Copy-Item (Join-Path $Sdl 'LICENSE.txt') (Join-Path $larp 'SDL3-LICENSE.txt') -Force }
 # The replacement shaders apps/larp/build.rs compiles into the source tree's target\.
 $replace = Join-Path $Src 'target\shader-replace'

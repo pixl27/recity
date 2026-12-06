@@ -30,7 +30,7 @@ public partial class App : Application
                 Shutdown(2);
                 return;
             }
-            try { Game.Start(config); Shutdown(0); }
+            try { Choices.Read(Ini.Open(config.SettingsFile)).Write(config.SettingsFile); Game.Start(config); Shutdown(0); }
             catch (Exception ex) { Log.Line($"--start failed: {ex}"); Shutdown(3); }
             return;
         }
