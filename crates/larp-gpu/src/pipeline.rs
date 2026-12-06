@@ -229,6 +229,11 @@ impl Shader {
                         stage = self.stage,
                         hash = %self.hash,
                         error = %e,
+                        bytes = self.container.len(),
+                        parts = %larp_shader::Container::parse(&self.container).map_or_else(
+                            |e| format!("not a container: {e}"),
+                            |c| c.parts.iter().map(|p| format!("{}:{}", p.fourcc, p.data.len())).collect::<Vec<_>>().join(" ")
+                        ),
                         "shader: does not translate, its pipelines' draws are dropped"
                     ),
                 }
