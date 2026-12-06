@@ -33,6 +33,9 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// Whether the layer's presents wait for the screen's refresh
+    /// (`larp_gpu::host` `ask_vsync`): 0 off, 1 on.
+    Vsync,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -80,6 +83,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
+            Target::Vsync => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -96,6 +100,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::Vsync
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -429,6 +434,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "vsync",
+        page: Page::Picture,
+        label: "VSync",
+        about: "Every picture shown waits for the screen's next refresh: no tearing, at the cost of some delay. Off, pictures show when made, which a screen of variable refresh (G-SYNC, FreeSync) follows. With frame generation the pictures shown count.",
+        target: Target::Vsync,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_VSYNC"),
     },
     Setting {
         key: "texture_detail",

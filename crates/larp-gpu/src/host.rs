@@ -14641,9 +14641,43 @@ fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 
-/// The flags of a present at interval 0 ([`TEARING`]).
+/// Whether every present waits for the screen's next refresh (the layer's
+/// `vsync` option): interval 1 and no tearing. Off, presents go at
+/// interval 0, tearing where [`TEARING`].
+static VSYNC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Asks for presents that wait for the screen's refresh, or not; taken at
+/// the next present (the swap chain keeps its flags either way).
+pub fn ask_vsync(on: bool) {
+    if VSYNC.swap(on, Ordering::Relaxed) != on {
+        tracing::info!(on, "vsync: presents {} the screen's refresh", if on { "wait for" } else { "do not wait for" });
+    }
+}
+
+/// How VSync stands, for the menu.
+pub fn vsync_status() -> String {
+    if VSYNC.load(Ordering::Relaxed) {
+        "on: each picture waits for the screen's refresh".to_owned()
+    } else if TEARING.load(Ordering::Relaxed) {
+        "off: pictures show when made, tearing allowed".to_owned()
+    } else {
+        "off: pictures show when made (the system has no tearing)".to_owned()
+    }
+}
+
+/// The sync interval of a present ([`VSYNC`]).
+pub(crate) fn present_interval() -> u32 {
+    u32::from(VSYNC.load(Ordering::Relaxed))
+}
+
+/// The flags of a present at [`present_interval`]: tearing only at
+/// interval 0, where DXGI takes it ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
+    if TEARING.load(Ordering::Relaxed) && !VSYNC.load(Ordering::Relaxed) {
+        DXGI_PRESENT_ALLOW_TEARING
+    } else {
+        DXGI_PRESENT(0)
+    }
 }
 
 struct Presenter {
@@ -17447,7 +17481,7 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(p.swap_chain.Present(0, present_flags()));
+                presented(p.swap_chain.Present(present_interval(), present_flags()));
                 if streamline {
                     crate::slfg::after_present();
                 }
