@@ -1787,6 +1787,34 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     drop(object);
 }
 
+/// `LARP_OBJECTS_LINE`: seconds between info lines of the host objects
+/// made since the start and alive now (lists, their allocators, scratch
+/// chunks and upload buffers, objects waiting for a submission), 0 for none
+/// (default 60). Two lines apart show what is made, reused and let go a
+/// minute in a release build; the debug lines say it per frame.
+pub(crate) fn objects_line() {
+    static EVERY: OnceLock<u64> = OnceLock::new();
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let every = *EVERY.get_or_init(|| {
+        std::env::var("LARP_OBJECTS_LINE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(60)
+    });
+    let now = now_ms() / 1000;
+    if every == 0 || now < LAST.load(Ordering::Relaxed) + every {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    let load = |a: &[std::sync::atomic::AtomicU64]| a.iter().map(|x| x.load(Ordering::Relaxed)).collect::<Vec<_>>();
+    let (made, alive, gone) = (load(&MADE), load(&ALIVE), load(&RETIREMENTS));
+    let waiting = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let (allocators, free) = crate::allocators::alive();
+    let mb = |b: u64| b >> 20;
+    tracing::info!(
+        "host objects since the start: made {} upload buffers {} MB, {} shared {} MB, {} on the card {} MB; let go {} at once, {} after a          submission; alive now: {} lists, {allocators} allocators ({free} free), scratch chunks {} {} MB ({} {} MB spare, {} taken          from the spare ones so far), other upload buffers {} {} MB, {waiting} objects waiting for a submission",
+        made[0], mb(made[1]), made[2], mb(made[3]), made[4], mb(made[5]), gone[0], gone[1],
+        alive[0], alive[1], mb(alive[2]), alive[3], mb(alive[4]), alive[5], alive[6], mb(alive[7]),
+    );
+}
+
 /// Objects [`retire`] dropped at once (no submission was running) and
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -14978,6 +15006,8 @@ impl Meter {
         );
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
+        crate::drivercache::second();
+        objects_line();
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
