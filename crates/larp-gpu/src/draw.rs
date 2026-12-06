@@ -1653,6 +1653,41 @@ pub(crate) fn input_report(frames: f64) {
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
+/// Per host view heap (by address), the making of its buffer views ahead of
+/// its first pass ([`State::warm_heap_buffers`]).
+#[derive(Default)]
+struct HeapWarm {
+    /// The next slot to look at.
+    cursor: u32,
+    /// Sweeps over all its buffer slots so far.
+    sweeps: u32,
+    micros: u64,
+    /// Buffer slots at the last sweep's end.
+    swept_slots: usize,
+    /// The pass has run on it: no more making ahead.
+    done: bool,
+}
+static HEAP_WARM: std::sync::Mutex<Option<std::collections::HashMap<usize, HeapWarm>>> = std::sync::Mutex::new(None);
+/// The most a frame spends making buffer views ahead of the first pass.
+const WARM_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// The pass ran on the host view heap at `key`: nothing is made ahead for
+/// it from now on.
+fn heap_warm_done(key: usize, slots: usize, pass_ms: u128) {
+    let mut warm = HEAP_WARM.lock().unwrap_or_else(|e| e.into_inner());
+    let w = warm.get_or_insert_with(Default::default).entry(key).or_default();
+    if !w.done {
+        w.done = true;
+        tracing::info!(
+            sweeps = w.sweeps,
+            ms = w.micros / 1000,
+            slots,
+            pass_ms,
+            swept_slots = w.swept_slots,
+            "buffer views picked by index: the view heap's first pass ran (slots, pass_ms); views made ahead of it until then (sweeps, ms)"
+        );
+    }
+}
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// Of the views looked at, by what named them: the slot was written; a
@@ -3365,6 +3400,7 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
+        self.warm_heap_buffers();
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
             // SAFETY: an open list and a live root signature.
@@ -3419,6 +3455,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
+                let _tables = larp_tracy::zone_fine!("draw: table lists");
                 match self.table_lists(list, t, plan, compute, &mut made) {
                     Some(view) => Some(view),
                     None => {
@@ -3454,6 +3491,7 @@ impl State {
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
+                let _ready = larp_tracy::zone_fine!("draw: title memory ready");
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
@@ -3545,6 +3583,7 @@ impl State {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
                         // title's view, which the shader adds to its offsets.
+                        let _shifts = larp_tracy::zone_fine!("draw: view shifts");
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
@@ -3826,6 +3865,79 @@ impl State {
         Some(gpu)
     }
 
+    /// Before the bound view heap's first pass of [`State::heap_buffers`]
+    /// (the world's first frame, as a rule): its buffer views made for a
+    /// draw a slice at a time, at most [`WARM_BUDGET`] a frame, so that the
+    /// pass finds them made. That first pass made some 75,000 views and
+    /// their host copies at ~25 us each, 1.9 s of the world's first frame
+    /// (Tracy, tr6); a view made and unchanged since costs ~1 us to look at
+    /// again. The making is the pass's own ([`HostHeap::mirror`] for a
+    /// draw), only earlier: a slot the title writes again is made again by
+    /// the pass, as it would be.
+    fn warm_heap_buffers(&self) {
+        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        let frame = crate::frame::current();
+        if FRAME.load(Ordering::Relaxed) == frame {
+            return;
+        }
+        let Ok(mut warm) = HEAP_WARM.try_lock() else {
+            return;
+        };
+        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+            return;
+        }
+        let Some(heap) = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())
+        else {
+            return;
+        };
+        let Some(host) = heap.host() else {
+            return;
+        };
+        let w = warm.get_or_insert_with(Default::default).entry(std::ptr::from_ref(host) as usize).or_default();
+        if w.done {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let slots = host.buffer_slots();
+        if slots.is_empty() {
+            return;
+        }
+        let mut at = slots.partition_point(|&s| s < w.cursor);
+        let mut made = 0usize;
+        loop {
+            if at >= slots.len() {
+                w.sweeps += 1;
+                w.cursor = 0;
+                w.swept_slots = slots.len();
+                if w.sweeps <= 2 {
+                    tracing::info!(
+                        sweep = w.sweeps,
+                        slots = slots.len(),
+                        ms = w.micros / 1000,
+                        "buffer views picked by index: those of the view heap made ahead of its first pass"
+                    );
+                }
+                break;
+            }
+            let index = slots[at];
+            if let Some(handle) = heap.handle(index) {
+                let _ = host.mirror(index, handle, true);
+            }
+            at += 1;
+            made += 1;
+            w.cursor = index.saturating_add(1);
+            if made % 16 == 0 && started.elapsed() >= WARM_BUDGET {
+                break;
+            }
+        }
+        w.micros += started.elapsed().as_micros() as u64;
+    }
+
     /// For a shader that picks buffers from the view heap by an index it
     /// computes (SM 6.6 dynamic resources): the GPU address of the heap's
     /// table of element strides, with every buffer view of the heap given
@@ -4093,6 +4205,7 @@ impl State {
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        heap_warm_done(std::ptr::from_ref(host) as usize, slots.len(), started.elapsed().as_millis());
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -5334,6 +5447,7 @@ impl State {
         // loaded: a count that moves after this is found moved at the next
         // bind.
         let now = {
+            let _counts = larp_tracy::zone_fine!("tables: counts now");
             let moved = crate::descriptor::stage::moved();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
@@ -5410,7 +5524,9 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
+            let standing = larp_tracy::zone_fine!("tables: stand (build or find the list)");
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            drop(standing);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
