@@ -4015,6 +4015,7 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
+        let naming = larp_tracy::zone_fine!("heap pass: name the slots");
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
@@ -4045,6 +4046,7 @@ impl State {
         };
         slots.sort_unstable();
         slots.dedup();
+        drop(naming);
         if all {
             why[3] = slots.len() as u64;
         }
@@ -4083,6 +4085,7 @@ impl State {
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        let looking = larp_tracy::zone_fine!("heap pass: look at the named slots");
         for (n, &index) in slots.iter().enumerate() {
             let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
@@ -4171,6 +4174,8 @@ impl State {
                 picks.put(index, now);
             }
         }
+        drop(looking);
+        let spanning = larp_tracy::zone_fine!("heap pass: spans of the copies");
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
@@ -4189,6 +4194,8 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
+        drop(spanning);
+        let _refreshing = larp_tracy::zone_fine!("heap pass: refresh the spans");
         for (shadow, from, to) in &spans {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
