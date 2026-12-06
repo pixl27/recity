@@ -115,8 +115,12 @@
         <RowDefinition Height="Auto"/>
       </Grid.RowDefinitions>
       <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" WindowChrome.IsHitTestVisibleInChrome="True">
-        <Button Style="{StaticResource Cap}" Content="&#xE921;" Click="OnMinimize" ToolTip="Réduire"/>
-        <Button Style="{StaticResource Cap}" Content="&#xE8BB;" Click="OnQuit" ToolTip="Fermer le lanceur"/>
+        <Button Style="{StaticResource Cap}" Click="OnMinimize" ToolTip="Réduire">
+          <TextBlock Text="&#xE921;" FontFamily="{StaticResource Icons}" FontSize="10" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+        </Button>
+        <Button Style="{StaticResource Cap}" Click="OnQuit" ToolTip="Fermer le lanceur">
+          <TextBlock Text="&#xE8BB;" FontFamily="{StaticResource Icons}" FontSize="10" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+        </Button>
       </StackPanel>
 
       <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="30,6,30,10">

@@ -50,7 +50,8 @@ public partial class MainWindow : Window
         fg = V("frame_generation", "off") == "off" ? "off" : "fsr";
         vsync = V("vsync", "off") == "on";
         reflex = V("reflex", "on");
-        res = ini.Get("resolution");
+        // The title's own output is 4K; every measured run here was at the screen's 1080p.
+        res = V("resolution", "1920x1080");
         upscaler = V("upscaler", "dlss");
         mode = V("upscaler_mode", "performance");
     }
