@@ -266,6 +266,22 @@ mod tests {
     }
 }
 
+/// The milliseconds without a new frame after which a hitch is said, with
+/// what our threads wait for and every thread's stack (`LARP_HITCH_MS`, a
+/// diagnosis; 0 or unset: never).
+fn hitch_ms() -> u64 {
+    std::env::var("LARP_HITCH_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+}
+
+/// Seconds from the start before hitches are said (`LARP_HITCH_AFTER_S`,
+/// 150 by default: the start and loading screens are left out).
+fn hitch_after_s() -> u64 {
+    std::env::var("LARP_HITCH_AFTER_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(150)
+}
+
+/// Hitches said in a run at most: each dumps every thread's stack.
+const HITCHES_MOST: u32 = 12;
+
 /// Starts the thread that watches for stalls, once.
 pub(crate) fn start() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -280,14 +296,37 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            // Hitches (`LARP_HITCH_MS`): frame gaps far shorter than a stall,
+            // looked at 50 times a second; the tick of the host stays at
+            // every 100 ms.
+            let hitch = hitch_ms();
+            let (mut ticked, mut hitch_said, mut hitches) = (std::time::Instant::now(), false, 0u32);
+            let started = std::time::Instant::now();
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(std::time::Duration::from_millis(if hitch > 0 { 20 } else { 100 }));
                 COARSE.store(now_ms(), Relaxed);
-                crate::host::tick();
+                if ticked.elapsed().as_millis() >= 100 {
+                    ticked = std::time::Instant::now();
+                    crate::host::tick();
+                }
                 let now = crate::frame::current();
                 if now != frame {
-                    (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    (frame, since, said, hitch_said) = (now, std::time::Instant::now(), 0, false);
                     continue;
+                }
+                if hitch > 0
+                    && !hitch_said
+                    && hitches < HITCHES_MOST
+                    && started.elapsed().as_secs() >= hitch_after_s()
+                    && since.elapsed().as_millis() as u64 >= hitch
+                {
+                    hitch_said = true;
+                    hitches += 1;
+                    say(&format!("hitch {hitches}: no frame begun for {} ms (frame {frame})", since.elapsed().as_millis()));
+                    if let Some(dump) = STACKS.get() {
+                        tracing::warn!("hitch {hitches}: every thread's stack follows");
+                        dump();
+                    }
                 }
                 let s = since.elapsed().as_secs();
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
