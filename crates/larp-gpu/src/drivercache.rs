@@ -9,30 +9,32 @@
 //! memory out (hundreds of reads from disk a second). They are pages of a
 //! file, shared, so a task manager's private column never shows them.
 //!
-//! Every [`every`] seconds a thread of its own takes those views' pages out
-//! of the working set: `VirtualUnlock` on memory that is not locked does
-//! that. Clean file pages go to the standby list, still in memory and
-//! counted as available; a read of one again is a soft fault with no disk
-//! read, and under pressure the system reuses them before it trims what
-//! the process is using. The views are found by name in a walk of the
-//! address space at each of the first five passes (the driver maps one of
-//! its files only once loading is under way) and every [`REWALK`] after.
-//! The views are taken out in pieces of [`PIECE`] bytes with a pause
-//! between, so no page fault of another thread waits on the working set's
-//! lock for long.
+//! The driver reads its whole cache file in at the start (5 of the 8 GB in
+//! the first two minutes, stale entries of earlier shader builds included)
+//! and afterwards only the entries of the pipelines it makes. So each view
+//! is taken out of the working set once, at the first look that finds it,
+//! and never again: what the start-up read and nothing used since leaves,
+//! and every page the driver reads after that stays where it is. A thread of
+//! its own looks [`LOOKS`] times, [`every`] seconds apart (the driver maps
+//! one of its files only once loading is under way), then ends.
+//! `VirtualUnlock` on memory that is not locked takes the pages out. They are
+//! clean pages of a file, never in the page file: they go to the standby
+//! list, still in memory and counted as available, and one read again is a
+//! soft fault (or a read of the cache file, if the system has reused it).
+//! Pieces of [`PIECE`] bytes with a pause between keep page faults of other
+//! threads from waiting on the working set's lock for long.
 //!
-//! `LARP_DRIVER_CACHE_TRIM`: seconds between passes, 0 for none (default
+//! `LARP_DRIVER_CACHE_TRIM`: seconds between looks, 0 for none (default
 //! [`DEFAULT_EVERY`]).
 
 use std::time::Duration;
 
 const DEFAULT_EVERY: u64 = 60;
-/// A walk of the address space every this many passes (the driver may map
-/// a larger file once its cache grows).
-const REWALK: u32 = 10;
+/// Looks for views not yet taken out, then the thread ends.
+const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
 
-/// Seconds between passes, 0 for none.
+/// Seconds between looks, 0 for none.
 fn every() -> u64 {
     std::env::var("LARP_DRIVER_CACHE_TRIM")
         .ok()
@@ -64,28 +66,33 @@ pub(crate) fn second() {
 }
 
 fn run(every: u64) {
-    let mut views = Vec::new();
-    let mut pass = 0u32;
-    loop {
+    let mut done = Vec::new();
+    for _ in 0..LOOKS {
         std::thread::sleep(Duration::from_secs(every));
-        pass = pass.wrapping_add(1);
-        if pass <= 5 || pass % REWALK == 1 {
-            views = find();
+        let views = fresh(find(), &done);
+        if views.is_empty() {
+            continue;
         }
         let before = working_set();
         for &(base, len) in &views {
             take_out(base, len, Duration::from_millis(2));
         }
         let after = working_set();
+        done.extend(views.iter().map(|v| v.0));
         let mb = |b: u64| b >> 20;
         tracing::info!(
-            "driver shader cache: {} views of {} MB taken out of the working set every {every} s; the working set {} -> {} MB",
+            "driver shader cache: {} views of {} MB taken out of the working set once; the working set {} -> {} MB",
             views.len(),
             mb(views.iter().map(|v| v.1 as u64).sum()),
             mb(before),
             mb(after),
         );
     }
+}
+
+/// The views of `found` whose base is not among those taken out already.
+fn fresh(found: Vec<(usize, usize)>, done: &[usize]) -> Vec<(usize, usize)> {
+    found.into_iter().filter(|v| !done.contains(&v.0)).collect()
 }
 
 /// The views of the driver's shader cache in the process: base and length.
@@ -178,6 +185,17 @@ fn working_set() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_is_taken_out_once() {
+        let found = vec![(0x1000_0000, 8 << 30), (0x9000_0000, 2 << 30)];
+        assert_eq!(fresh(found.clone(), &[]), found);
+        assert_eq!(
+            fresh(found.clone(), &[0x1000_0000]),
+            vec![(0x9000_0000, 2 << 30)]
+        );
+        assert!(fresh(found, &[0x1000_0000, 0x9000_0000]).is_empty());
+    }
 
     #[test]
     fn names_the_driver_cache() {
