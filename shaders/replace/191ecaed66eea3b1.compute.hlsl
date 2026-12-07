@@ -40,8 +40,8 @@
 //   thread meets the barriers: three in all, none in a branch.
 // - 0x7d9c-0x7e68: the count of lanes with VCC (v6 = -1) set, and the first lane's read, OR and write of
 //   the tile's flag word (0x7df0-0x7e68: at the tile's x plus its y times the tiles across, past twice
-//   the tile count; not the word the tile was read from). The word and the value are the same for the whole group; here the first lane of
-//   each host wave that holds such a thread writes it (WaveActiveAnyTrue, WaveIsFirstLane), so no
+//   the tile count; not the word the tile was read from). The first lane of each marking host wave
+//   atomically sets bit 14 without overwriting the word's other bits, so no
 //   operation depends on the host's wave width or on how threads are put into host waves.
 // The prologue (0x00-0x110) and that epilogue are written by hand; the lines between, 0xfc-0x7dc0
 // without 0x104-0x10c, are the console's instructions in order.
@@ -143,7 +143,7 @@ uint view_shift(uint e) { return view_shifts.Load(min(e, 2097151u) << 2u); }
 
 ByteAddressBuffer heap_bab(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Buffer<uint> heap_buffer(uint i) { Buffer<uint> r = ResourceDescriptorHeap[i]; return r; }
-RWBuffer<float4> heap_rwbuffer(uint i) { RWBuffer<float4> r = ResourceDescriptorHeap[i]; return r; }
+RWBuffer<uint> heap_rwbuffer(uint i) { RWBuffer<uint> r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_texture(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
 Texture2DArray<float4> heap_texture_array(uint i) { Texture2DArray<float4> r = ResourceDescriptorHeap[i]; return r; }
 RWTexture2D<float4> heap_rwtexture(uint i) { RWTexture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -182,8 +182,8 @@ static const uint STRIDE_0_260 = 48u, STRIDE_0_60 = 32u, STRIDE_0_1e0 = 32u, STR
 
 // Typed views: table 0 +0xa0 (read), +0x780 (read and written).
 uint typed_x(uint e, uint i) { return heap_buffer(min(e, NULL_SLOT)).Load(min(i, MAX_INDEX)); }
-uint typed_rw_x(uint e, uint i) { return asuint(heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)].x); }
-void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = asfloat(uint4(w, w, w, w)); }
+uint typed_rw_x(uint e, uint i) { return heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)]; }
+void mark_tile(RWBuffer<uint> tiles, uint i) { InterlockedOr(tiles[min(i, MAX_INDEX)], 0x4000u); }
 
 // Textures from a table, and from the heap at a byte offset the code computes (s_load from s[6:7] at
 // 0x30f0, 0x6774: a constant of table 0 +0x880 shifted left 5 at 0x30ec, 0x6770): one bound on the slot.
@@ -6542,7 +6542,6 @@ void main(uint3 group_id : SV_GroupID, uint gi : SV_GroupIndex)
         uint nx = (uint(asfloat(view_dword(wh, 0u))) + 15u) >> 4u;      // 0x7e08, 0x7e1c, 0x7e24
         uint ny = (uint(asfloat(view_dword(wh, 1u))) + 15u) >> 4u;      // 0x7e0c, 0x7e20, 0x7e28
         uint i = (nx * (s86 >> 4u) + (s87 >> 4u)) + ((ny * nx) << 1u);  // 0x7df0-0x7e3c
-        uint w = typed_rw_x(e_0_780, i) | 0x4000u;                   // 0x7e44, 0x7e54
-        typed_rw_store(e_0_780, i, w);                               // 0x7e68
+        mark_tile(heap_rwbuffer(min(e_0_780, NULL_SLOT)), i);        // 0x7e44-0x7e68
     }
 }
