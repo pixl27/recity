@@ -29,6 +29,13 @@ public sealed class Config
     public bool CloseOnStart { get; set; } = false;
     /// <summary>Borderless over the monitor from the start (larp's display_mode; its own default is a window).</summary>
     public bool Fullscreen { get; set; } = true;
+    /// <summary>
+    /// The title's budget for streamed textures and geometry in MB (larp's --stream-budget); 0 leaves
+    /// larp's own choice, a third of the card's memory on a card under 10 GiB. Measured here on 07/12
+    /// (8 GB card, DLSS balanced, camera pan): at 2 418 MB the title's streaming thread asks again without
+    /// end (12-25 million refusals a minute, 73 % of a processor); 3 000 MB leaves the card under its budget.
+    /// </summary>
+    public int StreamBudgetMb { get; set; } = 0;
 
     public string LarpExe => Path.Combine(LarpDir, "larp.exe");
     public string GameExe => Path.Combine(GameDir, "game_scarlett_master.exe");
@@ -367,7 +374,8 @@ public static class Game
         var err = Path.Combine(c.LogDir, $"jeu_{stamp}.err");
 
         var cmd = Environment.GetEnvironmentVariable("ComSpec") ?? @"C:\Windows\System32\cmd.exe";
-        var line = $"\"\"{c.LarpExe}\" run \"{c.GameExe}\" --execute --console {c.Console} 1>\"{log}\" 2>\"{err}\"\"";
+        var budget = c.StreamBudgetMb > 0 ? $" --stream-budget {c.StreamBudgetMb}" : "";
+        var line = $"\"\"{c.LarpExe}\" run \"{c.GameExe}\" --execute --console {c.Console}{budget} 1>\"{log}\" 2>\"{err}\"\"";
         var psi = new ProcessStartInfo(cmd, "/d /s /c " + line)
         {
             UseShellExecute = false,
@@ -386,7 +394,7 @@ public static class Game
         if (c.Pads == "xinput") psi.Environment["LARP_SDL_PATH"] = Path.Combine(c.LarpDir, "sans-sdl");
         if (c.PerfPanel) psi.Environment["LARP_PERF_OVERLAY"] = "1";
 
-        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; log {err}");
+        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}{budget}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; log {err}");
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("cmd ne démarre pas");
         return err;
     }

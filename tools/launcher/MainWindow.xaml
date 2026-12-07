@@ -165,6 +165,7 @@
                   <TextBlock x:Name="HeapNote" Text="Lecture du réglage du pilote…" FontSize="12.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" MaxWidth="520"/>
                 </StackPanel>
               </Border>
+              <Grid x:Name="RowStream" Margin="0,14,0,0"/>
             </StackPanel>
           </Border>
 

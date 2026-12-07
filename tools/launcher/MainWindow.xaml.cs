@@ -127,6 +127,11 @@ public partial class MainWindow : Window
                 ("0", "Pilote", false, "Le défaut du pilote : 512 Mio"),
                 ("1024", "1024 Mio", false, "Pour les cartes de 8 à 10 Go"),
                 ("2048", "2048 Mio", false, "Pour les cartes de 12 Go et plus")));
+        Row(RowStream, "Mémoire de streaming", "Ce que le jeu peut garder de textures et de modèles chargés. Trop bas, il redemande sans arrêt ce qu'on lui refuse : des saccades et des textures floues. Compte au prochain lancement.",
+            Seg(config.StreamBudgetMb.ToString(), v => { config.StreamBudgetMb = int.Parse(v); config.Save(); }, null,
+                ("0", "Auto", true, "Le choix de larp : un tiers de la mémoire de la carte (2 418 Mo sur 8 Go)"),
+                ("3000", "3 000 Mo", true, "Conseillé pour 8 Go : mesuré ici, plus fluide, la carte reste sous son budget"),
+                ("4000", "Jeu", true, "Le budget du jeu (3 977 Mo) : pour une carte de 10 Go ou plus")));
         Row(RowRes, "Résolution", "Taille de sortie ; prise en compte au prochain démarrage.",
             Seg(c.Res, v => c.Res = v, null, ("1280x720", "720p", true, ""), ("1920x1080", "1080p", true, "Celle de ton écran"), ("2560x1440", "1440p", true, ""), ("default", "Jeu", true, "La valeur du jeu (4K)")));
         Row(RowUpscaler, "Upscaler", "DLSS ou FSR remplace l'upscaler du jeu. La génération d'images en a besoin.",
@@ -178,6 +183,7 @@ public partial class MainWindow : Window
         Chip(c.Vsync ? "VSync" : "Sans VSync");
         Chip(config.Fullscreen ? "Plein écran" : "Fenêtré");
         if (NvHeap.Last.Known) Chip($"Tas {(NvHeap.Last.Mb == 0 ? 512 : NvHeap.Last.Mb)} Mio");
+        if (config.StreamBudgetMb > 0) Chip($"Streaming {config.StreamBudgetMb} Mo");
         Chip(GameLanguage());
         Chip((c.Res == "default" ? "Résolution du jeu" : c.Res.Replace("x", "×")) + (c.Upscaler == "off" ? "" : $" · {c.Upscaler.ToUpperInvariant()}"));
     }
