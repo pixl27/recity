@@ -1783,6 +1783,11 @@ fn forget_heap_at(host_ptr: usize) {
         .as_mut()
         .and_then(|kept| kept.remove(&host_ptr));
     drop(gone);
+    // The making ahead of its first pass too: a heap made at the same
+    // address starts over.
+    if let Some(warm) = HEAP_WARM.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        warm.remove(&host_ptr);
+    }
 }
 
 impl Picks {
