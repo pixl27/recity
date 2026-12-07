@@ -1570,6 +1570,65 @@ mod tests {
     }
 
     #[test]
+    fn single_return_preserves_loop_and_externally_reached_merge() {
+        use crate::emit::shader::Shader;
+
+        let mut shader = Shader::new(false);
+        shader.threads = Some([8, 1, 1]);
+        let entry = shader.entry;
+        let header = shader.m.new_block();
+        let latch = shader.m.new_block();
+        let early = shader.m.new_block();
+        let merge = shader.m.new_block();
+        // Lane zero bypasses the loop. Lanes 1..=3 return early; the others
+        // take the latch backedge, then join lane zero at the memory fence.
+        let zero = shader.m.i32(0);
+        let one = shader.m.i32(1);
+        let three = shader.m.i32(3);
+        let lane = shader.op(entry, "threadId.i32", Attr::ReadNone, shader.t.i32, 93, &[zero]);
+        let bypass = shader.m.cmp(entry, pred::EQ, lane, zero);
+        let iteration = shader.m.phi(header, shader.t.i32);
+        let done = shader.m.cmp(header, pred::EQ, iteration, lane);
+        let next = shader.m.bin(latch, Bin::Add, iteration, one);
+        let again = shader.m.cmp(latch, pred::IULT, iteration, three);
+        shader.m.set_phi(iteration, vec![(one, entry), (next, latch)]);
+        let memory_only = shader.m.i32(2); // UAV memory fence, no group sync.
+        let fence = shader.op(merge, "barrier", Attr::NoDuplicate, shader.t.void, 80, &[memory_only]);
+        let m = &mut shader.m;
+        m.terminate(entry, Term::CondBr(bypass, merge, header));
+        m.terminate(header, Term::CondBr(done, early, latch));
+        m.terminate(latch, Term::CondBr(again, header, merge));
+        m.terminate(early, Term::Ret);
+        m.terminate(merge, Term::Ret);
+        let exit = m.blocks.len();
+        m.single_return();
+        assert_eq!(m.blocks.len(), exit + 1);
+        assert!(matches!(m.term(entry), Some(Term::CondBr(c, a, b)) if (c, a, b) == (bypass, merge, header)));
+        assert!(matches!(m.term(header), Some(Term::CondBr(c, a, b)) if (c, a, b) == (done, early, latch)));
+        assert!(matches!(m.term(latch), Some(Term::CondBr(c, a, b)) if (c, a, b) == (again, header, merge)));
+        for b in [early, merge] {
+            assert!(matches!(m.term(b), Some(Term::Br(to)) if to == exit));
+        }
+        assert!(matches!(m.term(exit), Some(Term::Ret)));
+        assert!(m.blocks[early].body.is_empty() && m.blocks[exit].body.is_empty());
+        assert!(matches!(fence, V::Inst(i) if m.blocks[merge].body == [i]));
+        assert!(matches!(iteration, V::Inst(i) if matches!(&m.insts[i as usize].op,
+            Op::Phi(edges) if edges == &[(one, entry), (next, latch)])));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "the blocks of a module belong to its one defined function")]
+    fn single_return_rejects_a_second_defined_body() {
+        let mut m = Module::default();
+        let void = m.void();
+        let ty = m.func_ty(void, vec![]);
+        m.function("main", ty, None, true);
+        m.function("helper", ty, None, true);
+        m.single_return();
+    }
+
+    #[test]
     fn primitive_type_cache_preserves_insertion_order_and_single_latches() {
         let mut m = Module::default();
         let f = m.float();
