@@ -30,7 +30,10 @@ class CascadeTileMark(unittest.TestCase):
             compile_shader(CASCADE, Path(tmp) / "cascade.dxil", "-O3", "-Fc", str(asm))
             # DXIL AtomicBinOp 78, operation 2 = Or; the final operand is its value.
             atomic_or = r"call i32 @dx\.op\.atomicBinOp\.i32\(i32 78, [^,]+, i32 2, [^\n)]+, i32 16384\)"
-            self.assertIsNotNone(re.search(atomic_or, asm.read_text()), "missing atomic OR of bit 14")
+            text = asm.read_text()
+            self.assertIsNotNone(re.search(atomic_or, text), "missing atomic OR of bit 14")
+            votes = re.findall(r"atomicrmw or i32 addrspace\(3\)\* [^,]+, i32 1\b", text)
+            self.assertEqual(len(votes), 2, "both groupshared vote sites must mark atomically")
 
     def test_contending_flags_and_adjacent_words(self):
         import compushady
@@ -40,12 +43,16 @@ class CascadeTileMark(unittest.TestCase):
         config.set_backend("vulkan")  # The fixture below compiles to SPIR-V.
         with tempfile.TemporaryDirectory() as tmp:
             source, binary = Path(tmp) / "fixture.hlsl", Path(tmp) / "fixture.spv"
-            source.write_text(f'''#define main cascade_main
-#include "{CASCADE.name}"
-#undef main
-[[vk::binding(2048, 0)]] RWBuffer<uint> tiles;
+            # Exercise the production helper, substituting only its heap accessor:
+            # a fixed Vulkan descriptor makes it possible to run without game bindings.
+            mark = re.search(r"^void mark_tile\([^}]+\}", CASCADE.read_text(), re.M).group()
+            source.write_text(f'''[[vk::binding(2048, 0)]] RWBuffer<uint> tiles;
+#define NULL_SLOT 0u
+#define MAX_INDEX 134217727u
+#define heap_rwbuffer(e) tiles
+{mark}
 [numthreads(32, 1, 1)] void main(uint lane : SV_GroupIndex, uint3 group : SV_GroupID) {{
-    if (lane == 0) mark_tile(tiles, 1u);
+    if (lane == 0) mark_tile(0u, 1u);
     else InterlockedOr(tiles[1], 1u << (group.x % 12u));
 }}
 ''')
