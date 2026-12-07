@@ -185,9 +185,21 @@ public partial class MainWindow : Window
     /// <summary>The title takes the language of Windows (its crash report here: "System Language: French").</summary>
     static string GameLanguage()
     {
-        var ui = System.Globalization.CultureInfo.CurrentUICulture;
-        return ui.TwoLetterISOLanguageName == "fr" ? "VF" : ui.Parent.NativeName;
+        // Asked of Windows itself: the launcher is built without culture data, so .NET's own culture
+        // is the invariant one whatever the system's language.
+        return (GetUserDefaultUILanguage() & 0x3FF) switch
+        {
+            0x0C => "VF",
+            0x09 => "Anglais",
+            0x0A => "Espagnol",
+            0x07 => "Allemand",
+            0x10 => "Italien",
+            0x16 => "Portugais",
+            _ => "Langue de Windows",
+        };
     }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern ushort GetUserDefaultUILanguage();
 
     // ---- NVIDIA's shader heap ----
 
