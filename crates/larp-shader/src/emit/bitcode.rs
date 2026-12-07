@@ -700,6 +700,33 @@ impl Module {
         self.blocks[block].term
     }
 
+    /// Every block that returns branches to one block that returns, as DXC
+    /// writes a function. The structurizer of dxil-spirv before November 2026
+    /// (in vkd3d-proton before 3.2, so in Proton 11.0) found no merge point
+    /// for a loop with one exit that returns and another that goes on to code
+    /// also reached from outside the loop, and wrote SPIR-V that leaves the
+    /// loop by neither its merge nor its continue; RADV crashed reading it.
+    /// Exact: a return takes no value here. Nothing when fewer than two
+    /// blocks return. A module has one function with a body (`main`), whose
+    /// blocks are all of `blocks`; every other function is a declaration.
+    pub fn single_return(&mut self) {
+        debug_assert!(
+            self.funcs.iter().filter(|f| f.body).count() <= 1,
+            "single_return: the blocks of a module belong to its one defined function"
+        );
+        let returning: Vec<usize> = (0..self.blocks.len())
+            .filter(|&b| matches!(self.blocks[b].term, Some(Term::Ret)))
+            .collect();
+        if returning.len() < 2 {
+            return;
+        }
+        let ret = self.new_block();
+        self.blocks[ret].term = Some(Term::Ret);
+        for b in returning {
+            self.blocks[b].term = Some(Term::Br(ret));
+        }
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -1519,6 +1546,27 @@ mod tests {
             let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn single_return_sends_every_return_to_one_block() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let left = m.new_block();
+        let right = m.new_block();
+        let c = m.bool(true);
+        m.terminate(entry, Term::CondBr(c, left, right));
+        m.terminate(left, Term::Ret);
+        m.terminate(right, Term::Ret);
+        m.single_return();
+        assert_eq!(m.blocks.len(), 4);
+        assert!(matches!(m.term(3), Some(Term::Ret)));
+        assert!(matches!(m.term(left), Some(Term::Br(3))));
+        assert!(matches!(m.term(right), Some(Term::Br(3))));
+        assert!(matches!(m.term(entry), Some(Term::CondBr(_, l, r)) if l == left && r == right));
+        // One return: nothing changes.
+        m.single_return();
+        assert_eq!(m.blocks.len(), 4);
     }
 
     #[test]
