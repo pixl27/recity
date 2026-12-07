@@ -99,8 +99,11 @@ public partial class MainWindow : Window
 
     void Build()
     {
-        Row(RowFps, "Limite d'images", "Ce que le jeu vise. 30 se tient ici (mesuré), 60 non.",
-            Seg(c.Fps, v => c.Fps = v, null, ("30", "30", true, ""), ("40", "40", true, ""), ("60", "60", true, ""), ("default", "Jeu", true, "La valeur du jeu")));
+        Row(RowFps, "Limite d'images", "Ce que le jeu vise. 30 se tient ici (mesuré). À 40, le jeu tombe à 23 fps et casse le rendu.",
+            Seg(c.Fps, v => c.Fps = v, null, ("30", "30", true, ""),
+                ("40", "40", false, "Mesuré le 06/12 : 23 fps au lieu de 30, ombres en blocs et cheveux de Lucia dorés"),
+                ("60", "60", false, "Même mode que 40 : désactivé"),
+                ("default", "Jeu", true, "La valeur du jeu")));
         Row(RowFg, "Génération d'images", "Une image créée entre deux du jeu : 30 → 60 affichées.",
             Seg(c.Fg, v => c.Fg = v, fgButtons,
                 ("off", "Off", true, ""),
@@ -111,6 +114,8 @@ public partial class MainWindow : Window
         Row(RowReflex, "NVIDIA Reflex", "Moins de latence à la manette. Boost garde la carte à fond.",
             Seg(c.Reflex, v => c.Reflex = v, null, ("off", "Off", true, ""), ("on", "On", true, ""), ("boost", "Boost", true, "")));
 
+        Row(RowFullscreen, "Plein écran", "La fenêtre couvre l'écran, sans bord, dès le démarrage. Alt+Entrée bascule en jeu.",
+            Switch(c.Fullscreen, v => c.Fullscreen = v));
         Row(RowRes, "Résolution", "Taille de sortie ; prise en compte au prochain démarrage.",
             Seg(c.Res, v => c.Res = v, null, ("1280x720", "720p", true, ""), ("1920x1080", "1080p", true, "Celle de ton écran"), ("2560x1440", "1440p", true, ""), ("default", "Jeu", true, "La valeur du jeu (4K)")));
         Row(RowUpscaler, "Upscaler", "DLSS ou FSR remplace l'upscaler du jeu. La génération d'images en a besoin.",
@@ -160,7 +165,16 @@ public partial class MainWindow : Window
         Chip(c.Fps == "default" ? "FPS du jeu" : $"{c.Fps} FPS");
         Chip(c.Fg == "fsr" && c.Upscaler != "off" ? "FSR FG 2x" : "Sans FG");
         Chip(c.Vsync ? "VSync" : "Sans VSync");
+        Chip(c.Fullscreen ? "Plein écran" : "Fenêtré");
+        Chip(GameLanguage());
         Chip((c.Res == "default" ? "Résolution du jeu" : c.Res.Replace("x", "×")) + (c.Upscaler == "off" ? "" : $" · {c.Upscaler.ToUpperInvariant()}"));
+    }
+
+    /// <summary>The title takes the language of Windows (its crash report here: "System Language: French").</summary>
+    static string GameLanguage()
+    {
+        var ui = System.Globalization.CultureInfo.CurrentUICulture;
+        return ui.TwoLetterISOLanguageName == "fr" ? "VF" : ui.Parent.NativeName;
     }
 
     // ---- pads ----

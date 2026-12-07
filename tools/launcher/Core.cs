@@ -144,16 +144,19 @@ public sealed class Ini
 public sealed class Choices
 {
     public string Fps = "default", Fg = "off", Reflex = "on", Res = "1920x1080", Upscaler = "dlss", Mode = "performance";
-    public bool Vsync;
+    public bool Vsync, Fullscreen = true;
 
     public static Choices Read(Ini ini)
     {
         string V(string key, string fallback) { var v = ini.Get(key); return v == "default" ? fallback : v; }
         return new Choices
         {
-            Fps = ini.Get("frame_rate"),
+            // 40 and 60 break the picture (blocky shadows, golden hair; run f40 of 06/12): back to 30.
+            Fps = ini.Get("frame_rate") is "40" or "60" ? "30" : ini.Get("frame_rate"),
             Fg = V("frame_generation", "off") == "off" ? "off" : "fsr",
             Vsync = V("vsync", "off") == "on",
+            // Full screen unless the file says otherwise (larp's own default is a window).
+            Fullscreen = V("fullscreen", "on") == "on",
             Reflex = V("reflex", "on"),
             // The title's own output is 4K; every measured run here was at the screen's 1080p.
             Res = V("resolution", "1920x1080"),
@@ -169,12 +172,13 @@ public sealed class Choices
         ini.Set("frame_generation", Fg == "off" || Upscaler == "off" ? "off" : "2x");
         if (Fg != "off") ini.Set("frame_generator", "fsr");
         ini.Set("vsync", Vsync ? "on" : "off");
+        ini.Set("fullscreen", Fullscreen ? "on" : "off");
         ini.Set("reflex", Reflex);
         ini.Set("resolution", Res);
         ini.Set("upscaler", Upscaler);
         ini.Set("upscaler_mode", Mode);
         ini.Save();
-        Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}, vsync {Vsync}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}");
+        Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}, vsync {Vsync}, fullscreen {Fullscreen}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}");
     }
 }
 
