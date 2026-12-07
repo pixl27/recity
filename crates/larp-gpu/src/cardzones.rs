@@ -1026,6 +1026,28 @@ pub(crate) fn report() {
             }
         }
     }
+    // The whole of each family of work: the heaviest forty are a small part
+    // of a frame whose time lies in many kinds.
+    let mut families: std::collections::BTreeMap<&'static str, (f64, f64, usize)> = Default::default();
+    for (ms, stretches, _, name) in &all {
+        if name.starts_with(BETWEEN) {
+            continue;
+        }
+        let family = family(name);
+        let sum = families.entry(family).or_default();
+        (sum.0, sum.1, sum.2) = (sum.0 + ms, sum.1 + stretches, sum.2 + 1);
+    }
+    let mut families: Vec<(&'static str, (f64, f64, usize))> = families.into_iter().collect();
+    families.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    tracing::info!(
+        "the card's time by family of work (LARP_CARD_TIMES), per frame over {frames:.0} frames, as ms a frame (stretches a \
+         frame, kinds): {}",
+        families
+            .iter()
+            .map(|(name, (ms, stretches, kinds))| format!("{name} {ms:.3} ({stretches:.1}, {kinds})"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
@@ -1055,6 +1077,30 @@ pub(crate) fn report() {
              waits put on their queue ahead of them: {}",
             stood.join("; ")
         );
+    }
+}
+
+/// The family a kind of work is summed under in [`report`]'s second line:
+/// draws by their first stage (mesh pipelines with or without an
+/// amplification stage, vertex pipelines), dispatches, the layer's own
+/// work, and what the title records around its draws.
+fn family(name: &str) -> &'static str {
+    if let Some(programs) = name.strip_prefix(DRAWS) {
+        return match programs.split(' ').next() {
+            Some("mesh") => "draws of mesh pipelines",
+            Some("amplification") => "draws of amplification and mesh pipelines",
+            Some("vertex") => "draws of vertex pipelines",
+            _ => "draws of other pipelines",
+        };
+    }
+    if name.starts_with("layer: ") {
+        "the layer's own work"
+    } else if name.starts_with("compute ") || name.starts_with("dispatches") {
+        "dispatches"
+    } else if name.starts_with(START) || name.starts_with(AFTER_UPSCALER) {
+        "the title's work around its draws"
+    } else {
+        "other"
     }
 }
 
