@@ -27,6 +27,8 @@ public sealed class Config
     public bool PerfPanel { get; set; } = false;
     /// <summary>Close the launcher once the game runs.</summary>
     public bool CloseOnStart { get; set; } = false;
+    /// <summary>Borderless over the monitor from the start (larp's display_mode; its own default is a window).</summary>
+    public bool Fullscreen { get; set; } = true;
 
     public string LarpExe => Path.Combine(LarpDir, "larp.exe");
     public string GameExe => Path.Combine(GameDir, "game_scarlett_master.exe");
@@ -127,6 +129,9 @@ public sealed class Ini
         lines.Insert(after + 1, line);
     }
 
+    /// <summary>Takes every line of `key` out. True if there was one.</summary>
+    public bool Remove(string key) => lines.RemoveAll(l => Entry(l) is { } e && e.key == key) > 0;
+
     public void Save()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -144,7 +149,7 @@ public sealed class Ini
 public sealed class Choices
 {
     public string Fps = "default", Fg = "off", Reflex = "on", Res = "1920x1080", Upscaler = "dlss", Mode = "performance";
-    public bool Vsync, Fullscreen = true;
+    public bool Vsync;
 
     public static Choices Read(Ini ini)
     {
@@ -155,8 +160,6 @@ public sealed class Choices
             Fps = ini.Get("frame_rate") is "40" or "60" ? "30" : ini.Get("frame_rate"),
             Fg = V("frame_generation", "off") == "off" ? "off" : "fsr",
             Vsync = V("vsync", "off") == "on",
-            // Full screen unless the file says otherwise (larp's own default is a window).
-            Fullscreen = V("fullscreen", "on") == "on",
             Reflex = V("reflex", "on"),
             // The title's own output is 4K; every measured run here was at the screen's 1080p.
             Res = V("resolution", "1920x1080"),
@@ -172,18 +175,144 @@ public sealed class Choices
         ini.Set("frame_generation", Fg == "off" || Upscaler == "off" ? "off" : "2x");
         if (Fg != "off") ini.Set("frame_generator", "fsr");
         ini.Set("vsync", Vsync ? "on" : "off");
-        ini.Set("fullscreen", Fullscreen ? "on" : "off");
+        // The full screen switch of earlier builds: larp names it display_mode now, given at the start
+        // (Game.Start); the old line is a key larp no longer knows.
+        ini.Remove("fullscreen");
         ini.Set("reflex", Reflex);
         ini.Set("resolution", Res);
         ini.Set("upscaler", Upscaler);
         ini.Set("upscaler_mode", Mode);
         ini.Save();
-        Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}, vsync {Vsync}, fullscreen {Fullscreen}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}");
+        Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}, vsync {Vsync}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}");
     }
 }
 
-/// <summary>One thing a start needs, and whether it is there.</summary>
-public sealed record Check(string Name, bool Ok, string Detail, bool Needed);
+/// <summary>One thing a start needs, and whether it is there; `Miss` says what is wrong when it is not.</summary>
+public sealed record Check(string Name, bool Ok, string Detail, bool Needed, string? Miss = null);
+
+/// <summary>
+/// NVIDIA's shader heap for larp.exe, a setting of the driver's own profiles (0x001ABC0F): 512 MiB unless
+/// set, which the game's pipelines overflow (the device is removed after the loading screen). Read and set
+/// through `larp.exe nv-profile`; a change needs an administrator, so Windows asks.
+/// </summary>
+public static class NvHeap
+{
+    /// <summary>What the driver holds for larp.exe: `Mb` 0 is its own default (512 MiB).</summary>
+    public sealed record State(bool Known, int Mb, string Detail);
+
+    /// <summary>The card and its memory in MiB, as nvidia-smi names them.</summary>
+    public sealed record Card(string Name, int MemoryMb)
+    {
+        /// <summary>larp's own advice: 2048 MiB from 12 GB of card memory, 1024 MiB under.</summary>
+        public int Advised => MemoryMb >= 11000 ? 2048 : 1024;
+    }
+
+    /// <summary>The last state read, for the checks (no process is started to show them).</summary>
+    public static State Last = new(false, 0, "pas encore lu");
+
+    static (int code, string output) Run(string exe, string arguments, int timeoutMs)
+    {
+        var psi = new ProcessStartInfo(exe, arguments)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{exe} ne démarre pas");
+        var err = p.StandardError.ReadToEndAsync();
+        var text = p.StandardOutput.ReadToEndAsync();
+        if (!p.WaitForExit(timeoutMs))
+        {
+            try { p.Kill(); } catch { }
+            return (-1, "pas de réponse");
+        }
+        return (p.ExitCode, (text.Result + err.Result).Trim());
+    }
+
+    /// <summary>The state, from the line of larp.exe in `larp.exe nv-profile` (no administrator needed).</summary>
+    public static State Parse(int code, string output)
+    {
+        foreach (var raw in output.Split('\n'))
+        {
+            var line = raw.Trim();
+            if (!line.StartsWith("larp.exe:", StringComparison.OrdinalIgnoreCase)) continue;
+            int at = line.IndexOf("shader heap ", StringComparison.Ordinal);
+            if (at < 0) continue;
+            var rest = line[(at + "shader heap ".Length)..];
+            int end = rest.IndexOf(" MiB", StringComparison.Ordinal);
+            if (end > 0 && int.TryParse(rest[..end], out var mb)) return new(true, mb, line);
+            return new(true, 0, line);
+        }
+        var why = output.Length == 0 ? $"larp.exe nv-profile a fini en {code}" : output.Split('\n')[^1].Trim();
+        return new(false, 0, why);
+    }
+
+    public static State Read(Config c)
+    {
+        State s;
+        try
+        {
+            if (!File.Exists(c.LarpExe)) s = new(false, 0, "larp.exe absent");
+            else { var (code, output) = Run(c.LarpExe, "nv-profile", 15000); s = Parse(code, output); }
+        }
+        catch (Exception e) { s = new(false, 0, e.Message); }
+        if (!(s.Known == Last.Known && s.Mb == Last.Mb)) Log.Line($"nv-profile: {(s.Known ? (s.Mb == 0 ? "512 MiB (driver default)" : $"{s.Mb} MiB") : "unknown")} - {s.Detail}");
+        Last = s;
+        return s;
+    }
+
+    /// <summary>
+    /// Sets the heap to `mb` MiB (1024 or 2048), or takes larp's profile away (0), as an administrator:
+    /// Windows asks first. Returns the state read back afterwards, and why when it is not the one asked.
+    /// </summary>
+    public static (State state, string error) Set(Config c, int mb)
+    {
+        var arguments = mb == 0 ? "nv-profile --remove" : $"nv-profile --mb {mb}";
+        string error = "";
+        try
+        {
+            var psi = new ProcessStartInfo(c.LarpExe, arguments)
+            {
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden,
+                WorkingDirectory = c.LarpDir,
+            };
+            using var p = Process.Start(psi) ?? throw new InvalidOperationException("larp.exe ne démarre pas");
+            if (!p.WaitForExit(60000)) error = "larp.exe nv-profile ne répond pas";
+            else if (p.ExitCode != 0) error = $"larp.exe nv-profile a fini en {p.ExitCode}";
+        }
+        // 1223: the administrator question was answered no.
+        catch (System.ComponentModel.Win32Exception e) when (e.NativeErrorCode == 1223) { error = "Autorisation refusée : rien n'a changé."; }
+        catch (Exception e) { error = e.Message; }
+        var state = Read(c);
+        Log.Line($"nv-profile: asked {(mb == 0 ? "remove" : mb + " MiB")}, now {state.Mb} MiB{(error.Length > 0 ? "; " + error : "")}");
+        if (error.Length == 0 && state.Known && state.Mb != mb) error = "Le pilote n'a pas pris la valeur.";
+        return (state, error);
+    }
+
+    /// <summary>The NVIDIA card of the most memory, or null without nvidia-smi (no NVIDIA driver).</summary>
+    public static Card? FindCard()
+    {
+        try
+        {
+            var smi = Path.Combine(Environment.SystemDirectory, "nvidia-smi.exe");
+            if (!File.Exists(smi)) return null;
+            var (code, output) = Run(smi, "--query-gpu=name,memory.total --format=csv,noheader,nounits", 10000);
+            if (code != 0) return null;
+            Card? best = null;
+            foreach (var line in output.Split('\n'))
+            {
+                int cut = line.LastIndexOf(',');
+                if (cut > 0 && int.TryParse(line[(cut + 1)..].Trim(), out var mb) && (best is null || mb > best.MemoryMb))
+                    best = new(line[..cut].Trim().Replace("NVIDIA ", "").Replace("GeForce ", ""), mb);
+            }
+            return best;
+        }
+        catch { return null; }
+    }
+}
 
 public static class Checks
 {
@@ -193,7 +322,8 @@ public static class Checks
         var sdl = Path.Combine(c.LarpDir, "SDL3.dll");
         var dlss = Path.Combine(c.LarpDir, "nvngx_dlss.dll");
         var replace = Path.Combine(c.LarpDir, "shader-replace");
-        return new()
+        var heap = NvHeap.Last;
+        var list = new List<Check>
         {
             new("larp", File.Exists(c.LarpExe), c.LarpExe, true),
             new("Jeu", File.Exists(c.GameExe), c.GameExe, true),
@@ -203,6 +333,11 @@ public static class Checks
             new("DLSS", File.Exists(dlss), dlss, false),
             new("SDL3 (manettes)", File.Exists(sdl), sdl, false),
         };
+        // Shown once read, and only where there is an NVIDIA driver to ask.
+        if (heap.Known)
+            list.Add(new("Tas de shaders NVIDIA", heap.Mb >= 1024, heap.Detail, false,
+                "512 Mio, trop peu (réglage dans Carte graphique)"));
+        return list;
     }
 }
 
@@ -245,11 +380,13 @@ public static class Game
         psi.Environment["LARP_CACHE_DIR"] = c.CacheDir;
         psi.Environment["LARP_DATA_DIR"] = c.DataDir;
         psi.Environment["LARP_LOG"] = "info";
+        // Named at every start, so the switch here decides and not what Alt+Enter left in the menu's file.
+        psi.Environment["LARP_DISPLAY_MODE"] = c.Fullscreen ? "borderless" : "windowed";
         // xinput: SDL3 looked for in a folder without it, so larp reads Xbox pads through XInput.
         if (c.Pads == "xinput") psi.Environment["LARP_SDL_PATH"] = Path.Combine(c.LarpDir, "sans-sdl");
         if (c.PerfPanel) psi.Environment["LARP_PERF_OVERLAY"] = "1";
 
-        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}; pads {c.Pads}; perf panel {c.PerfPanel}; log {err}");
+        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; log {err}");
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("cmd ne démarre pas");
         return err;
     }

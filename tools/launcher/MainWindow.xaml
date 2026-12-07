@@ -155,6 +155,22 @@
           <Border Style="{StaticResource CardBox}">
             <StackPanel>
               <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                <TextBlock Text="&#xE950;" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="{StaticResource Sunset}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                <TextBlock Text="Carte graphique" FontFamily="{StaticResource Display}" FontSize="17" FontWeight="SemiBold"/>
+              </StackPanel>
+              <Grid x:Name="RowHeap" Margin="0,0,0,12"/>
+              <Border CornerRadius="10" Background="#10FFFFFF" Padding="14,10">
+                <StackPanel Orientation="Horizontal">
+                  <Ellipse x:Name="HeapDot" Width="8" Height="8" Fill="{StaticResource Faint}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                  <TextBlock x:Name="HeapNote" Text="Lecture du réglage du pilote…" FontSize="12.5" Foreground="{StaticResource Muted}" TextWrapping="Wrap" MaxWidth="520"/>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource CardBox}">
+            <StackPanel>
+              <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
                 <TextBlock Text="&#xE7FC;" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="{StaticResource Sunset}" VerticalAlignment="Center" Margin="0,0,10,0"/>
                 <TextBlock Text="Manette" FontFamily="{StaticResource Display}" FontSize="17" FontWeight="SemiBold"/>
               </StackPanel>

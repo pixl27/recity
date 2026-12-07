@@ -24,6 +24,10 @@ public partial class MainWindow : Window
     // The choices, as larp's settings file names them.
     Choices c = new();
     readonly List<RadioButton> fgButtons = new();
+    // NVIDIA's shader heap: its choices, the card, and whether a change is being made.
+    readonly List<RadioButton> heapButtons = new();
+    NvHeap.Card? card;
+    bool heapBusy, heapShown;
 
     sealed record CheckRow(string Text, Brush Dot, string Detail);
 
@@ -33,9 +37,11 @@ public partial class MainWindow : Window
         Log.Dir = config.LogDir;
         Game.Dir = config.LarpDir;
         ini = Ini.Open(config.SettingsFile);
+        // The full screen switch was a settings.ini line of earlier builds: its choice is kept.
+        if (ini.Get("fullscreen") is "on" or "off") { config.Fullscreen = ini.Get("fullscreen") == "on"; config.Save(); }
         Read();
         Build();
-        Loaded += (_, _) => { Animate(); Refresh(); };
+        Loaded += (_, _) => { Animate(); Refresh(); ReadHeap(); };
         tick.Tick += (_, _) => Refresh();
         tick.Start();
         Closed += (_, _) => { pads?.Dispose(); config.Save(); };
@@ -115,7 +121,12 @@ public partial class MainWindow : Window
             Seg(c.Reflex, v => c.Reflex = v, null, ("off", "Off", true, ""), ("on", "On", true, ""), ("boost", "Boost", true, "")));
 
         Row(RowFullscreen, "Plein écran", "La fenêtre couvre l'écran, sans bord, dès le démarrage. Alt+Entrée bascule en jeu.",
-            Switch(c.Fullscreen, v => c.Fullscreen = v));
+            Switch(config.Fullscreen, v => { config.Fullscreen = v; config.Save(); }));
+        Row(RowHeap, "Tas de shaders NVIDIA", "Le pilote garde le code des pipelines dans 512 Mio par défaut : le jeu en demande plus, et la carte décroche après le chargement. Windows demande l'accord d'un administrateur.",
+            Seg("", v => SetHeap(int.Parse(v)), heapButtons,
+                ("0", "Pilote", false, "Le défaut du pilote : 512 Mio"),
+                ("1024", "1024 Mio", false, "Pour les cartes de 8 à 10 Go"),
+                ("2048", "2048 Mio", false, "Pour les cartes de 12 Go et plus")));
         Row(RowRes, "Résolution", "Taille de sortie ; prise en compte au prochain démarrage.",
             Seg(c.Res, v => c.Res = v, null, ("1280x720", "720p", true, ""), ("1920x1080", "1080p", true, "Celle de ton écran"), ("2560x1440", "1440p", true, ""), ("default", "Jeu", true, "La valeur du jeu (4K)")));
         Row(RowUpscaler, "Upscaler", "DLSS ou FSR remplace l'upscaler du jeu. La génération d'images en a besoin.",
@@ -165,7 +176,8 @@ public partial class MainWindow : Window
         Chip(c.Fps == "default" ? "FPS du jeu" : $"{c.Fps} FPS");
         Chip(c.Fg == "fsr" && c.Upscaler != "off" ? "FSR FG 2x" : "Sans FG");
         Chip(c.Vsync ? "VSync" : "Sans VSync");
-        Chip(c.Fullscreen ? "Plein écran" : "Fenêtré");
+        Chip(config.Fullscreen ? "Plein écran" : "Fenêtré");
+        if (NvHeap.Last.Known) Chip($"Tas {(NvHeap.Last.Mb == 0 ? 512 : NvHeap.Last.Mb)} Mio");
         Chip(GameLanguage());
         Chip((c.Res == "default" ? "Résolution du jeu" : c.Res.Replace("x", "×")) + (c.Upscaler == "off" ? "" : $" · {c.Upscaler.ToUpperInvariant()}"));
     }
@@ -175,6 +187,52 @@ public partial class MainWindow : Window
     {
         var ui = System.Globalization.CultureInfo.CurrentUICulture;
         return ui.TwoLetterISOLanguageName == "fr" ? "VF" : ui.Parent.NativeName;
+    }
+
+    // ---- NVIDIA's shader heap ----
+
+    /// <summary>Reads the driver's setting and the card off the window's thread, then shows them.</summary>
+    async void ReadHeap()
+    {
+        var (state, found) = await System.Threading.Tasks.Task.Run(() => (NvHeap.Read(config), NvHeap.FindCard()));
+        card = found;
+        ShowHeap(state, "");
+    }
+
+    /// <summary>The row as the driver stands: its value chosen, and a line saying what it means here.</summary>
+    void ShowHeap(NvHeap.State state, string error)
+    {
+        heapShown = false;
+        foreach (var b in heapButtons)
+        {
+            b.IsEnabled = state.Known && !heapBusy;
+            b.IsChecked = state.Known && (string)b.Tag == state.Mb.ToString();
+        }
+        heapShown = true;
+        string advice = card is null ? "" : $" Conseillé pour ta {card.Name} ({card.MemoryMb / 1024.0:0.#} Go) : {card.Advised} Mio.";
+        string color;
+        if (error.Length > 0) { HeapNote.Text = error; color = "Bad"; }
+        else if (!state.Known) { HeapNote.Text = $"Le pilote NVIDIA ne répond pas ({state.Detail}) : rien à régler sur une carte AMD ou Intel."; color = "Faint"; }
+        else if (state.Mb == 0) { HeapNote.Text = "512 Mio, le défaut du pilote : trop peu pour le jeu." + advice; color = "Warn"; }
+        else if (card is not null && state.Mb != card.Advised) { HeapNote.Text = $"{state.Mb} Mio en place." + advice + " Compte au prochain lancement du jeu."; color = "Warn"; }
+        else { HeapNote.Text = $"{state.Mb} Mio en place pour larp.exe" + (card is null ? "." : $", la valeur conseillée pour ta {card.Name}.") + " Compte au prochain lancement du jeu."; color = "Good"; }
+        HeapDot.Fill = (Brush)Application.Current.Resources[color];
+        Summary();
+    }
+
+    /// <summary>A choice of the row: asked of the driver as an administrator, then read back.</summary>
+    async void SetHeap(int mb)
+    {
+        // Not a click: the row being set to what was read.
+        if (!heapShown || heapBusy) return;
+        if (mb == NvHeap.Last.Mb) return;
+        heapBusy = true;
+        foreach (var b in heapButtons) b.IsEnabled = false;
+        HeapNote.Text = "Windows demande l'accord d'un administrateur…";
+        HeapDot.Fill = (Brush)Application.Current.Resources["Warn"];
+        var (state, error) = await System.Threading.Tasks.Task.Run(() => NvHeap.Set(config, mb));
+        heapBusy = false;
+        ShowHeap(state, error);
     }
 
     // ---- pads ----
@@ -206,7 +264,7 @@ public partial class MainWindow : Window
     {
         var checks = Checks.Run(config);
         ChecksList.ItemsSource = checks.Select(c => new CheckRow(
-            c.Name + (c.Ok ? "" : c.Needed ? " : manquant" : " : absent"),
+            c.Name + (c.Ok ? "" : " : " + (c.Miss ?? (c.Needed ? "manquant" : "absent"))),
             (Brush)Application.Current.Resources[c.Ok ? "Good" : c.Needed ? "Bad" : "Warn"],
             c.Detail)).ToList();
         bool ready = checks.All(c => c.Ok || !c.Needed);
