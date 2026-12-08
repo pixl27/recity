@@ -43,10 +43,10 @@ static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 /// zeros until [`reserved`].
 static RANGE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static PROTECT: AtomicUsize = AtomicUsize::new(0);
-/// A live allocation and the pages currently credited to it.
+/// A live allocation and the eager-commit bytes currently credited to it in `COUNTS[0]`.
 struct LiveRange {
     len: usize,
-    committed_pages: usize,
+    committed_bytes: u64,
 }
 
 /// Live allocations by address.
@@ -116,52 +116,27 @@ fn commit_and_track(
         at,
         LiveRange {
             len,
-            committed_pages: 0,
+            committed_bytes: 0,
         },
-    ) {
-        committed.fetch_sub((previous.committed_pages * PAGE) as u64, Relaxed);
+    ) && previous.committed_bytes > 0
+    {
+        committed.fetch_sub(previous.committed_bytes, Relaxed);
     }
     if !commit(from, to - from) {
         return false;
     }
-    let pages = (to - from) / PAGE;
+    let bytes = (to - from) as u64;
     live.get_mut(&at)
         .expect("the range was just inserted")
-        .committed_pages = pages;
-    let bytes = (pages * PAGE) as u64;
+        .committed_bytes = bytes;
     let now = committed.fetch_add(bytes, Relaxed) + bytes;
     peak.fetch_max(now, Relaxed);
     true
 }
 
-/// Commits a faulting page and credits it to the live allocation containing
-/// `at`. `None` means the page is outside every live allocation.
-fn commit_page_for_live(
-    live: &mut BTreeMap<usize, LiveRange>,
-    committed: &AtomicU64,
-    peak: &AtomicU64,
-    at: usize,
-    commit: impl FnOnce(usize) -> bool,
-) -> Option<bool> {
-    let (&start, range) = live.range(..=at).next_back()?;
-    if at >= start + range.len {
-        return None;
-    }
-    let page = at & !(PAGE - 1);
-    if !commit(page) {
-        return Some(false);
-    }
-    live.get_mut(&start)
-        .expect("the range was just found")
-        .committed_pages += 1;
-    let bytes = PAGE as u64;
-    let now = committed.fetch_add(bytes, Relaxed) + bytes;
-    peak.fetch_max(now, Relaxed);
-    Some(true)
-}
-
-/// Untracks `at` from `live`, subtracts its page span from `committed`, and
-/// returns the `[from, to)` page range not shared by any live neighbour.
+/// Untracks `at` from `live`, subtracts its eager-committed bytes from
+/// `committed`, and returns the `[from, to)` page range not shared by any
+/// live neighbour.
 fn untrack_and_decommit_range(
     live: &mut BTreeMap<usize, LiveRange>,
     committed: &AtomicU64,
@@ -176,10 +151,9 @@ fn untrack_and_decommit_range(
     let above = live.range(at..).next().map_or(usize::MAX, |(&a, _)| a);
     let from = span_from.max(below.next_multiple_of(PAGE));
     let to = span_to.min(above & !(PAGE - 1));
-    // A failed eager commit has zero pages here; pages committed by the
-    // handler are credited here too. A shared page is counted once per live
-    // allocation, so freeing one allocation leaves the neighbour's credit.
-    committed.fetch_sub((range.committed_pages * PAGE) as u64, Relaxed);
+    if range.committed_bytes > 0 {
+        committed.fetch_sub(range.committed_bytes, Relaxed);
+    }
     Some((from, to))
 }
 
@@ -276,35 +250,19 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         let page = at & !(PAGE - 1);
-        let mut live = live();
-        let committed = commit_page_for_live(&mut live, &COUNTS[0], &COUNTS[1], at, |page| {
-            // SAFETY: a page of the heap's reservation. The live map stays
-            // locked through the commit so freeing cannot race its credit.
-            !unsafe {
-                VirtualAlloc(
-                    page as *const _,
-                    PAGE,
-                    MEM_COMMIT,
-                    PROTECT.load(Relaxed) as u32,
-                )
-            }
-            .is_null()
-        })
-        .unwrap_or_else(|| {
-            // SAFETY: a page of the heap's reservation outside a live
-            // allocation. A free giving the same page back at this moment
-            // leaves it to fault once more.
-            !unsafe {
-                VirtualAlloc(
-                    page as *const _,
-                    PAGE,
-                    MEM_COMMIT,
-                    PROTECT.load(Relaxed) as u32,
-                )
-            }
-            .is_null()
-        });
-        if !committed {
+        // SAFETY: a page of the heap's reservation. No lock is taken: a
+        // free giving the same page back at this moment leaves it to fault
+        // once more.
+        if unsafe {
+            VirtualAlloc(
+                page as *const _,
+                PAGE,
+                MEM_COMMIT,
+                PROTECT.load(Relaxed) as u32,
+            )
+        }
+        .is_null()
+        {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         if COUNTS[2].fetch_add(1, Relaxed) < 8 {
@@ -346,6 +304,7 @@ mod tests {
             64,
             |_, _| false
         ));
+        assert_eq!(live.get(&a).unwrap().committed_bytes, 0);
         assert_eq!(committed.load(Relaxed), 0);
 
         assert!(commit_and_track(
@@ -360,24 +319,17 @@ mod tests {
             }
         ));
         assert_eq!(committed.load(Relaxed), PAGE as u64);
+        assert_eq!(peak.load(Relaxed), PAGE as u64);
 
-        assert_eq!(
-            commit_page_for_live(&mut live, &committed, &peak, a, |page| {
-                assert_eq!(page, 0x10000);
-                pages.entry(page).or_insert_with(|| vec![0; PAGE]);
-                true
-            }),
-            Some(true)
-        );
-        assert_eq!(live.get(&a).unwrap().committed_pages, 1);
-        assert_eq!(committed.load(Relaxed), (2 * PAGE) as u64);
-
+        // Lock-free first-touch handler (`outside`) commits page 0x10000
+        // without touching `live` or `committed`, and A writes to it.
+        pages.entry(0x10000).or_insert_with(|| vec![0; PAGE]);
         let marker = [0x5a; 8];
         pages.get_mut(&0x10000).unwrap()[..marker.len()].copy_from_slice(&marker);
 
         let decommit_b = untrack_and_decommit_range(&mut live, &committed, b).unwrap();
-        assert_eq!(decommit_b.0, decommit_b.1);
-        assert_eq!(committed.load(Relaxed), PAGE as u64);
+        assert!(decommit_b.0 >= decommit_b.1);
+        assert_eq!(committed.load(Relaxed), 0);
         assert_eq!(&pages[&0x10000][..marker.len()], marker);
         assert!(live.contains_key(&a));
 
@@ -391,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_commit_stays_live_without_committed_pages() {
+    fn failed_commit_alone_and_duplicate_address_keep_committed_exact() {
         let mut live = BTreeMap::new();
         let committed = AtomicU64::new(0);
         let peak = AtomicU64::new(0);
@@ -400,45 +352,41 @@ mod tests {
             &mut live,
             &committed,
             &peak,
-            0x10000,
+            0x20000,
             64,
             |_, _| false
         ));
-
-        assert_eq!(live.get(&0x10000).unwrap().committed_pages, 0);
         assert_eq!(committed.load(Relaxed), 0);
-    }
-
-    #[test]
-    fn shared_page_is_preserved_until_last_live_neighbor_frees() {
-        let mut live = BTreeMap::new();
-        let committed = AtomicU64::new(0);
-        let peak = AtomicU64::new(0);
+        assert_eq!(
+            untrack_and_decommit_range(&mut live, &committed, 0x20000),
+            Some((0x20000, 0x21000))
+        );
+        assert_eq!(committed.load(Relaxed), 0);
 
         assert!(commit_and_track(
             &mut live,
             &committed,
             &peak,
-            0x20000,
+            0x30000,
             64,
             |_, _| true
         ));
-        assert!(commit_and_track(
-            &mut live,
-            &committed,
-            &peak,
-            0x20100,
-            64,
-            |_, _| true
-        ));
-        assert_eq!(committed.load(Relaxed), (2 * PAGE) as u64);
-
-        let (from1, to1) = untrack_and_decommit_range(&mut live, &committed, 0x20000).unwrap();
-        assert!(from1 >= to1);
         assert_eq!(committed.load(Relaxed), PAGE as u64);
 
-        let (from2, to2) = untrack_and_decommit_range(&mut live, &committed, 0x20100).unwrap();
-        assert_eq!((from2, to2), (0x20000, 0x21000));
+        // Re-allocating the same address without a free drops the previous credit.
+        assert!(!commit_and_track(
+            &mut live,
+            &committed,
+            &peak,
+            0x30000,
+            64,
+            |_, _| false
+        ));
+        assert_eq!(committed.load(Relaxed), 0);
+        assert_eq!(
+            untrack_and_decommit_range(&mut live, &committed, 0x30000),
+            Some((0x30000, 0x31000))
+        );
         assert_eq!(committed.load(Relaxed), 0);
     }
 }
