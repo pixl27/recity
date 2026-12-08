@@ -16716,6 +16716,8 @@ mod scalar_scc_tests {
 
     const S_ADD_I32: u32 = 0x02;
     const S_SUB_I32: u32 = 0x03;
+    /// SOPK opcode.
+    const S_ADDK_I32: u32 = 0x0f;
     const S_MOV_B32: u32 = 0xBE80_0300;
     /// The 32-bit literal after the instruction.
     const LITERAL: u32 = 255;
@@ -16783,6 +16785,17 @@ mod scalar_scc_tests {
         ])
     }
 
+    /// `s4 = a`, then `s_addk_i32 s4, k` (k sign-extended from 16 bits),
+    /// then `s_cselect_b32 s5, 1, 0`.
+    fn picked_addk(a: i32, k: u16) -> String {
+        listing(&[
+            S_MOV_B32 | 4 << 16 | LITERAL,
+            a as u32,
+            0xB000_0000 | S_ADDK_I32 << 23 | 4 << 16 | u32::from(k),
+            sop2(0x0a, 5, ONE, ZERO),
+        ])
+    }
+
     #[test]
     fn emitted_scc_is_the_signed_overflow() {
         let one = listing(&[S_MOV_B32 | 5 << 16 | ONE]);
@@ -16819,6 +16832,29 @@ mod scalar_scc_tests {
             assert!(
                 got == *want,
                 "{name} {a}, {b}: SCC should be {}\n--- got\n{got}--- want\n{want}",
+                u8::from(overflow)
+            );
+        }
+        // s_addk_i32 at both ends of its 16-bit constant: 0x8000 is -32768
+        // and 0x7fff is 32767, so a zero-extended 0x8000 would get these wrong.
+        let addk = [
+            (i32::MAX, 0x7fff, true),
+            (i32::MIN, 0x8000, true),
+            (i32::MIN + 0x7fff, 0x8000, true),
+            (i32::MAX, 0x8000, false),
+            (i32::MIN, 0x7fff, false),
+            (i32::MAX - 0x7fff, 0x7fff, false),
+            (0, 0x8000, false),
+        ];
+        for (a, k, overflow) in addk {
+            let want = if overflow { &one } else { &zero };
+            let got = picked_addk(a, k);
+            assert!(
+                got == *want,
+                "s_addk_i32 {a}, {k:#x}: SCC should be {}
+--- got
+{got}--- want
+{want}",
                 u8::from(overflow)
             );
         }
