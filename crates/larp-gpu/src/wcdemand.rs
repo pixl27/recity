@@ -94,9 +94,8 @@ fn page_span(at: usize, len: usize) -> (usize, usize) {
     (at & !(PAGE - 1), (at + len).next_multiple_of(PAGE))
 }
 
-/// Commits `[from, to)` via `commit` and tracks `(at, len)` in `live` only
-/// when the commit succeeds, so failed commits never underflow `committed` on
-/// free or pin adjacent boundary pages.
+/// Tracks `(at, len)` in `live` before committing `[from, to)`, so a failed
+/// commit still protects the allocation's range from a neighbour's free.
 fn commit_and_track(
     live: &mut BTreeMap<usize, usize>,
     committed: &AtomicU64,
@@ -107,12 +106,9 @@ fn commit_and_track(
 ) -> bool {
     let len = len.max(1);
     let (from, to) = page_span(at, len);
+    live.insert(at, len);
     if !commit(from, to - from) {
         return false;
-    }
-    if let Some(prev_len) = live.insert(at, len) {
-        let (prev_from, prev_to) = page_span(at, prev_len);
-        committed.fetch_sub((prev_to - prev_from) as u64, Relaxed);
     }
     let now = committed.fetch_add((to - from) as u64, Relaxed) + (to - from) as u64;
     peak.fetch_max(now, Relaxed);
@@ -135,7 +131,11 @@ fn untrack_and_decommit_range(
     // What the commit counted and this does not give back stays counted
     // with the neighbours that share it: the figure is pages, not bytes
     // asked for, and a page two allocations share was counted by each.
-    committed.fetch_sub((span_to - span_from) as u64, Relaxed);
+    committed
+        .fetch_update(Relaxed, Relaxed, |current| {
+            Some(current.saturating_sub((span_to - span_from) as u64))
+        })
+        .ok();
     Some((from, to))
 }
 
@@ -280,16 +280,15 @@ mod tests {
             |_, _| false
         ));
 
-        assert!(!live.contains_key(&failed));
+        assert!(live.contains_key(&failed));
         assert_eq!(committed.load(Relaxed), PAGE as u64);
         assert_eq!(peak.load(Relaxed), PAGE as u64);
-        assert_eq!(
-            untrack_and_decommit_range(&mut live, &committed, failed),
-            None
-        );
-        assert_eq!(committed.load(Relaxed), PAGE as u64);
 
         let decommit = untrack_and_decommit_range(&mut live, &committed, neighbor);
+        assert_eq!(decommit, Some((0x10000, 0x10000)));
+        assert_eq!(committed.load(Relaxed), 0);
+
+        let decommit = untrack_and_decommit_range(&mut live, &committed, failed);
         assert_eq!(decommit, Some((0x10000, 0x11000)));
         assert_eq!(committed.load(Relaxed), 0);
     }
