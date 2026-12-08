@@ -156,6 +156,10 @@ struct Shared {
     streams: Vec<Mutex<Option<Stream>>>,
     /// Commands queued and not yet run: disconnecting waits for them.
     in_flight: AtomicU32,
+    /// Results of commands that asked for the event, done and not yet dequeued. Results are
+    /// handed out in queue order but streams finish on different threads, so a signalled result
+    /// can be done behind one that is not: then the event is set again when that one finishes.
+    owed: AtomicU32,
 }
 
 struct State {
@@ -168,6 +172,8 @@ struct State {
 
 /// One command's result, filled in by the thread that runs it.
 struct Slot {
+    /// The command asked for the result event (`SIGNAL`).
+    signal: bool,
     done: AtomicBool,
     result: Mutex<ApuResult>,
 }
@@ -193,6 +199,8 @@ struct Job {
     connection: usize,
     stream: usize,
     signal: bool,
+    /// Run on our threads: any command finishing sets the event while a signalled result is owed.
+    wake_owed: bool,
     command: Command,
     slot: Arc<Slot>,
 }
@@ -201,13 +209,13 @@ struct Job {
 // memory, which lives until every queued command has run (disconnect waits).
 unsafe impl Send for Job {}
 
-/// `LARP_AUDIO_ASYNC` (default on): Opus decoded and converted on our own
-/// threads, off the title's sound thread.
-fn asynchronous() -> bool {
+/// `LARP_AUDIO_ASYNC` (default on): Opus decoded and converted, and the DSP's
+/// convolution run (`dsp.rs`), on our own threads, off the title's sound thread.
+pub(crate) fn asynchronous() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = !cfg!(test) && std::env::var("LARP_AUDIO_ASYNC").map_or(true, |v| v.trim() != "0");
-        tracing::info!(on, threads = threads(), "audio decoder: decoded on our own threads (LARP_AUDIO_ASYNC)");
+        tracing::info!(on, "audio: Opus decode and DSP convolution on our own threads (LARP_AUDIO_ASYNC)");
         on
     })
 }
@@ -251,7 +259,7 @@ thread_local! {
 
 /// Runs one command on this thread and marks its result done.
 fn run(job: Job) {
-    let Job { shared, connection, stream, signal, command, slot } = job;
+    let Job { shared, connection, stream, signal, wake_owed, command, slot } = job;
     let mut result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut slot = shared.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
@@ -300,8 +308,12 @@ fn run(job: Job) {
     let _ = connection;
     report(&result.id, shared.process, &result);
     *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
+    if signal {
+        // Counted before it is done, so a dequeue never takes it off first.
+        shared.owed.fetch_add(1, Ordering::AcqRel);
+    }
     slot.done.store(true, Ordering::Release);
-    if signal && shared.event != 0 {
+    if shared.event != 0 && (signal || (wake_owed && shared.owed.load(Ordering::Acquire) != 0)) {
         // SAFETY: our event, closed only once nothing is in flight.
         unsafe { SetEvent(shared.event as HANDLE) };
     }
@@ -377,6 +389,7 @@ pub extern "system" fn XApuConnect(
             chunk: input.frames_per_output as usize,
             streams: (0..streams).map(|_| Mutex::new(None)).collect(),
             in_flight: AtomicU32::new(0),
+            owed: AtomicU32::new(0),
         }),
         state: Mutex::new(State {
             queued: vec![0; streams],
@@ -406,7 +419,9 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     let started = std::time::Instant::now();
     while connection.shared.in_flight.load(Ordering::Acquire) != 0 {
         if started.elapsed() > std::time::Duration::from_secs(5) {
-            tracing::warn!("audio decoder: commands still running at disconnect; its memory is kept");
+            // Their outputs are in the connection memory, so keeping it (and the event) is enough
+            // for them to finish safely; only that much leaks.
+            tracing::warn!("audio decoder: commands still running 5 s after disconnect; the connection's memory and event are kept (leaked) so they can finish");
             std::mem::forget(connection);
             return S_OK;
         }
@@ -453,6 +468,7 @@ pub extern "system" fn XApuEnqueueCommand(
         _ => return INVALID_COMMAND,
     };
     let slot = Arc::new(Slot {
+        signal: id.options & SIGNAL != 0,
         done: AtomicBool::new(false),
         result: Mutex::new(ApuResult {
             id,
@@ -473,6 +489,7 @@ pub extern "system" fn XApuEnqueueCommand(
         connection: handle as usize,
         stream,
         signal: id.options & SIGNAL != 0,
+        wake_owed: connection.asynchronous,
         command,
         slot: slot.clone(),
     };
@@ -484,7 +501,9 @@ pub extern "system" fn XApuEnqueueCommand(
         unsafe { total.write(state.commands) };
     }
     connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
-    drop(state);
+    // Handed on (or run) under the lock that put its result in the queue, so two title threads
+    // queueing to one stream have it run in the order their results come out. The channel is
+    // unbounded, and `run` never takes this lock.
     if connection.asynchronous {
         let workers = workers();
         let sent = workers[stream % workers.len()].lock().unwrap_or_else(|e| e.into_inner()).send(job);
@@ -494,6 +513,7 @@ pub extern "system" fn XApuEnqueueCommand(
     } else {
         run(job);
     }
+    drop(state);
     S_OK
 }
 
@@ -887,6 +907,10 @@ pub extern "system" fn XApuDequeueResult(handle: *mut Connection, out: *mut ApuR
     let Some(slot) = state.results.pop_front() else {
         return PENDING_RESULTS;
     };
+    if slot.signal {
+        // SAFETY: a connection from `XApuConnect`.
+        unsafe { &*handle }.shared.owed.fetch_sub(1, Ordering::AcqRel);
+    }
     let result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
     let stream = result.id.stream as usize;
     state.queued[stream] -= 1;
@@ -1543,6 +1567,67 @@ mod tests {
         assert_eq!(on_title, expected);
         assert_eq!(on_ours, expected);
         assert!(out_title == out_ours, "the same frames decoded on either thread");
+    }
+    /// A signalled result done behind an unsignalled one still running (another stream, another
+    /// thread): the event is set again when that one finishes, not only when the next signalled
+    /// command does. Run by hand in that order, so it does not depend on the threads' timing.
+    #[test]
+    fn a_signalled_result_behind_a_slower_one_still_wakes_the_title() {
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        let input = ConnectInput { process: DECODE_OPUS, streams: 2, commands_per_stream: 4, memory: 0x1_0000, frames_per_output: 0, options: RESULT_EVENT };
+        let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        // SAFETY: just connected.
+        let connection = unsafe { &*handle };
+        let event = connection.shared.event as HANDLE;
+        // SAFETY: our event; 0 ms, so it only reads it (and resets it if set).
+        let set = || unsafe { WaitForSingleObject(event, 0) } == 0;
+        let queue = |stream: u32, signal: bool| {
+            let mut command = id(NOTIFY, stream);
+            command.options = if signal { SIGNAL } else { 0 };
+            let slot = Arc::new(Slot {
+                signal,
+                done: AtomicBool::new(false),
+                result: Mutex::new(ApuResult {
+                    id: command,
+                    state: 0,
+                    state_data: 0,
+                    usec: 0,
+                    error: S_OK,
+                    frames: 0,
+                    output_length: 0,
+                    output: std::ptr::null_mut(),
+                    pitch: 1.0,
+                    input_length: 0,
+                    input: std::ptr::null(),
+                }),
+            });
+            let mut state = lock(connection);
+            state.queued[stream as usize] += 1;
+            state.results.push_back(slot.clone());
+            connection.shared.in_flight.fetch_add(1, Ordering::AcqRel);
+            Job { shared: connection.shared.clone(), connection: 0, stream: stream as usize, signal, wake_owed: true, command: Command::Notify, slot }
+        };
+        let dequeue = || {
+            let mut out = std::mem::MaybeUninit::<ApuResult>::zeroed();
+            XApuDequeueResult(handle, out.as_mut_ptr())
+        };
+        let slow = queue(0, false);
+        let fast = queue(1, true);
+        super::run(fast);
+        assert!(set(), "the signalled command sets the event");
+        assert_eq!(dequeue(), PENDING_RESULTS, "its result waits behind the unfinished one");
+        super::run(slow);
+        assert!(set(), "the one ahead finishing wakes the title again, a signalled result being owed");
+        assert_eq!(dequeue(), S_OK);
+        assert_eq!(dequeue(), S_OK);
+        assert_eq!(connection.shared.owed.load(Ordering::Acquire), 0);
+        let after = queue(0, false);
+        super::run(after);
+        assert!(!set(), "nothing owed: an unsignalled command does not wake it");
+        assert_eq!(dequeue(), S_OK);
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }
 

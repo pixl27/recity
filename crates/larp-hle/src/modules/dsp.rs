@@ -122,12 +122,7 @@ static LATE: AtomicU64 = AtomicU64::new(0);
 /// `LARP_AUDIO_ASYNC` (default on): convolution on our own threads, off the
 /// title's mixer thread.
 fn asynchronous() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !cfg!(test) && std::env::var("LARP_AUDIO_ASYNC").map_or(true, |v| v.trim() != "0");
-        tracing::info!(on, threads = threads(), "audio DSP: convolution on our own threads (LARP_AUDIO_ASYNC)");
-        on
-    })
+    super::apu::asynchronous()
 }
 
 /// Threads of ours for it (2).
@@ -310,7 +305,9 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     let since = std::time::Instant::now();
     while in_flight.load(Ordering::Acquire) != 0 {
         if since.elapsed() > std::time::Duration::from_secs(5) {
-            tracing::warn!("audio DSP: a stream's blocks still running after 5 s; the stream is left in place");
+            // The stream is kept (leaked), but the blocks may still write into buffers the title
+            // frees once this returns: a crash soon after this line may start here.
+            tracing::warn!("audio DSP: a stream's blocks still running 5 s after deactivate; the stream is left in place (leaked) and those blocks may still write to the title's buffers");
             return S_OK;
         }
         std::thread::yield_now();
