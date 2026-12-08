@@ -101,8 +101,9 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
-    D3D12_QUERY_HEAP_TYPE_TIMESTAMP, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_DATA_PIPELINE_STATISTICS1,
+    D3D12_QUERY_HEAP_DESC, D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+    D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12GraphicsCommandList, ID3D12QueryHeap,
     ID3D12Resource,
 };
@@ -126,6 +127,24 @@ pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_CARD_TIMES").is_ok_and(|value| !value.is_empty() && value != "0"))
 }
+
+/// With the sums on, `LARP_PIPE_STATS=1`: each list that takes timestamps
+/// also counts the card's pipeline statistics over its recording (a
+/// `PIPELINE_STATISTICS1` query from its first mark to its close), summed
+/// per frame in [`report`]: mesh groups' threads and the primitives they
+/// declare, the primitives the rasterizer was sent and those it drew.
+fn pipe_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| times() && std::env::var("LARP_PIPE_STATS").is_ok_and(|value| value == "1"))
+}
+
+/// The pipeline statistics of the lists landed since the last report, in
+/// the order of `D3D12_QUERY_DATA_PIPELINE_STATISTICS1`'s fields, and the
+/// lists they came from.
+static PIPE: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+
+/// The bytes of one list's pipeline statistics.
+const PIPE_BYTES: u64 = std::mem::size_of::<D3D12_QUERY_DATA_PIPELINE_STATISTICS1>() as u64;
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
@@ -185,6 +204,9 @@ struct Stamps {
     at: *const u64,
     /// The heap's timestamps: the bytes of half of `back`, over 8.
     count: u32,
+    /// With [`pipe_stats`]: a heap of one pipeline-statistics query, read
+    /// back behind both halves of `back`.
+    stats: Option<ID3D12QueryHeap>,
 }
 
 /// A place in a list where its work became another kind.
@@ -207,6 +229,9 @@ struct Marks {
     /// The close measured its read-back ([`PROBE_EVERY`]): one more
     /// timestamp is behind those, taken after a read-back.
     probed: bool,
+    /// The pipeline-statistics query ([`pipe_stats`]): 0 not begun, 1
+    /// begun at the first mark, 2 ended and read back at the close.
+    stats: u8,
 }
 
 // SAFETY: the pointer is into a mapped buffer the struct owns.
@@ -233,7 +258,7 @@ impl OnList {
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
-        (m.on, m.closed, m.probed) = (false, 0, false);
+        (m.on, m.closed, m.probed, m.stats) = (false, 0, false, 0);
     }
 }
 
@@ -253,7 +278,7 @@ fn stamps(count: u32) -> Option<Stamps> {
     let readback = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: u64::from(count) * 8 * 2,
+        Width: u64::from(count) * 8 * 2 + if pipe_stats() { PIPE_BYTES } else { 0 },
         Height: 1,
         DepthOrArraySize: 1,
         MipLevels: 1,
@@ -276,7 +301,18 @@ fn stamps(count: u32) -> Option<Stamps> {
         back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
+    let mut stats: Option<ID3D12QueryHeap> = None;
+    if pipe_stats() {
+        let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1, Count: 1, NodeMask: 0 };
+        // SAFETY: plain object creation. A device without the mesh
+        // statistics refuses it: the list then counts none.
+        if let Err(e) = unsafe { device.CreateQueryHeap(&desc, &mut stats) } {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| tracing::warn!("pipeline statistics (LARP_PIPE_STATS): no query heap ({e})"));
+            stats = None;
+        }
+    }
+    Some(Stamps { heap: heap?, back: back?, at: at.cast(), count, stats })
 }
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
@@ -325,9 +361,20 @@ fn marked(
         return;
     }
     let at = m.marks.len() as u32;
+    let mut begun = false;
     if let Some(stamps) = &m.stamps {
+        if at == 0
+            && let Some(stats) = &stamps.stats
+        {
+            // SAFETY: an open list and its own heap; ended at its close.
+            unsafe { list.BeginQuery(stats, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0) };
+            begun = true;
+        }
         // SAFETY: an open list and its own heap.
         unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+    }
+    if begun {
+        m.stats = 1;
     }
     m.marks.push(Mark { scope, name });
 }
@@ -365,7 +412,26 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
         }
         list.ResolveQueryData(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1 + u32::from(probed), &stamps.back, 0);
     }
-    (m.closed, m.probed) = (count as usize + 1, probed);
+    let mut stats = m.stats;
+    if stats == 1
+        && let Some(heap) = &stamps.stats
+    {
+        // SAFETY: an open list, the query it began at its first mark, and
+        // the room behind the buffer's two halves.
+        unsafe {
+            list.EndQuery(heap, D3D12_QUERY_TYPE_PIPELINE_STATISTICS1, 0);
+            list.ResolveQueryData(
+                heap,
+                D3D12_QUERY_TYPE_PIPELINE_STATISTICS1,
+                0,
+                1,
+                &stamps.back,
+                u64::from(stamps.count) * 16,
+            );
+        }
+        stats = 2;
+    }
+    (m.closed, m.probed, m.stats) = (count as usize + 1, probed, stats);
 }
 
 /// A list's read-back of its timestamps is on the card behind its last
@@ -750,6 +816,15 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if m.stats == 2 {
+        // SAFETY: the run is over; the close resolved the query behind the
+        // buffer's two halves (`count` timestamps each).
+        let s = unsafe { std::slice::from_raw_parts(stamps.at.add(stamps.count as usize * 2), 14) };
+        for (k, &v) in s.iter().enumerate() {
+            PIPE[k].fetch_add(v, Ordering::Relaxed);
+        }
+        PIPE[14].fetch_add(1, Ordering::Relaxed);
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -1068,6 +1143,27 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    if pipe_stats() {
+        let p: [u64; 15] = std::array::from_fn(|k| PIPE[k].swap(0, Ordering::Relaxed));
+        let f = |v: u64| v as f64 / frames / 1e3;
+        tracing::info!(
+            "the card's pipeline statistics (LARP_PIPE_STATS), per frame over {frames:.0} frames, in thousands, from {:.1} \
+             lists a frame: mesh threads {:.1}, mesh primitives declared {:.1}, input primitives {:.1} (vertices {:.1}), \
+             vertex shader runs {:.1}, primitives sent to the rasterizer {:.1}, primitives drawn {:.1}, pixel shader runs \
+             {:.1}, compute threads {:.1}, amplification threads {:.1}",
+            p[14] as f64 / frames,
+            f(p[12]),
+            f(p[13]),
+            f(p[1]),
+            f(p[0]),
+            f(p[2]),
+            f(p[5]),
+            f(p[6]),
+            f(p[7]),
+            f(p[10]),
+            f(p[11]),
+        );
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);

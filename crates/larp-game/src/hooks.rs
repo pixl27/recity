@@ -855,6 +855,38 @@ pub struct RenderPhases {
     pub id: usize,
     /// Our names for the numbers we know.
     pub names: &'static [(u32, &'static str)],
+    /// Where the recording workers take their tasks (`PhaseTasks`).
+    pub tasks: Option<PhaseTasks>,
+}
+
+/// The ring the render thread hands parallel render phases to its
+/// recording workers through (`frame_run_render_phases`): a task (48
+/// bytes: the phase's record at +0, its number at +8) is pushed under a
+/// lock and a semaphore is signalled; each worker
+/// (`frame_subrender_worker_main`) waits on the semaphore, takes the lock,
+/// takes the next entry in the order pushed and runs it. A run of parallel
+/// phases ends at the next serial one: the render thread pushes a null per
+/// worker, then waits for each task in the order pushed and enqueues its
+/// lists in that order, so the order the card gets the lists in does not
+/// depend on which worker records what or when.
+#[derive(Debug, Clone, Copy)]
+pub struct PhaseTasks {
+    /// The worker's `call lock` (rel32) right before it takes the next
+    /// entry; the lock is the ring's (the render thread pushes under it).
+    pub take_lock_call: usize,
+    pub take_lock_bytes: [u8; 5],
+    /// The ring: 128 pointers (a task, or null for "the run is over").
+    pub ring: usize,
+    /// The index (32 bits) of the entry taken last; the next is one past it, modulo 128.
+    pub taken: usize,
+    /// The number (32 bits) of entries pushed and not yet taken.
+    pub count: usize,
+    /// `frame_worker_tagged_wait_q(word, ...)`: a recording context whose
+    /// task's page reservation is spent sleeps here until the render thread
+    /// releases the task (bit 25 of its budget word at task+0x28), which it
+    /// does for each task in the order pushed, after the one before it is
+    /// done. Reached from some 800 places in the context's code.
+    pub release_wait: Function,
 }
 
 /// The title's statements that a range of its graphics heap (regions R2 to
@@ -1613,6 +1645,24 @@ const HOOKS: &[Hooks] = &[Hooks {
             (79, "g-buffer, hair"),
             (82, "g-buffer, last"),
         ],
+        // In `frame_subrender_worker_main` (title+0x43C4140): `call
+        // 0x4E9B640` with rcx the ring's lock (title+0x9C3BE30), then
+        // `inc [taken]`, wrap at 128, `mov r14, [ring + taken*8]`,
+        // `dec [count]`, unlock.
+        tasks: Some(PhaseTasks {
+            take_lock_call: 0x43C_42AC,
+            take_lock_bytes: [0xE8, 0x8F, 0x73, 0xAD, 0x00],
+            ring: 0x9C3_BA30,
+            taken: 0x9C3_BE4C,
+            count: 0x9C3_BE50,
+            // `push rsi; mov rax, gs:[58h]`; the instruction after (+0xD) is
+            // `subrender`'s `tag_index`, outside the bytes moved.
+            release_wait: Function {
+                rva: 0x3_7A50,
+                entry: &[0x56, 0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00],
+                rip_relative: &[],
+            },
+        }),
     }),
     global_tables: Some(GlobalTables {
         // Each begins with four pushes (r15, r14, r13, r12).

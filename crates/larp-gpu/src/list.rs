@@ -172,11 +172,34 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
+    let timed = LAYER_TIMES.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now);
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    if let Some(t) = timed {
+        LAYER_NS.with(|c| c.set(c.get() + t.elapsed().as_nanos() as u64));
+    }
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// With [`time_layer`] on: the nanoseconds this thread has spent in the
+/// lists' state methods ([`with_state`]: draws, dispatches, indirect
+/// executions and their binds, root and target settings), so far.
+static LAYER_TIMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    static LAYER_NS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Turns on the count of [`layer_ns`] (`LARP_PHASE_TIMES`).
+pub fn time_layer(on: bool) {
+    LAYER_TIMES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The calling thread's nanoseconds in the lists' state methods so far
+/// (0 unless [`time_layer`] is on).
+pub fn layer_ns() -> u64 {
+    LAYER_NS.with(std::cell::Cell::get)
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -972,14 +995,21 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
-    crate::dlssfg::discard_recording(this);
+    {
+        let _z = larp_tracy::zone_fine!("reset: frame generation's recording");
+        crate::dlssfg::discard_recording(this);
+    }
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
-    uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    {
+        let _z = larp_tracy::zone_fine!("reset: uploads");
+        uploads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
     // The parts of a recording that was cut and never submitted go with it
     // (a submission takes the parts it runs).
     {
+        let _z = larp_tracy::zone_fine!("reset: earlier parts");
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -994,9 +1024,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .clear();
     }
     with_state(this, |host, state| {
-        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.reset();
+        {
+            let _z = larp_tracy::zone_fine!("reset: list memo");
+            crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+        }
+        {
+            let _z = larp_tracy::zone_fine!("reset: host list");
+            host.reset();
+        }
         crate::cardzones::own(host, crate::cardzones::START);
+        let _z = larp_tracy::zone_fine!("reset: state");
         state.reset(pipeline);
     });
     S_OK
@@ -1101,6 +1138,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
             host.push(UAV_BARRIER);
+            crate::barstat::barrier(crate::barstat::K::LegacyUav, 1);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
@@ -2377,6 +2415,7 @@ fn count_draw() {
     // Only the debug report of attempted commands reads these counters.
     // Leave the native-frame and optional card timing measurements alone.
     if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    crate::barstat::work(false);
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2452,6 +2491,7 @@ pub(crate) fn take_indirect() -> u64 {
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
     if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    crate::barstat::work(true);
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

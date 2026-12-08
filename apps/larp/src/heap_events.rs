@@ -634,6 +634,7 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
     if !heapfeed::on() {
         return original(batch, b, c);
     }
+    let timed = crate::hooks::phase_times_on().then(std::time::Instant::now);
     if let Some((t, image)) = TABLE.get() {
         // SAFETY: the context of the keep-enqueue this call is nested in,
         // on this thread.
@@ -641,8 +642,19 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
         // SAFETY: the batch the title passed, alive for this call.
         unsafe { enqueue_pages(t, *image, batch, held) };
     }
-    original(batch, b, c)
+    let Some(start) = timed else { return original(batch, b, c) };
+    let ours = start.elapsed();
+    let result = original(batch, b, c);
+    let all = start.elapsed();
+    ENQUEUE_TIMES[0].fetch_add(1, Ordering::Relaxed);
+    ENQUEUE_TIMES[1].fetch_add(ours.as_nanos() as u64, Ordering::Relaxed);
+    ENQUEUE_TIMES[2].fetch_add((all - ours).as_nanos() as u64, Ordering::Relaxed);
+    result
 }
+
+/// With `LARP_PHASE_TIMES`: calls of [`enqueueing_lists`], nanoseconds in
+/// the layer's pages before the title's function, nanoseconds in it.
+pub(crate) static ENQUEUE_TIMES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// In place of `frame_gpuqueue_enqueue_batch(queue, batch, ...)`: the
 /// batch's freed pages are final; then the function.

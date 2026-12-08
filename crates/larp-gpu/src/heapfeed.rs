@@ -404,6 +404,76 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+
+    /// [`Feed::queue`] for an announcement: the upload memory of title bytes
+    /// `[from, to)` cut and their copy queued under the lock, the bytes left
+    /// for the caller to take with the lock let go (`takes`, counted in
+    /// [`TAKING`] until taken). With the check, or with `takes` full, the
+    /// bytes are taken here, as [`Feed::queue`] does.
+    fn reserve(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>, takes: &mut Takes) -> Result<(), Want> {
+        #[cfg(feature = "diagnostics")]
+        if self.model.is_some() {
+            return self.queue(start, from, to, made);
+        }
+        if takes.n == takes.items.len() {
+            return self.queue(start, from, to, made);
+        }
+        let len = (to - from) as u64;
+        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        TAKING.fetch_add(1, Ordering::Relaxed);
+        takes.items[takes.n] = (from, data as usize, to - from);
+        takes.n += 1;
+        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        Ok(())
+    }
+}
+
+/// Copies queued whose bytes their announcement takes with the feed's lock
+/// let go ([`Feed::reserve`]): a send waits, under the lock, until there are
+/// none ([`wait_taken`]). An announcement held all the others while it copied
+/// its bytes under the lock (one run's profile: half the time of the
+/// announcing threads, the title's draw-packet jobs, in the lock's wait).
+static TAKING: AtomicU64 = AtomicU64::new(0);
+
+/// The bytes an announcement takes with the lock let go: (title address,
+/// upload memory, bytes).
+struct Takes {
+    items: [(usize, usize, usize); 8],
+    n: usize,
+}
+
+impl Takes {
+    fn new() -> Self {
+        Takes { items: [(0, 0, 0); 8], n: 0 }
+    }
+
+    /// Takes the bytes, then counts them taken: the release orders the
+    /// copies (and drains the write-combined stores) before a send's look.
+    fn take_all(&mut self) {
+        if self.n == 0 {
+            return;
+        }
+        for &(from, data, len) in &self.items[..self.n] {
+            take(from, data as *mut u8, len);
+        }
+        TAKING.fetch_sub(self.n as u64, Ordering::Release);
+        self.n = 0;
+    }
+}
+
+/// Under the feed's lock, ahead of a send: waits until every copy queued has
+/// its bytes ([`TAKING`]). No copy is queued meanwhile (the lock is held),
+/// and the announcements that queued them take their bytes with no lock.
+fn wait_taken() {
+    let mut spins = 0u32;
+    while TAKING.load(Ordering::Acquire) != 0 {
+        spins += 1;
+        if spins < 128 {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -468,6 +538,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
+        crate::host::start_copy_pump();
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
@@ -628,9 +699,12 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
 /// Where a range needs upload memory not yet made, the feed's lock is let
 /// go while it is made ([`Feed`]) and the announcement goes on from that
 /// range with the lock taken again, the ranges worked out again with the
-/// card's own ranges as they are then. Each range's bytes are taken and
-/// its copy queued in one section of the lock, so a later copy of the same
-/// bytes holds later bytes.
+/// card's own ranges as they are then. Each range's copy is queued under
+/// the lock and its bytes taken right after the lock is let go
+/// ([`Feed::reserve`]); a send waits for them ([`wait_taken`]). Of two
+/// announcements of the same bytes the later one's copy lands later and
+/// holds bytes taken after its announcement: what the title announced last
+/// before a send is what the card has after it.
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -660,11 +734,12 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
+        let mut takes = Takes::new();
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                match feed.reserve(start, a, b, &mut made, &mut takes) {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -693,6 +768,8 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        // The bytes of the copies queued, with no lock held.
+        takes.take_all();
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else { return };
@@ -1643,7 +1720,14 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
-    tracing::debug!(
+    // With `LARP_CARD_TIMES` an INFO line: what each kind of announcement
+    // puts on the copy queue.
+    macro_rules! feed_say {
+        ($($t:tt)*) => {
+            if crate::cardzones::times() { tracing::info!($($t)*) } else { tracing::debug!($($t)*) }
+        };
+    }
+    feed_say!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \
          enqueue {:.1} ({:.2}), the material constants {:.1} \
@@ -1776,6 +1860,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         if feed.queued.is_empty() {
             return None;
         }
+        wait_taken();
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let heap = feed.heap.as_ref()?;
@@ -1785,6 +1870,24 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         lie(&queued);
     }
     Some((queued, buffer))
+}
+
+/// The copy pump (`crate::host`, `LARP_COPY_PUMP`): the copies queued so
+/// far, for the copy queue ahead of host submission `number` (the next one;
+/// the caller holds the submission lock), as [`take_for_send`]. None while a
+/// copy queued is of an upload buffer of its own (its retirement is the
+/// submission's): those wait for the submission's send.
+pub(crate) fn take_for_pump(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let mut feed = feed();
+    if feed.queued.is_empty() || feed.queued.iter().any(|q| q.arena.is_none()) {
+        return None;
+    }
+    wait_taken();
+    QUEUED.store(false, Ordering::Release);
+    let queued = std::mem::take(&mut feed.queued);
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+    let heap = feed.heap.as_ref()?;
+    Some((queued, heap.shadow.buffer.clone()))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1798,6 +1901,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         if feed.queued.is_empty() {
             return;
         }
+        wait_taken();
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let Some(heap) = &feed.heap else { return };

@@ -345,6 +345,15 @@ pub(crate) enum N {
     RootViewsSame,
     RootConstants,
     RootConstantsSame,
+    /// Measure of a cache of transient lists by content (`crate::draw`'s
+    /// `content_repeat`): lists built and keyed, those whose key (host list,
+    /// part, live serial, heap, moved count, layout, entries and their
+    /// records) a list built before in the same host list had, of those the
+    /// ones not built from the fill before, and their entries.
+    ContentKeyed,
+    ContentRepeat,
+    ContentRepeatFresh,
+    ContentRepeatFreshEntries,
     /// Draws and dispatches dropped for a table nothing described.
     Dropped,
     /// Fills whose layout has +10 or +12 set.
@@ -375,6 +384,12 @@ const TOGETHER: u32 = 256;
 /// additions each); and only where a report is printed (a diagnostics
 /// build, or with the card's time). What is rare and says a premise is
 /// wrong is counted at once, always.
+/// Whether [`add`] counts what it is given beside the rare counts: what a
+/// count costs to compute is spent only then.
+pub(crate) fn counting() -> bool {
+    cfg!(feature = "diagnostics") || crate::cardzones::times()
+}
+
 pub(crate) fn add(n: N, by: u64) {
     if matches!(n, N::Dropped | N::OddLayouts) {
         TOTAL[n as usize].fetch_add(by, Relaxed);
@@ -425,7 +440,9 @@ fn text(v: &[f64; COUNTS]) -> String {
          chunk; {:.1} draws or dispatches dropped for a table nothing described; {:.1} fills whose layout has +10 or +12 \
          set; {:.0} transient lists built from the list of the fill before at their root slot, {:.0} entries carried \
          from it, {:.0} of those lists in its place (no word changed); root arguments at a bind, sent and not sent as \
-         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}{}",
+         the host list had them: tables {:.0} and {:.0}, views {:.0} and {:.0}, blocks of constants {:.0} and {:.0}; \
+         transient lists keyed by content {:.0}, {:.0} of them with a key a list built before in the host list had, \
+         {:.0} of those not built from the fill before ({:.0} entries){}",
         at(N::Fills),
         at(N::BuiltTransient),
         at(N::BuiltPersistent),
@@ -452,6 +469,10 @@ fn text(v: &[f64; COUNTS]) -> String {
         at(N::RootViewsSame),
         at(N::RootConstants),
         at(N::RootConstantsSame),
+        at(N::ContentKeyed),
+        at(N::ContentRepeat),
+        at(N::ContentRepeatFresh),
+        at(N::ContentRepeatFreshEntries),
         carry_check_text(v),
     )
 }

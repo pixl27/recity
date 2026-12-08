@@ -2451,9 +2451,11 @@ impl State {
             input_index,
             input_copies,
         } = self;
+        let z = larp_tracy::zone_fine!("state clear: dynamic slots");
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        drop(z);
         *hud_radar_group = 0;
         *pipeline = 0;
         *heaps = [0; 2];
@@ -2494,11 +2496,18 @@ impl State {
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
+        let z = larp_tracy::zone_fine!("state clear: live");
         live.end();
+        drop(z);
+        let z = larp_tracy::zone_fine!("state clear: seen");
         seen.clear();
+        drop(z);
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
+        let z = larp_tracy::zone_fine!("state clear: table slots");
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        drop(z);
+        let z = larp_tracy::zone_fine!("state clear: persistent lists");
         for (_, mut b) in persistent.drain() {
             b.reuse();
             if built_pool.len() < BUILT_POOL_MOST {
@@ -2506,6 +2515,7 @@ impl State {
             }
         }
         persistent.reuse();
+        drop(z);
         if let Some(b) = lent.as_mut() {
             b.reuse();
         }
@@ -5790,6 +5800,10 @@ impl State {
                 && count == built.count
                 && names_the_same(&built.entries, &built.before, built.records.len())
                 && sized_for(count, built.words.len(), built.at.len());
+            if layout != 0 && tablefill::counting() {
+                let key = [self.part, list.id(), self.live.serial(), heap_key as u64, now.moved, u64::from(layout)];
+                content_repeat(key, &built.entries, |k| title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }), from_before);
+            }
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -7423,6 +7437,51 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
+/// Measure of a cache of transient tables' lists by content
+/// (`crate::tablefill::N::ContentKeyed`): a list about to be built is keyed
+/// by `key` (part, host list, live serial, heap, moved count, layout), its
+/// entries' shapes and their records (`record(k)`, none past the heap's
+/// end); counted as a repeat when a list built before on this thread in the
+/// same host list, part and live serial had the key. The keys seen are
+/// forgotten when those change.
+fn content_repeat(key: [u64; 6], entries: &[u32], record: impl Fn(u32) -> Option<[u64; 4]>, from_before: bool) {
+    use crate::tablefill::{self, N};
+    thread_local! {
+        static SEEN: std::cell::RefCell<([u64; 3], crate::host::FastSet<u64>)> =
+            std::cell::RefCell::new(([0; 3], Default::default()));
+    }
+    const SHAPE: u32 = tablefill::INDEX | 3 << tablefill::CLASS_SHIFT;
+    let mut h: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut mix = |v: u64| {
+        h = (h ^ v).wrapping_mul(0x0100_0000_01B3).rotate_left(29).wrapping_add(0x632B_E59B_D9B4_E019);
+    };
+    key.iter().for_each(|&v| mix(v));
+    for &e in entries {
+        mix(u64::from(e & SHAPE));
+        match record(e & tablefill::INDEX) {
+            Some(r) => r.iter().for_each(|&v| mix(v)),
+            None => mix(u64::MAX),
+        }
+    }
+    let repeat = SEEN.with(|s| {
+        let mut s = s.borrow_mut();
+        let owner = [key[0], key[1], key[2]];
+        if s.0 != owner {
+            s.0 = owner;
+            s.1.clear();
+        }
+        !s.1.insert(h)
+    });
+    tablefill::add(N::ContentKeyed, 1);
+    if repeat {
+        tablefill::add(N::ContentRepeat, 1);
+        if !from_before {
+            tablefill::add(N::ContentRepeatFresh, 1);
+            tablefill::add(N::ContentRepeatFreshEntries, entries.len() as u64);
+        }
+    }
+}
+
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
     let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;

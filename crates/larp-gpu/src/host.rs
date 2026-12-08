@@ -541,10 +541,13 @@ static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
 /// was sent and their bytes; then its lists (each an `ExecuteCommandLists`
 /// call of its own) and its fence signals.
-static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 2 * COPY_CLASSES + 2];
+static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2 * COPY_CLASSES + 3];
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
+/// The runs the copies were sent in ([`copy_runs`]): each run after a
+/// send's first stands behind a barrier on the copy queue.
+const COPY_RUN_COUNT: usize = 2 * COPY_CLASSES + 2;
 
 /// What a copy on the copy queue carries (for the counts only).
 #[derive(Clone, Copy)]
@@ -621,6 +624,101 @@ impl Spans {
 }
 
 mod copy_stream;
+
+#[cfg(test)]
+mod copy_engine_bench;
+
+/// `copies` with every byte written once: by the last copy, in the order
+/// taken, that writes it (it holds the latest bytes). A copy part of whose
+/// bytes later copies write keeps only its other bytes, as copies of their
+/// own (`at` and `offset` moved together); one all of whose bytes they
+/// write is left out. `None` when no two copies to one buffer share a byte:
+/// nothing to trim. What it gives has no byte two copies write, so
+/// [`copy_runs`] makes it one run, which the copy queue runs with no
+/// barrier inside it, and each byte ends as the runs of the untrimmed
+/// copies would leave it (`LARP_OPT_COPY_TRIM=0`: not trimmed).
+fn trimmed<'a>(copies: &[CopyRef<'a>]) -> Option<Vec<CopyRef<'a>>> {
+    let pieces = trim_core(copies.len(), |i| {
+        let c = &copies[i];
+        (c.to.as_raw() as usize, c.at, c.len)
+    })?;
+    Some(
+        pieces
+            .into_iter()
+            .map(|(i, at, len)| {
+                let c = &copies[i];
+                CopyRef { class: c.class, to: c.to, from: c.from, offset: c.offset + (at - c.at), at, len }
+            })
+            .collect(),
+    )
+}
+
+/// [`trimmed`] on `n` copies (`get(i)`: destination, offset, length, in the
+/// order taken): the pieces kept, as (copy, offset, length), in the order
+/// taken. Copies of no byte are left out.
+fn trim_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Option<Vec<(usize, u64, u64)>> {
+    if n < 2 {
+        return None;
+    }
+    let mut order: Vec<(usize, u64, u64)> = (0..n)
+        .map(&get)
+        .filter(|&(_, _, len)| len > 0)
+        .map(|(to, at, len)| (to, at, at.saturating_add(len)))
+        .collect();
+    order.sort_unstable();
+    let mut meet = false;
+    let mut last: Option<(usize, u64)> = None;
+    for &(to, at, end) in &order {
+        match &mut last {
+            Some((t, reach)) if *t == to => {
+                if at < *reach {
+                    meet = true;
+                    break;
+                }
+                *reach = (*reach).max(end);
+            }
+            _ => last = Some((to, end)),
+        }
+    }
+    if !meet {
+        return None;
+    }
+    // From the last copy back: per destination, the bytes later copies write.
+    let mut written: FastMap<usize, Spans> = FastMap::default();
+    let mut scratch = Vec::new();
+    let mut out = Vec::with_capacity(n + n / 4);
+    for i in (0..n).rev() {
+        let (to, at, len) = get(i);
+        if len == 0 {
+            continue;
+        }
+        let end = at.saturating_add(len);
+        let spans = written.entry(to).or_default();
+        let mut pos = at;
+        if let Some((_, &e)) = spans.0.range(..=pos).next_back()
+            && e > pos
+        {
+            pos = e;
+        }
+        if pos < end {
+            for (&s, &e) in spans.0.range(pos..end) {
+                if s > pos {
+                    out.push((i, pos, s - pos));
+                }
+                pos = pos.max(e);
+                if pos >= end {
+                    break;
+                }
+            }
+            if pos < end {
+                out.push((i, pos, end - pos));
+            }
+        }
+        spans.add(at, end, &mut scratch);
+    }
+    out.reverse();
+    Some(out)
+}
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -928,6 +1026,53 @@ mod oversized_generation_tests {
 mod copy_runs_tests {
     use super::*;
 
+    /// Trimmed copies, run in any order, leave every destination byte as
+    /// the untrimmed copies run in order do, and no two share a byte.
+    #[test]
+    fn trimmed_copies_leave_the_same_bytes() {
+        let mut seed = 7u64;
+        let mut rand = |m: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % m
+        };
+        for trial in 0..3000 {
+            let n = 1 + (trial % 40) as usize;
+            // (destination, offset, length); the source byte of copy i at k is i * 1000 + k.
+            let copies: Vec<(usize, u64, u64)> = (0..n).map(|_| (rand(3) as usize, rand(64), rand(24))).collect();
+            let mut want = vec![[u64::MAX; 96]; 3];
+            for (i, &(to, at, len)) in copies.iter().enumerate() {
+                for k in 0..len {
+                    want[to][(at + k) as usize] = i as u64 * 1000 + k;
+                }
+            }
+            let Some(pieces) = trim_core(n, |i| copies[i]) else {
+                // Nothing meets: running them in any order gives `want`.
+                let mut seen = vec![[false; 96]; 3];
+                for &(to, at, len) in &copies {
+                    for k in at..at + len {
+                        assert!(!seen[to][k as usize], "trial {trial}: copies meet but were not trimmed");
+                        seen[to][k as usize] = true;
+                    }
+                }
+                continue;
+            };
+            let mut got = vec![[u64::MAX; 96]; 3];
+            let mut seen = vec![[false; 96]; 3];
+            for &(i, at, len) in pieces.iter().rev() {
+                let (to, from, _) = copies[i];
+                assert!(len > 0 && at >= from && at + len <= from + copies[i].2, "trial {trial}: piece outside its copy");
+                for k in at..at + len {
+                    assert!(!seen[to][k as usize], "trial {trial}: two pieces write one byte");
+                    seen[to][k as usize] = true;
+                    got[to][k as usize] = i as u64 * 1000 + (k - from);
+                }
+            }
+            assert_eq!(got, want, "trial {trial}: {copies:?}");
+            let runs = copy_runs_core(pieces.len(), |p| (copies[pieces[p].0].0, pieces[p].1, pieces[p].2));
+            assert_eq!(runs.len(), 1, "trial {trial}: trimmed copies in more than one run");
+        }
+    }
+
     #[test]
     fn repeated_copy_spans_keep_the_last_input_index() {
         let mut batch = Vec::new();
@@ -1045,7 +1190,7 @@ mod copy_runs_tests {
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
 /// not reached. Said only when there is something to say.
 pub(crate) fn copy_line(frames: f64) {
-    let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
+    let c: [u64; 2 * COPY_CLASSES + 3] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
@@ -1062,8 +1207,9 @@ pub(crate) fn copy_line(frames: f64) {
     }
     copy_say!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
-         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
-         signals; host submissions put behind it {:.1}, of them {:.1} it had not reached",
+         ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} runs (each after \
+         a list's first behind a barrier), {:.1} fence signals; host submissions put behind it {:.1}, of them {:.1} \
+         it had not reached; sends of the copy pump {:.1} (fed heap copies {:.1})",
         h.0,
         h.1,
         o.0,
@@ -1073,10 +1219,89 @@ pub(crate) fn copy_line(frames: f64) {
         w.0,
         w.1,
         n(c[COPY_LIST_COUNT]),
+        n(c[COPY_RUN_COUNT]),
         n(c[COPY_SIGNAL_COUNT]),
         n(waits[0]),
         n(waits[1]),
+        n(PUMPED[0].swap(0, Ordering::Relaxed)),
+        n(PUMPED[1].swap(0, Ordering::Relaxed)),
     );
+}
+
+/// Held by a send of the copy pump from its take to its send to the copy
+/// queue, and by a submission while its queue is put behind the copy queue
+/// ([`Host::behind_copies`]).
+static COPY_ORDER: Mutex<()> = Mutex::new(());
+
+/// The copy pump's sends and the fed heap's copies they carried, since the
+/// last line ([`copy_line`]).
+static PUMPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// `LARP_COPY_PUMP=<microseconds>` (200 or more): a thread that sends the
+/// fed heap's queued copies (`crate::heapfeed`) to the copy queue every
+/// that often, between host submissions, instead of only ahead of the next
+/// one. Measured (c1, 08/12): the graphics queue stood 2.9 ms a frame
+/// behind its waits for the copy queue, 9.3 of 9.4 submissions a frame
+/// finding the copies sent just before them not done (~4,700 copies, 26 MB a
+/// frame of the fed heap). Sent earlier, the copy engine works beside the
+/// graphics queue's lists, and a submission waits for what came since the
+/// last send only. Started once, when the fed heap is made.
+pub(crate) fn start_copy_pump() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let Some(us) = std::env::var("LARP_COPY_PUMP").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&us| us >= 200)
+    else {
+        return;
+    };
+    ONCE.call_once(|| {
+        let spawned = std::thread::Builder::new().name("larp-copypump".into()).spawn(move || {
+            let every = std::time::Duration::from_micros(us);
+            loop {
+                std::thread::sleep(every);
+                if !crate::heapfeed::queued() {
+                    continue;
+                }
+                if let Some(host) = host() {
+                    host.pump_heap();
+                }
+            }
+        });
+        match spawned {
+            Ok(_) => tracing::info!(us, "copy pump: the fed heap's copies go to the copy queue this often between submissions (LARP_COPY_PUMP)"),
+            Err(e) => tracing::warn!(error = %e, "copy pump: no thread"),
+        }
+    });
+}
+
+impl Host {
+    /// One send of the copy pump ([`start_copy_pump`]): with the submission
+    /// lock free, the fed heap's queued copies go to the copy queue ahead of
+    /// the next host submission (its number: the lock is held, and a
+    /// submission takes its number under it), which goes behind them
+    /// ([`Host::behind_copies`]) as behind those its own send makes; the
+    /// arenas' pieces and the copy lists are kept until that submission has
+    /// finished, as for its own send. With the lock taken, nothing: the
+    /// submission sends them itself.
+    ///
+    /// Not under the submission lock, which a submission holds from its
+    /// plan to its copy-back, waits included (q1: 2.1 sends a frame): under
+    /// [`COPY_ORDER`], from the take to the send, which a submission's
+    /// [`Host::behind_copies`] also takes. So a submission either goes
+    /// behind a pump's whole send or finds its copies not yet taken (and
+    /// takes them itself), and the number the pump reads is that of a
+    /// submission that has not passed its wait for the copy queue yet, or
+    /// a later one.
+    fn pump_heap(&self) {
+        let _order = COPY_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+        let number = STARTED.load(Ordering::Acquire) + 1;
+        let Some((queued, buffer)) = crate::heapfeed::take_for_pump(number) else { return };
+        let copies: Vec<CopyRef<'_>> = queued
+            .iter()
+            .map(|q| CopyRef { class: CopyClass::Heap, to: &buffer, from: &q.buffer, offset: q.offset, at: q.at, len: q.len })
+            .collect();
+        self.copy_send_refs(number, &copies);
+        PUMPED[0].fetch_add(1, Ordering::Relaxed);
+        PUMPED[1].fetch_add(copies.len() as u64, Ordering::Relaxed);
+    }
 }
 
 /// A retired object, dropped on whatever thread finishes the submission.
@@ -2270,14 +2495,27 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
         return None;
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
-    tracing::debug!(
-        "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
-         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
-         something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
-         the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
-        busy
-    );
+    // `LARP_CARD_CLOCK=1`: the line at info, which a release build logs
+    // (its most verbose level).
+    static AT_INFO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let at_info = *AT_INFO.get_or_init(|| std::env::var("LARP_CARD_CLOCK").is_ok_and(|v| !v.is_empty() && v != "0"));
+    macro_rules! clock_line {
+        ($level:ident) => {
+            tracing::$level!(
+                "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
+                 {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
+                 had not submitted; the submitting thread stood waiting for the card {stood:.1} ms; both host queues had \
+                 something of ours to run, neither standing at a wait for the other, {both:.1} ms; standing at a wait for \
+                 the other queue: the graphics queue {graphics:.1} ms, the compute queue {compute:.1} ms",
+                busy
+            )
+        };
+    }
+    if at_info {
+        clock_line!(info);
+    } else {
+        clock_line!(debug);
+    }
     Some(busy)
 }
 
@@ -2448,8 +2686,39 @@ pub fn on_frame_thread(start: fn()) {
 /// threads (pipeline compiles, writers, watchers, the window) do not call
 /// it.
 pub(crate) fn frame_thread() {
+    raise_frame_thread();
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
+    }
+}
+
+/// `LARP_FRAME_PRIORITY`: a Win32 thread priority (-2 to 2, or 15) that
+/// the layer's frame threads and the title's thread that submits lists
+/// take; unset or anything else, they keep the normal one.
+fn frame_priority() -> Option<i32> {
+    static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
+    *PRIORITY.get_or_init(|| {
+        let p = std::env::var("LARP_FRAME_PRIORITY")
+            .ok()
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .filter(|p| (-2..=2).contains(p) || *p == 15)?;
+        tracing::info!(
+            priority = p,
+            "the layer's frame threads and the title's submitting thread run at this thread priority (LARP_FRAME_PRIORITY)"
+        );
+        Some(p)
+    })
+}
+
+/// Sets the calling thread to [`frame_priority`], once per thread.
+pub(crate) fn raise_frame_thread() {
+    thread_local!(static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+    if RAISED.with(|r| r.replace(true)) {
+        return;
+    }
+    if let Some(p) = frame_priority() {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(p)) };
     }
 }
 
@@ -3198,6 +3467,10 @@ fn create() -> windows::core::Result<Host> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
+        // LARP_D3D12_BACKGROUND=off turns it off, to measure that: on a
+        // 6-core processor the six threads took ~1.4 processors all through
+        // a play run (z1), next to the title's.
+        background_work(&device);
         // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
@@ -3427,6 +3700,213 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
     Ok(device)
+}
+
+/// `LARP_D3D12_BACKGROUND`: the runtime's background work (the driver
+/// compiling shaders again on the "D3D Background Thread"s,
+/// `ID3D12Device6::SetBackgroundProcessingMode`; both modes below need
+/// Windows' developer mode).
+/// - `off`: off from the start, what it measured discarded
+///   (`DISABLE_BACKGROUND_WORK`, `DISCARD_PREVIOUS`). z4: the mesh
+///   pipelines' draws then took 12.2 ms of the card a frame, 7.9 with it.
+/// - `commit:<s>[:off]`: <s> seconds after the device is made, the driver
+///   is asked to compile what it measured at once, on every processor
+///   (`COMMIT_RESULTS_HIGH_PRIORITY`), and the time until it says it is
+///   done is logged; with `:off`, the work is then turned off, its results
+///   kept (`KEEP_ALL`).
+///
+/// Anything else, or unset, leaves the runtime's own choice.
+/// `LARP_D3D12_BACKGROUND=cores:<n>`: the runtime's "D3D Background
+/// Thread"s, which re-optimize the card's programs at the lowest priority,
+/// kept on the host's last `n` cores (CPU sets), looked for every two
+/// seconds. At the lowest priority they still take the second hardware
+/// thread of a core a frame thread runs on, and with it a share of that
+/// core; here they take only what those cores leave.
+fn confine_background(n: usize) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE, LocalFree};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::SystemInformation::{
+        CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentProcessId, GetThreadDescription, OpenThread, SetThreadSelectedCpuSets,
+        THREAD_QUERY_LIMITED_INFORMATION, THREAD_SET_LIMITED_INFORMATION,
+    };
+    let mut len = 0u32;
+    let mut buf: Vec<u64>;
+    // SAFETY: a size query, then a buffer of that size (in u64s: the
+    // entries hold 64-bit fields).
+    unsafe {
+        GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, GetCurrentProcess(), 0);
+        buf = vec![0u64; (len as usize).div_ceil(8)];
+        if GetSystemCpuSetInformation(buf.as_mut_ptr().cast(), len, &mut len, GetCurrentProcess(), 0) == 0 {
+            tracing::warn!("host device: the host did not describe its CPU sets; the runtime's background threads are not confined");
+            return;
+        }
+    }
+    let bytes = buf.as_ptr().cast::<u8>();
+    let mut sets: Vec<(u8, u32)> = Vec::new();
+    let mut at = 0usize;
+    while at + std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>() <= len as usize {
+        // SAFETY: an entry of what the call returned, read unaligned.
+        let info = unsafe { bytes.add(at).cast::<SYSTEM_CPU_SET_INFORMATION>().read_unaligned() };
+        if info.Size == 0 {
+            break;
+        }
+        if info.Type == CpuSetInformation {
+            // SAFETY: the union's only member, for an entry of this type.
+            let c = unsafe { info.Anonymous.CpuSet };
+            sets.push((c.CoreIndex, c.Id));
+        }
+        at += info.Size as usize;
+    }
+    let mut cores: Vec<u8> = sets.iter().map(|s| s.0).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    if cores.len() <= n {
+        tracing::warn!(cores = cores.len(), n, "host device: too few host cores; the runtime's background threads are not confined");
+        return;
+    }
+    let kept = cores[cores.len() - n..].to_vec();
+    let ids: Vec<u32> = sets.iter().filter(|s| kept.contains(&s.0)).map(|s| s.1).collect();
+    tracing::info!(cores = ?kept, sets = ?ids, "host device: the runtime's background threads are kept on these host cores (LARP_D3D12_BACKGROUND)");
+    let _ = std::thread::Builder::new().name("larp-bgcores".into()).spawn(move || {
+        // SAFETY: no arguments.
+        let pid = unsafe { GetCurrentProcessId() };
+        // The threads whose description was read (named ones are not read again).
+        let mut named = std::collections::HashSet::new();
+        let mut confined = 0usize;
+        loop {
+            // SAFETY: a snapshot of the system's threads, walked and closed
+            // here; each thread of this process opened, read, set and closed.
+            unsafe {
+                let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if !snap.is_null() && snap != INVALID_HANDLE_VALUE {
+                    let mut e: THREADENTRY32 = std::mem::zeroed();
+                    e.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                    let mut ok = Thread32First(snap, &mut e) != 0;
+                    while ok {
+                        if e.th32OwnerProcessID == pid && !named.contains(&e.th32ThreadID) {
+                            let h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SET_LIMITED_INFORMATION, 0, e.th32ThreadID);
+                            if !h.is_null() {
+                                let mut name: windows_sys::core::PWSTR = std::ptr::null_mut();
+                                if GetThreadDescription(h, &mut name) >= 0 && !name.is_null() {
+                                    let mut k = 0usize;
+                                    while *name.add(k) != 0 {
+                                        k += 1;
+                                    }
+                                    let text = String::from_utf16_lossy(std::slice::from_raw_parts(name, k));
+                                    LocalFree(name.cast());
+                                    if !text.is_empty() {
+                                        named.insert(e.th32ThreadID);
+                                        if text.starts_with("D3D Background Thread")
+                                            && SetThreadSelectedCpuSets(h, ids.as_ptr(), ids.len() as u32) != 0
+                                        {
+                                            confined += 1;
+                                            tracing::info!(thread = e.th32ThreadID, name = %text, confined, "host device: a background thread of the runtime confined");
+                                        }
+                                    }
+                                }
+                                CloseHandle(h);
+                            }
+                        }
+                        ok = Thread32Next(snap, &mut e) != 0;
+                    }
+                    CloseHandle(snap);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    });
+}
+
+fn background_work(device: &ID3D12Device) {
+    let Ok(value) = std::env::var("LARP_D3D12_BACKGROUND") else {
+        return;
+    };
+    let value = value.trim().to_ascii_lowercase();
+    let d6 = match device.cast::<ID3D12Device6>() {
+        Ok(d6) => d6,
+        Err(e) => {
+            tracing::warn!(error = %e, "host device: no ID3D12Device6, the runtime's background work stays as it is");
+            return;
+        }
+    };
+    let set = |d6: &ID3D12Device6, mode, action, what: &str| {
+        // SAFETY: a live device; no event, no answer asked.
+        match unsafe { d6.SetBackgroundProcessingMode(mode, action, None, None) } {
+            Ok(()) => tracing::info!("host device: the runtime's background work {what} (LARP_D3D12_BACKGROUND)"),
+            Err(e) => tracing::warn!(error = %e, "host device: the runtime's background work could not be {what}"),
+        }
+    };
+    if value == "off" {
+        set(
+            &d6,
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+            D3D12_MEASUREMENTS_ACTION_DISCARD_PREVIOUS,
+            "is off",
+        );
+        return;
+    }
+    if let Some(n) = value.strip_prefix("cores:").and_then(|n| n.trim().parse::<usize>().ok()).filter(|&n| n >= 1) {
+        confine_background(n);
+        return;
+    }
+    let Some(rest) = value.strip_prefix("commit:") else {
+        return;
+    };
+    let mut parts = rest.split(':');
+    let secs: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let then_off = parts.next() == Some("off");
+    struct Device6(ID3D12Device6);
+    // SAFETY: D3D12 devices are free-threaded.
+    unsafe impl Send for Device6 {}
+    let d6 = Device6(d6);
+    let _ = std::thread::Builder::new().name("larp-bgwork".into()).spawn(move || {
+        let d6 = d6;
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+        // SAFETY: an auto-reset event, unnamed.
+        let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+            return;
+        };
+        let mut further = windows::core::BOOL(0);
+        let start = std::time::Instant::now();
+        // SAFETY: a live device, a live event, a local the call writes.
+        let asked = unsafe {
+            d6.0.SetBackgroundProcessingMode(
+                D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED,
+                D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS_HIGH_PRIORITY,
+                Some(event),
+                Some(&raw mut further),
+            )
+        };
+        match asked {
+            Ok(()) => {
+                tracing::info!(after_s = secs, "host device: the driver is asked to compile what it measured now (LARP_D3D12_BACKGROUND)");
+                // SAFETY: the live event.
+                let waited = unsafe { WaitForSingleObject(event, 900_000) };
+                tracing::info!(
+                    ms = start.elapsed().as_millis() as u64,
+                    done = waited == windows::Win32::Foundation::WAIT_OBJECT_0,
+                    further_measurements_wanted = further.as_bool(),
+                    "host device: the driver's background compiles are done (LARP_D3D12_BACKGROUND)"
+                );
+            }
+            Err(e) => tracing::warn!(error = %e, "host device: the driver could not be asked to compile what it measured"),
+        }
+        if then_off {
+            set(
+                &d6.0,
+                D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+                "is off from now on, its results kept",
+            );
+        }
+        // SAFETY: the event made above, no longer used.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+    });
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
@@ -8454,6 +8934,17 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        let kept;
+        let copies = match crate::perf_flags::opt_copy_trim().then(|| trimmed(copies)).flatten() {
+            Some(t) => {
+                kept = t;
+                &kept[..]
+            }
+            None => copies,
+        };
+        if copies.is_empty() {
+            return;
+        }
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -8464,6 +8955,7 @@ impl Host {
         if count == 0 {
             return;
         }
+        COPY_COUNTS[COPY_RUN_COUNT].fetch_add(count as u64, Ordering::Relaxed);
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
                 let c = &copies[i];
@@ -8579,6 +9071,9 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
+        // Behind a send of the copy pump's that has taken its copies, never
+        // between its take and its send ([`Host::pump_heap`]).
+        let _order = COPY_ORDER.lock().unwrap_or_else(|e| e.into_inner());
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -12792,6 +13287,7 @@ impl HostList {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
             // What shaders of this list wrote to the copy before, first.
+            crate::barstat::barrier(crate::barstat::K::CardConstants, 1);
             self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                 Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                 ..Default::default()
@@ -15233,6 +15729,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            crate::barstat::report(line_frames);
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

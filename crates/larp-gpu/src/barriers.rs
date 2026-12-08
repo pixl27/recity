@@ -989,6 +989,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
+    crate::barstat::barrier(crate::barstat::K::LayerWaits, 1);
     record(&list.list7, &[wait.global()], &[]);
 }
 
@@ -1058,6 +1059,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
+        if crate::barstat::on() {
+            for g in &read.kept {
+                crate::barstat::title_global(kind(g), g);
+            }
+            crate::barstat::barrier(crate::barstat::K::Textures, read.textures.len() as u64);
+            if crate::barstat::skip_shading() {
+                let before = read.kept.len();
+                read.kept.retain(|g| !matches!(kind(g), crate::barstat::K::Shading));
+                crate::barstat::note(crate::barstat::K::Skipped, (before - read.kept.len()) as u64);
+            }
+            if !(read.kept.is_empty() && read.textures.is_empty()) {
+                crate::barstat::note(crate::barstat::K::TitleCalls, 1);
+            }
+        }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
             if !read.kept.is_empty() {
                 list.noted_barrier();
@@ -1077,6 +1092,31 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.twins.clear();
         read.orders_indirect
     })
+}
+
+/// What a global barrier of the title's orders, for `crate::barstat`: the
+/// execute-indirect fetch after it, a copy on a side, everything on a side,
+/// shader stages (compute or all shading) on both sides with shader
+/// accesses only (unordered access, shader resource), or other stages.
+pub(crate) fn kind(g: &Global) -> crate::barstat::K {
+    use crate::barstat::K;
+    const SHADING: u32 = SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING;
+    const SHADER_ACCESS: u32 = ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE;
+    if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 || g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+        K::Indirect
+    } else if (g.sync[0] | g.sync[1]) & SYNC_COPY != 0
+        || (g.access[0] | g.access[1]) & (ACCESS_COPY_DEST | ACCESS_COPY_SOURCE) != 0
+    {
+        K::Copy
+    } else if (g.sync[0] | g.sync[1]) & SYNC_ALL != 0 {
+        K::All
+    } else if g.sync.iter().all(|&s| s != 0 && s & !SHADING == 0)
+        && g.access.iter().all(|&a| a != 0 && a & !SHADER_ACCESS == 0)
+    {
+        K::Shading
+    } else {
+        K::Other
+    }
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture
@@ -1105,6 +1145,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);
+    crate::barstat::barrier(crate::barstat::K::SyncWaits, 1);
     record(&list.list7, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);

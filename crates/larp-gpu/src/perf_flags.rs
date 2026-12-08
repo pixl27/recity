@@ -35,6 +35,15 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// Copies of one send to the copy queue trimmed to the bytes no later copy
+/// of the send writes (`crate::host` `trimmed`), so that they need no
+/// barrier between them.
+#[inline]
+pub(crate) fn opt_copy_trim() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_OPT_COPY_TRIM", "copy-queue overlap trimming")
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

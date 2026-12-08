@@ -1185,23 +1185,445 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
-    let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
-    let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
-    let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
-    let result = original(phase);
-    larp_hle::cardzones::title_records(before);
+    let priority = RENDER_PRIORITY.load(Ordering::Relaxed);
+    if priority != i32::MIN {
+        thread_local! {
+            static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !RAISED.replace(true) {
+            // SAFETY: the current thread's pseudo handle.
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    priority,
+                )
+            };
+        }
+    }
+    let solo_on = SOLO.get().filter(|s| s.phase == id);
+    if let Some(s) = solo_on {
+        solo(s, true);
+    }
+    let timed = PHASE_ORDER.load(Ordering::Relaxed).then(std::time::Instant::now);
+    let measured =
+        PHASE_TIMES.load(Ordering::Relaxed).then(|| (std::time::Instant::now(), thread_cycles(), larp_gpu::list::layer_ns()));
+    let result = if larp_tracy::ON {
+        let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
+        let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
+        let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+        let result = original(phase);
+        larp_hle::cardzones::title_records(before);
+        result
+    } else {
+        original(phase)
+    };
+    if let Some(s) = solo_on {
+        solo(s, false);
+    }
+    if timed.is_some()
+        && let Some(slot) = PROMOTED.iter().find(|p| p.load(Ordering::Relaxed) == phase)
+    {
+        slot.store(0, Ordering::Release);
+    }
+    if let Some(start) = timed
+        && let Some(cost) = PHASE_COST.get(id as usize)
+    {
+        // Microseconds, a running mean over about eight runs of the phase.
+        let now = start.elapsed().as_micros().min(u128::from(u32::MAX / 8)) as u32;
+        let old = cost.load(Ordering::Relaxed);
+        cost.store(if old == 0 { now.max(1) } else { (old * 7 + now) / 8 }.max(1), Ordering::Relaxed);
+    }
+    if let Some((start, cycles, layer)) = measured {
+        thread_local! {
+            static NOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        if !NOTED.replace(true) {
+            // SAFETY: no arguments.
+            let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+            PHASE_THREADS.lock().unwrap_or_else(|e| e.into_inner()).push(tid);
+        }
+        let wall = start.elapsed().as_nanos() as u64;
+        let cpu = thread_cycles().saturating_sub(cycles);
+        if let Some(t) = PHASE_WALL.get(id as usize) {
+            t.fetch_add(wall, Ordering::Relaxed);
+            PHASE_CYCLES[id as usize].fetch_add(cpu, Ordering::Relaxed);
+            PHASE_RUNS[id as usize].fetch_add(1, Ordering::Relaxed);
+            PHASE_LAYER[id as usize].fetch_add(larp_gpu::list::layer_ns().saturating_sub(layer), Ordering::Relaxed);
+        }
+        report_phase_times();
+    }
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
-/// render phase in the image at `base`, if it is a build we have it for,
-/// so the zones of the card's time are grouped by the phase whose work
-/// they are. Call before the title runs.
-pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+/// `LARP_PHASE_TIMES=1`: each phase's wall time and its thread's processor
+/// cycles in it, and the sleeps in the title's in-order page release
+/// (`frame_worker_tagged_wait_q`), printed every five seconds.
+static PHASE_TIMES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PHASE_WALL: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static PHASE_CYCLES: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static PHASE_RUNS: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+/// Nanoseconds of each phase spent in the layer's list state methods
+/// (`larp_gpu::list::layer_ns`: draws, dispatches and their binds).
+static PHASE_LAYER: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static RELEASE_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RELEASE_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RELEASE_WAIT_SLEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static RELEASE_WAIT: AtomicUsize = AtomicUsize::new(0);
+static PHASE_REPORT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// The threads that ran phases (the render thread and the recording workers), by id.
+static PHASE_THREADS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+/// `LARP_RENDER_PRIORITY`, or `i32::MIN` when unset.
+static RENDER_PRIORITY: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(i32::MIN);
+
+/// Whether `LARP_PHASE_TIMES` is on (for the other hooks' timings).
+pub(crate) fn phase_times_on() -> bool {
+    PHASE_TIMES.load(Ordering::Relaxed)
+}
+
+/// The calling thread's processor cycles so far.
+fn thread_cycles() -> u64 {
+    let mut cycles = 0u64;
+    // SAFETY: the current thread's pseudo handle and a local.
+    unsafe {
+        let _ = windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            &mut cycles,
+        );
+    }
+    cycles
+}
+
+/// In place of `frame_worker_tagged_wait_q(word, ...)`: the function,
+/// timed (it returns at once when the task is released, else sleeps on the
+/// worker's semaphore until the render thread releases it).
+extern "system" fn release_wait(word: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(RELEASE_WAIT.load(Ordering::Acquire)) };
+    let start = std::time::Instant::now();
+    let result = original(word, b, c, d);
+    let ns = start.elapsed().as_nanos() as u64;
+    RELEASE_WAITS.fetch_add(1, Ordering::Relaxed);
+    RELEASE_WAIT_NS.fetch_add(ns, Ordering::Relaxed);
+    if ns > 20_000 {
+        RELEASE_WAIT_SLEPT.fetch_add(1, Ordering::Relaxed);
+    }
+    result
+}
+
+/// Every five seconds: the phases' wall and processor time, and the
+/// release waits, per second.
+fn report_phase_times() {
+    let Ok(mut last) = PHASE_REPORT.try_lock() else { return };
+    let now = std::time::Instant::now();
+    let Some(since) = *last else {
+        *last = Some(now);
+        return;
+    };
+    let secs = now.duration_since(since).as_secs_f64();
+    if secs < 5.0 {
         return;
     }
-    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
+    *last = Some(now);
+    // Cycles to ns at the processor's base clock (QueryThreadCycleTime counts TSC ticks).
+    let ghz = tsc_ghz();
+    let mut rows: Vec<(u64, u64, u64, usize, u64)> = (0..256)
+        .map(|id| {
+            (
+                PHASE_WALL[id].swap(0, Ordering::Relaxed),
+                PHASE_CYCLES[id].swap(0, Ordering::Relaxed),
+                PHASE_RUNS[id].swap(0, Ordering::Relaxed),
+                id,
+                PHASE_LAYER[id].swap(0, Ordering::Relaxed),
+            )
+        })
+        .filter(|r| r.2 > 0)
+        .collect();
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    let wall: u64 = rows.iter().map(|r| r.0).sum();
+    let cpu: f64 = rows.iter().map(|r| r.1 as f64 / ghz).sum();
+    let layer: u64 = rows.iter().map(|r| r.4).sum();
+    let heaviest: Vec<String> = rows
+        .iter()
+        .take(14)
+        .map(|(w, c, n, id, l)| {
+            format!(
+                "{id} {:.1}/{:.1} layer {:.1} ({:.0}/s)",
+                *w as f64 / 1e6 / secs,
+                *c as f64 / ghz / 1e6 / secs,
+                *l as f64 / 1e6 / secs,
+                *n as f64 / secs
+            )
+        })
+        .collect();
+    tracing::info!(
+        "phase times: of all phases' wall time, {:.1} ms of each second in the layer's list state methods (draws, dispatches, binds)",
+        layer as f64 / 1e6 / secs
+    );
+    let waits = RELEASE_WAITS.swap(0, Ordering::Relaxed);
+    let wait_ns = RELEASE_WAIT_NS.swap(0, Ordering::Relaxed);
+    let slept = RELEASE_WAIT_SLEPT.swap(0, Ordering::Relaxed);
+    tracing::info!(
+        "phase times (LARP_PHASE_TIMES), ms of each second: all phases {:.1} wall, {:.1} on a processor; release waits {:.0}/s, \
+         {:.1} ms (over 20 µs: {:.0}/s); heaviest as phase wall/processor (runs a second): {}",
+        wall as f64 / 1e6 / secs,
+        cpu / 1e6 / secs,
+        waits as f64 / secs,
+        wait_ns as f64 / 1e6 / secs,
+        slept as f64 / secs,
+        heaviest.join("; ")
+    );
+    let threads = PHASE_THREADS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    tracing::info!(
+        "phase times: threads that ran phases (render thread and recording workers): {}",
+        threads.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    );
+    let [calls, ours, orig] = crate::heap_events::ENQUEUE_TIMES.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "phase times: the title's enqueue of lists (frame_gpuqueue_enqueue_lists, the render thread's in-order loop): \
+         {:.0} calls/s; the layer's pages before it {:.1} ms/s, the title's function {:.1} ms/s",
+        calls as f64 / secs,
+        ours as f64 / 1e6 / secs,
+        orig as f64 / 1e6 / secs,
+    );
+}
+
+/// The time-stamp counter's ticks per nanosecond, measured once.
+fn tsc_ghz() -> f64 {
+    static GHZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *GHZ.get_or_init(|| {
+        let start = std::time::Instant::now();
+        // SAFETY: reads the time-stamp counter.
+        let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let t1 = unsafe { core::arch::x86_64::_rdtsc() };
+        (t1 - t0) as f64 / start.elapsed().as_nanos() as f64
+    })
+}
+
+/// Whether the recording workers take the costliest waiting phase first
+/// (`LARP_PHASE_ORDER=on` or a cap, off by default), and the phases'
+/// recent costs.
+static PHASE_ORDER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PHASE_COST: [std::sync::atomic::AtomicU32; 256] = [const { std::sync::atomic::AtomicU32::new(0) }; 256];
+/// The ring's lock as the title had it, and the ring's addresses.
+static TASK_LOCK: AtomicUsize = AtomicUsize::new(0);
+static TASK_RING: AtomicUsize = AtomicUsize::new(0);
+static TASK_TAKEN: AtomicUsize = AtomicUsize::new(0);
+static TASK_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Tasks moved ahead, for the log.
+static TASKS_MOVED: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of the worker's call of the ring's lock before it takes the
+/// next task: the lock, then, with it held, the costliest task among
+/// those waiting (by its phase's recent cost) swapped into the next place.
+/// The title keeps the order it enqueues the tasks' lists in (the order
+/// pushed): only which worker records which phase when changes, as it
+/// already does from frame to frame.
+extern "system" fn take_costliest(lock: usize) -> u64 {
+    // SAFETY: the title's lock function, which the call site called.
+    let lock_fn: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(TASK_LOCK.load(Ordering::Relaxed)) };
+    let result = lock_fn(lock);
+    let ring = TASK_RING.load(Ordering::Relaxed) as *mut usize;
+    // At most `cap` tasks taken ahead of their turn run at once, so a worker
+    // is always left for the first task in the ring: the oldest unfinished
+    // task is then always running, and released, and the frame ends (all
+    // workers on tasks taken ahead, each asleep until an older one is
+    // released, was u1's freeze).
+    let cap = PHASE_ORDER_CAP.load(Ordering::Relaxed);
+    if PROMOTED.iter().filter(|p| p.load(Ordering::Relaxed) != 0).count() >= cap {
+        return result;
+    }
+    // SAFETY: the title's ring, its index and count, read and written under
+    // its lock, which this thread holds; a task is 48 bytes with its
+    // phase's record at +0 and number at +8.
+    unsafe {
+        let taken = (TASK_TAKEN.load(Ordering::Relaxed) as *const u32).read() as usize;
+        let count = (TASK_COUNT.load(Ordering::Relaxed) as *const i32).read();
+        if count > 1 {
+            let at = |k: usize| ring.add((taken + 1 + k) % 128);
+            let cost = |task: usize| {
+                let id = ((task + 8) as *const u32).read() as usize;
+                PHASE_COST.get(id).map_or(0, |c| c.load(Ordering::Relaxed))
+            };
+            let first = at(0).read();
+            if first != 0 {
+                let head_cost = cost(first);
+                let (mut best, mut best_cost) = (0usize, head_cost);
+                for k in 1..(count as usize).min(128) {
+                    let task = at(k).read();
+                    if task == 0 {
+                        break;
+                    }
+                    let c = cost(task);
+                    if c > best_cost {
+                        (best, best_cost) = (k, c);
+                    }
+                }
+                // Only a phase long enough to be worth it.
+                if best != 0 && best_cost >= 2_000 {
+                    let moved = at(best).read();
+                    let record = (moved as *const usize).read();
+                    if PROMOTED.iter().any(|p| p.compare_exchange(0, record, Ordering::AcqRel, Ordering::Relaxed).is_ok()) {
+                        // Put in front and the ones before it one place back:
+                        // the oldest task is the next one taken. A swap sent
+                        // it `best` places back, behind tasks whose workers
+                        // then slept until it was released (y4's freeze at a
+                        // load: 64 places).
+                        for k in (1..=best).rev() {
+                            at(k).write(at(k - 1).read());
+                        }
+                        at(0).write(moved);
+                        let n = TASKS_MOVED.fetch_add(1, Ordering::Relaxed) + 1;
+                        if matches!(n, 1 | 1_000 | 100_000) {
+                            let id = ((moved + 8) as *const u32).read();
+                            tracing::info!(
+                                "phase order: {n} tasks taken ahead of their turn so far (this one phase {id}, {best_cost} µs,                                  {best} places ahead; at most {cap} at once)"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// The records of the phases taken ahead of their turn and not yet done
+/// (0: a free slot), and how many may run at once.
+static PROMOTED: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
+static PHASE_ORDER_CAP: AtomicUsize = AtomicUsize::new(4);
+
+/// `LARP_SOLO_CORE=<phase>[:<core>]`: while that phase records, its thread
+/// has a host core to itself, both of the core's hardware threads (the
+/// process's other threads are kept off the core for that time), so no
+/// other thread shares the core's units with the frame's longest serial
+/// task. `core`: the host core's number in the host's order, the last one
+/// unless given. Off unless set.
+struct Solo {
+    phase: u32,
+    /// The CPU sets of the core, and those of the process's others.
+    mine: Vec<u32>,
+    rest: Vec<u32>,
+}
+static SOLO: std::sync::OnceLock<Solo> = std::sync::OnceLock::new();
+
+/// [`Solo`] from `LARP_SOLO_CORE`, if set and the host describes its cores.
+fn solo_from_env() -> Option<Solo> {
+    use windows_sys::Win32::System::SystemInformation::{CpuSetInformation, GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let v = std::env::var("LARP_SOLO_CORE").ok()?;
+    let mut parts = v.trim().split(':');
+    let phase = parts.next()?.trim().parse::<u32>().ok()?;
+    let wanted = parts.next().and_then(|c| c.trim().parse::<usize>().ok());
+    let mut len = 0u32;
+    // SAFETY: a size query, then the buffer of that size (in u64s: the
+    // entries hold 64-bit fields).
+    let mut buf: Vec<u64>;
+    unsafe {
+        GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, GetCurrentProcess(), 0);
+        buf = vec![0u64; (len as usize).div_ceil(8)];
+        if GetSystemCpuSetInformation(buf.as_mut_ptr().cast(), len, &mut len, GetCurrentProcess(), 0) == 0 {
+            tracing::warn!("hook: the host did not describe its CPU sets; LARP_SOLO_CORE is not applied");
+            return None;
+        }
+    }
+    let bytes = buf.as_ptr().cast::<u8>();
+    // (core, set id) of each CPU set of the process's group.
+    let mut sets: Vec<(u8, u32)> = Vec::new();
+    let mut at = 0usize;
+    while at + std::mem::size_of::<SYSTEM_CPU_SET_INFORMATION>() <= len as usize {
+        // SAFETY: an entry of what the call returned, read unaligned.
+        let info = unsafe { bytes.add(at).cast::<SYSTEM_CPU_SET_INFORMATION>().read_unaligned() };
+        if info.Size == 0 {
+            break;
+        }
+        if info.Type == CpuSetInformation {
+            // SAFETY: the union's only member, for an entry of this type.
+            let c = unsafe { info.Anonymous.CpuSet };
+            sets.push((c.CoreIndex, c.Id));
+        }
+        at += info.Size as usize;
+    }
+    let mut cores: Vec<u8> = sets.iter().map(|s| s.0).collect();
+    cores.sort_unstable();
+    cores.dedup();
+    if cores.len() < 3 {
+        tracing::warn!(cores = cores.len(), "hook: too few host cores to give one to a phase; LARP_SOLO_CORE is not applied");
+        return None;
+    }
+    let core = cores[wanted.unwrap_or(cores.len() - 1).min(cores.len() - 1)];
+    let mine: Vec<u32> = sets.iter().filter(|s| s.0 == core).map(|s| s.1).collect();
+    let rest: Vec<u32> = sets.iter().filter(|s| s.0 != core).map(|s| s.1).collect();
+    tracing::info!(
+        phase,
+        core,
+        mine = ?mine,
+        others = rest.len(),
+        "hook: while this phase records, its thread has this host core to itself (LARP_SOLO_CORE)"
+    );
+    Some(Solo { phase, mine, rest })
+}
+
+/// Gives the calling thread the [`Solo`] core (`on`), or gives the core back.
+fn solo(s: &Solo, on: bool) {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadSelectedCpuSets};
+    // SAFETY: pseudo handles of this process and thread, and the lists'
+    // pointers and lengths.
+    unsafe {
+        if on {
+            SetProcessDefaultCpuSets(GetCurrentProcess(), s.rest.as_ptr(), s.rest.len() as u32);
+            SetThreadSelectedCpuSets(GetCurrentThread(), s.mine.as_ptr(), s.mine.len() as u32);
+        } else {
+            SetThreadSelectedCpuSets(GetCurrentThread(), std::ptr::null(), 0);
+            SetProcessDefaultCpuSets(GetCurrentProcess(), std::ptr::null(), 0);
+        }
+    }
+}
+
+/// Detours the title's call of a render phase in the image at `base`, if
+/// it is a build we have it for: in a build that is a profiler's client,
+/// so the zones of the card's time are grouped by the phase whose work
+/// they are; with `LARP_PHASE_ORDER` (off by default), to time each phase,
+/// so the recording workers take the costliest waiting phase first; with
+/// `LARP_PHASE_TIMES`, `LARP_RENDER_PRIORITY` or `LARP_SOLO_CORE`, for
+/// those. With none of them, nothing is placed. Call before the title runs.
+pub fn render_phases(blake3_hex: &str, base: usize) {
+    // Off by default: a task taken ahead of its turn can sleep in the title's in-order page release
+    // (`frame_worker_tagged_wait_q`) until every task pushed before it is done, and with all workers
+    // so asleep the frame never ends (seen: u1, 07/12).
+    // LARP_PHASE_ORDER=on, or the most tasks taken ahead at once (1 to 7; on is 4).
+    let order = match std::env::var("LARP_PHASE_ORDER").ok().map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if v == "on" => true,
+        Some(v) => match v.parse::<usize>() {
+            Ok(cap @ 1..=7) => {
+                PHASE_ORDER_CAP.store(cap, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        },
+        None => false,
+    };
+    let times = std::env::var("LARP_PHASE_TIMES").is_ok_and(|v| !v.is_empty() && v != "0");
+    PHASE_TIMES.store(times, Ordering::Relaxed);
+    larp_gpu::list::time_layer(times);
+    // LARP_RENDER_PRIORITY: a Win32 thread priority (-2 to 2, or 15) for the
+    // render thread and the recording workers, set by each as it first runs a
+    // phase. Unset: the title's own.
+    let priority = std::env::var("LARP_RENDER_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|p| (-2..=2).contains(p) || *p == 15);
+    if let Some(p) = priority {
+        RENDER_PRIORITY.store(p, Ordering::Relaxed);
+        tracing::info!(priority = p, "hook: the render thread and the recording workers run at this thread priority (LARP_RENDER_PRIORITY)");
+    }
+    let solo_set = solo_from_env().is_some_and(|s| SOLO.set(s).is_ok());
+    if !larp_tracy::ON && !order && !times && priority.is_none() && !solo_set {
+        return;
+    }
+    const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases, and the workers take \
+                           the phases in the title's order";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
         return;
@@ -1224,7 +1646,52 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
         Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
+        Err(e) => {
+            tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva);
+            return;
+        }
+    }
+    if times {
+        tsc_ghz();
+        if let Some(tasks) = phases.tasks {
+            let f = tasks.release_wait;
+            // SAFETY: the table is for this exact image (its hash), mapped at
+            // `base`, and no title code runs yet.
+            match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, release_wait as *const () as usize, &RELEASE_WAIT) } {
+                Ok(()) => tracing::info!("hook: phase times on (LARP_PHASE_TIMES); the release waits timed at title+{:#x}", f.rva),
+                Err(e) => tracing::warn!("hook: the release wait at title+{:#x} not timed: {e}", f.rva),
+            }
+        }
+    }
+    if !order {
+        return;
+    }
+    let Some(tasks) = phases.tasks else {
+        tracing::warn!("hook: none for this build (the recording workers' ring): the workers take the phases in the title's order");
+        return;
+    };
+    let call = base + tasks.take_lock_call;
+    // The lock the call reaches: rel32 from the instruction's end.
+    let rel = i32::from_le_bytes([tasks.take_lock_bytes[1], tasks.take_lock_bytes[2], tasks.take_lock_bytes[3], tasks.take_lock_bytes[4]]);
+    TASK_LOCK.store((call as isize + 5 + rel as isize) as usize, Ordering::Relaxed);
+    TASK_RING.store(base + tasks.ring, Ordering::Relaxed);
+    TASK_TAKEN.store(base + tasks.taken, Ordering::Relaxed);
+    TASK_COUNT.store(base + tasks.count, Ordering::Relaxed);
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet; the bytes are compared first.
+    match unsafe { larp_loader::call_site(call, &tasks.take_lock_bytes, take_costliest as *const () as usize) } {
+        Ok(()) => {
+            PHASE_ORDER.store(true, Ordering::Relaxed);
+            tracing::info!(
+                "hook: the recording workers take the costliest waiting phase first (title+{:#x}; LARP_PHASE_ORDER; off by \
+                 default)",
+                tasks.take_lock_call
+            );
+        }
+        Err(e) => tracing::warn!(
+            "hook: the workers' take at title+{:#x} not placed: {e}; they take the phases in the title's order",
+            tasks.take_lock_call
+        ),
     }
 }
 

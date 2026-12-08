@@ -216,23 +216,39 @@ const PLACES: usize = 256;
 struct Place {
     at: AtomicUsize,
     sums: [AtomicU64; 4],
+    /// The threads that called from it since the last report: the first
+    /// one's id, and whether another called too (1).
+    tid: AtomicU64,
+    several: AtomicU64,
 }
 
-static SLEEPS: [Place; PLACES + 1] =
-    [const { Place { at: AtomicUsize::new(0), sums: [const { AtomicU64::new(0) }; 4] } }; PLACES + 1];
+static SLEEPS: [Place; PLACES + 1] = [const {
+    Place {
+        at: AtomicUsize::new(0),
+        sums: [const { AtomicU64::new(0) }; 4],
+        tid: AtomicU64::new(0),
+        several: AtomicU64::new(0),
+    }
+}; PLACES + 1];
 
-/// The sums of the place `key`, which takes a free one the first time.
-fn place(key: usize) -> &'static [AtomicU64; 4] {
+/// The place `key`, which takes a free one the first time.
+fn place(key: usize) -> &'static Place {
     for place in &SLEEPS[..PLACES] {
         let at = match place.at.load(Relaxed) {
             0 => place.at.compare_exchange(0, key, Relaxed, Relaxed).err().unwrap_or(key),
             at => at,
         };
         if at == key {
-            return &place.sums;
+            return place;
         }
     }
-    &SLEEPS[PLACES].sums
+    &SLEEPS[PLACES]
+}
+
+/// The calling thread's id.
+fn thread_id() -> u64 {
+    // SAFETY: no arguments.
+    u64::from(unsafe { windows::Win32::System::Threading::GetCurrentThreadId() })
 }
 
 /// Two `Sleep` calls from one place on one thread are passes of one loop
@@ -252,7 +268,14 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
         return sleep();
     }
     let key = at + 1;
-    let sums = place(key);
+    let p = place(key);
+    let sums = &p.sums;
+    let tid = thread_id();
+    match p.tid.compare_exchange(0, tid, Relaxed, Relaxed) {
+        Ok(_) => {}
+        Err(first) if first != tid => p.several.store(1, Relaxed),
+        Err(_) => {}
+    }
     let began = Instant::now();
     if let Some((last, returned)) = LAST_SLEEP.get()
         && last == key
@@ -272,11 +295,12 @@ pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
 
 /// The report's line for the title's `Sleep` calls.
 fn sleeps(frames: f64) {
-    let mut places: Vec<(usize, [u64; 4])> = SLEEPS
+    let mut places: Vec<(usize, [u64; 4], u64, bool)> = SLEEPS
         .iter()
         .filter_map(|p| {
             let sums = p.sums.each_ref().map(|c| c.swap(0, Relaxed));
-            (sums[0] > 0).then(|| (p.at.load(Relaxed), sums))
+            let (tid, several) = (p.tid.swap(0, Relaxed), p.several.swap(0, Relaxed) != 0);
+            (sums[0] > 0).then(|| (p.at.load(Relaxed), sums, tid, several))
         })
         .collect();
     if places.is_empty() {
@@ -288,17 +312,18 @@ fn sleeps(frames: f64) {
     let named: Vec<String> = places
         .iter()
         .take(12)
-        .map(|&(at, [calls, asleep, between, most])| {
+        .map(|&(at, [calls, asleep, between, most], tid, several)| {
             let place = match at {
                 0 => "further places".to_owned(),
                 1 => "below the title's image".to_owned(),
                 at => format!("+{:#x}", at - 1),
             };
             format!(
-                "{place} Sleep({most}) {:.1} calls, {:.3} ms asleep, {:.3} ms between the calls of a loop",
+                "{place} Sleep({most}) {:.1} calls, {:.3} ms asleep, {:.3} ms between the calls of a loop, thread {tid}{}",
                 calls as f64 / frames,
                 ms(asleep),
-                ms(between)
+                ms(between),
+                if several { " and others" } else { "" }
             )
         })
         .collect();
