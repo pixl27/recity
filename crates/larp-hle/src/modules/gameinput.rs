@@ -1044,6 +1044,8 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        #[cfg(windows)]
+        mouse::retake_after_release();
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();

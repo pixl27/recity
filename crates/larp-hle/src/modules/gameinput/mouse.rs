@@ -144,6 +144,9 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// The capture was let go because the window lost focus; taken back once it is
+/// in front again (instead of waiting for a click, which a pad player never makes).
+static FOCUS_RELEASED: AtomicBool = AtomicBool::new(false);
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
 /// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
@@ -2190,6 +2193,7 @@ struct MockOsState {
     raw_mouse_delta: Option<(i32, i32)>,
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
+    foreground: usize,
 }
 
 #[cfg(all(windows, test))]
@@ -2487,6 +2491,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         } else {
             hide_cursor_on_this_thread(target);
         }
+        FOCUS_RELEASED.store(false, Ordering::Relaxed);
         true
     } else {
         let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2554,6 +2559,47 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
             | wm::WM_MOUSEWHEEL
     );
     MapRoute { let_go: true, to_map }
+}
+
+/// A let-go for the map, the F10 menu or a focus loss was taken back only on a
+/// mouse move (or click), which a pad player never makes: the pointer stayed on
+/// screen. Called from each input poll; once the map / menu is shut or the
+/// window is in front again it nudges the window (`WM_NULL`), whose handling
+/// takes the mouse back.
+#[cfg(windows)]
+pub(super) fn retake_after_release() {
+    let hwnd = raw_input_hwnd();
+    // While the menu or the map is open the handler would not take it back: no nudge.
+    if hwnd == 0 || !mnk_enabled() || crate::settings::is_open() {
+        return;
+    }
+    let pending = MAP_RELEASED.load(Ordering::Relaxed)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+        || (FOCUS_RELEASED.load(Ordering::Relaxed) && os_is_foreground(hwnd));
+    if pending && !crate::mapmouse::is_map_active() {
+        os_post_cursor_sync(hwnd);
+    }
+}
+
+/// Before a focus loss lets the mouse go: whether it was held (or only let go
+/// for the map / menu), so it is taken back once the window is in front again.
+#[cfg(windows)]
+fn note_focus_release(target: usize) {
+    if owns_capture(target)
+        || MAP_RELEASED.load(Ordering::Relaxed)
+        || MENU_CAPTURE.load(Ordering::Relaxed) != MENU_CAP_IDLE
+    {
+        FOCUS_RELEASED.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+fn os_is_foreground(hwnd: usize) -> bool {
+    #[cfg(test)]
+    if let Some(fg) = with_mock_os(|mock| mock.foreground) {
+        return fg == hwnd;
+    }
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as usize == hwnd }
 }
 
 #[cfg(windows)]
@@ -2649,14 +2695,16 @@ pub fn handle_window_message(
             return false;
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
-        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+        || (FOCUS_RELEASED.load(Ordering::Relaxed) && os_is_foreground(target)))
+        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT | wm::WM_NULL)
         && !menu_open
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         && set_capture(hwnd, true)
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        FOCUS_RELEASED.store(false, Ordering::Relaxed);
     }
 
     match message {
@@ -2677,6 +2725,7 @@ pub fn handle_window_message(
         }
         wm::WM_KILLFOCUS => {
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                note_focus_release(target);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
@@ -2687,6 +2736,7 @@ pub fn handle_window_message(
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                    note_focus_release(target);
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
@@ -2710,6 +2760,7 @@ pub fn handle_window_message(
                 cleared_raw_target || owns_window_focus(0, raw_input_hwnd(), target)
             };
             if target != 0 && owns_focus {
+                FOCUS_RELEASED.store(false, Ordering::Relaxed);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
@@ -4653,8 +4704,16 @@ mod tests {
                 raw_mouse_delta: None,
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
+                foreground: 0,
             });
             Self
+        }
+
+        fn set_foreground(hwnd: usize) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.foreground = hwnd;
+            }
         }
 
         fn set_register_result(ok: bool) {
@@ -4753,6 +4812,7 @@ mod tests {
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            FOCUS_RELEASED.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
@@ -4781,6 +4841,7 @@ mod tests {
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            FOCUS_RELEASED.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
@@ -4933,6 +4994,71 @@ mod tests {
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
         crate::settings::set_menu_open_for_test(false);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closed_map_menu_or_refocus_takes_the_mouse_back_without_a_mouse_move() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1003;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        let retaken_by_the_poll = || {
+            let _ = MockOsGuard::take_ops();
+            retake_after_release();
+            assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::PostCursorSync(TEST_RAW)]);
+            assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+            assert!(mouse_captured());
+            let _ = MockOsGuard::take_ops();
+            retake_after_release();
+            assert_eq!(MockOsGuard::take_ops(), vec![]);
+        };
+
+        // The map let the mouse go; it has closed since, and only the pad is used.
+        assert!(set_capture(hwnd, true));
+        set_capture(hwnd, false);
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        retaken_by_the_poll();
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        // F10 menu opened and closed with the pad.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        retake_after_release();
+        assert!(!MockOsGuard::take_ops().contains(&MockOsOp::PostCursorSync(TEST_RAW)));
+        crate::settings::set_menu_open_for_test(false);
+        retaken_by_the_poll();
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        // Alt-tab away and back: not while another window is in front.
+        assert!(!handle_window_message(hwnd, wm::WM_ACTIVATE, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!mouse_captured());
+        MockOsGuard::set_foreground(0x2222);
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        MockOsGuard::set_foreground(TEST_RAW);
+        retaken_by_the_poll();
+
+        // Let go with F6 (the player's choice): a later refocus leaves it let go.
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(!mouse_captured());
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
         assert!(!mouse_captured());
     }
