@@ -353,8 +353,12 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default
+/// from Ada on ([`card_preset`]).
 const PRESET_M: u32 = 13;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K` (DLSS 4's transformer): the
+/// preset requested by default on Turing and Ampere ([`card_preset`]).
+const PRESET_K: u32 = 11;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -895,15 +899,21 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else the
+/// card's own ([`card_preset`], `ids` the adapter's PCI vendor and device).
 /// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
+fn preset(ids: Option<(u32, u32)>) -> u32 {
     let value = std::env::var("LARP_DLSS_PRESET").ok();
+    if value.as_deref().is_none_or(|v| v.trim().is_empty()) {
+        return card_preset(ids);
+    }
     parse_preset(value.as_deref()).unwrap_or_else(|v| {
+        let card = card_preset(ids);
         tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
+            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset {} is asked",
+            preset_name(card)
         );
-        PRESET_M
+        card
     })
 }
 
@@ -922,6 +932,18 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
             [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
             _ => Err(v),
         },
+    }
+}
+
+/// The preset for the card, by its PCI ids `(vendor, device)`: K on NVIDIA
+/// cards before Ada (device ids below 0x2680: Turing and Ampere), whose
+/// tensor cores have no FP8, which DLSS 4.5's presets M and L lean on; M on
+/// Ada and later. Measured on an RTX 3060 Ti (07/12/2026, balanced, 1120x624
+/// to 1920x1080, `LARP_CARD_TIMES`): M 2.54 ms of the card a frame, K 1.13.
+fn card_preset(ids: Option<(u32, u32)>) -> u32 {
+    match ids {
+        Some((0x10de, device)) if device < 0x2680 => PRESET_K,
+        _ => PRESET_M,
     }
 }
 
@@ -1032,7 +1054,7 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let preset = preset(host.adapter_ids());
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
