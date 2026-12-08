@@ -2161,22 +2161,55 @@ struct Evaluation<'a> {
     hudless: Option<&'a ID3D12Resource>,
 }
 
-/// DLSS-G's `DLSSG.JitterOffsetX/Y` for the upscaler's jitter `jitter` (render
-/// pixels): the same, in pixels. Given before in clip space (twice it over the
-/// render size, y turned), about a thousandth of that, DLSS-G took the jittered
-/// frames as unjittered, and thin, bright edges (road markings, cloud edges)
-/// shimmered in generated frames. dlssg-to-fsr3 hands the value on to
-/// FidelityFX's `jitterOffset`, which is in pixels; Streamline's constants carry
-/// it in pixels too (`ForStreamline::constants`).
-fn dlssg_jitter(jitter: [f32; 2]) -> [f32; 2] {
-    jitter
+/// The DLSS-G scalars that follow from the upscaler's dispatch: what goes in
+/// `DLSSG.JitterOffsetX/Y` and `DLSSG.MvecScaleX/Y`.
+#[derive(Debug, PartialEq)]
+struct DlssgScalars {
+    jitter: [f32; 2],
+    vectors_scale: [f32; 2],
+}
+
+/// The DLSS-G scalars for a dispatch at `render` pixels with the upscaler's
+/// `jitter` (render pixels) and motion vector scale `vectors_scale` (0: 1).
+///
+/// The jitter is the upscaler's, unchanged: in render pixels, with the same
+/// signs. It used to be converted to clip space (`2 * jitter / render`, y
+/// negated), about a thousandth of the pixel value, so DLSS-G took the
+/// jittered frames as still and thin, bright edges (road markings, cloud
+/// edges) shimmered in generated frames. Why pixels, and why y keeps its sign:
+/// - Streamline's `sl::Constants::jitterOffset` is documented as "pixel space
+///   jitter offset" (`include/sl_consts.h`). Its common constants are set once a
+///   frame and read by both its DLSS and its DLSS-G features, so DLSS-G reads
+///   the same value, signs included, that DLSS is given. larp's Streamline path
+///   passes the raw jitter (`ForStreamline::constants`).
+/// - larp's NGX upscaler gets the same raw jitter in `Jitter.Offset.X/Y`
+///   (`crate::dlss`), y unchanged, and its picture is right. So the y sign is
+///   the title's pixel convention (y down, as its motion vectors), the one DLSS
+///   reads. The old negation came only from going to clip space, where y is up;
+///   it has no place in pixels.
+/// - dlssg-to-fsr3 hands `DLSSG.JitterOffsetX/Y` on to FidelityFX's
+///   `jitterOffset`, which is in pixels, and `DLSSG.MvecScaleX/Y` to its
+///   `motionVectorScale`, a scale to pixels. So the vector scale stays as the
+///   upscaler has it, not normalized over the vector size as Streamline's
+///   `mvecScale` is (normalizing it broke the background up on camera turns).
+fn dlssg_scalars(render: [u32; 2], jitter: [f32; 2], vectors_scale: [f32; 2]) -> DlssgScalars {
+    let _ = render; // Neither depends on the render size: both are in its pixels.
+    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
+    DlssgScalars { jitter, vectors_scale: vectors_scale.map(scale) }
 }
 
 #[cfg(test)]
 #[test]
-fn dlssg_jitter_is_in_render_pixels() {
-    // A half-pixel jitter at a 2000x832 render stays half a pixel, not 0.0005.
-    assert_eq!(dlssg_jitter([0.5, -0.25]), [0.5, -0.25]);
+fn dlssg_jitter_is_the_upscalers_in_render_pixels() {
+    // A dispatch at 2000x832 with a jitter of (0.5, -0.25) pixels and vectors in
+    // pixels. The clip-space conversion gave (0.0005, 0.0006): a thousandth, and
+    // y turned. DLSS-G gets what the upscaler gets, as Streamline does.
+    let s = dlssg_scalars([2000, 832], [0.5, -0.25], [0.0, 0.0]);
+    assert_eq!(s.jitter, [0.5, -0.25]);
+    assert_eq!(s.vectors_scale, [1.0, 1.0]);
+    // A title's own scale passes through, not over the render or vector size.
+    let s = dlssg_scalars([1280, 720], [-0.125, 0.375], [-1280.0, 720.0]);
+    assert_eq!(s, DlssgScalars { jitter: [-0.125, 0.375], vectors_scale: [-1280.0, 720.0] });
 }
 
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
@@ -2189,7 +2222,6 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let from_clip = single(&view.from_clip);
     let identity = single(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]);
     let [right, up, forward, at] = view.axes();
-    let scale = |v: f32| if v == 0.0 { 1.0 } else { v };
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
@@ -2211,14 +2243,13 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_pointer(c"DLSSG.ClipToLensClip", identity.as_ptr().cast());
     map.set_pointer(c"DLSSG.ClipToPrevClip", e.clip_to_earlier.as_ptr().cast());
     map.set_pointer(c"DLSSG.PrevClipToClip", e.earlier_to_clip.as_ptr().cast());
-    // The jitter as the upscaler is given it, in render pixels: NGX's DLSS-G reads
-    // `DLSSG.JitterOffset` in pixels, as `DLSSG.MvecScale` is the scale to pixels
-    // ([`dlssg_jitter`]).
-    let [jitter_x, jitter_y] = dlssg_jitter(inputs.jitter);
-    map.set_f32(c"DLSSG.JitterOffsetX", jitter_x);
-    map.set_f32(c"DLSSG.JitterOffsetY", jitter_y);
-    map.set_f32(c"DLSSG.MvecScaleX", scale(inputs.vectors_scale[0]));
-    map.set_f32(c"DLSSG.MvecScaleY", scale(inputs.vectors_scale[1]));
+    // In render pixels, as the upscaler is given them; see [`dlssg_scalars`] for
+    // the units and the y sign.
+    let scalars = dlssg_scalars(inputs.render, inputs.jitter, inputs.vectors_scale);
+    map.set_f32(c"DLSSG.JitterOffsetX", scalars.jitter[0]);
+    map.set_f32(c"DLSSG.JitterOffsetY", scalars.jitter[1]);
+    map.set_f32(c"DLSSG.MvecScaleX", scalars.vectors_scale[0]);
+    map.set_f32(c"DLSSG.MvecScaleY", scalars.vectors_scale[1]);
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
     for (names, v) in [
