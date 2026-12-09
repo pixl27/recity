@@ -2588,7 +2588,10 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .and_then(|end| end.checked_mul(element))
             .is_some_and(|end| end <= width)
         && (raw || stride > 0 || {
-            let needed = if uav {
+            // VKD3D-Proton derives the typed UAV bit from storage images, while
+            // buffer UAVs use storage texel buffers (R32G32B32_FLOAT on RADV):
+            // under Wine only the buffer bit is asked (upstream #4179).
+            let needed = if uav && !crate::host::on_wine() {
                 D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW
             } else {
                 D3D12_FORMAT_SUPPORT1_BUFFER
