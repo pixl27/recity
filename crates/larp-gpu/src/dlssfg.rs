@@ -2212,6 +2212,86 @@ fn dlssg_jitter_is_the_upscalers_in_render_pixels() {
     assert_eq!(s, DlssgScalars { jitter: [-0.125, 0.375], vectors_scale: [-1280.0, 720.0] });
 }
 
+/// When the jitter and sizes given to NGX's DLSS-G are logged: the first
+/// evaluation, each change of the render or output size (dynamic resolution),
+/// and the first [`ScalarsLog::DETAILED`] evaluations after each, so a capture
+/// can be matched with the exact values NGX read.
+#[derive(Default)]
+struct ScalarsLog {
+    /// Render and output size last logged.
+    sizes: Option<([u32; 2], [u32; 2])>,
+    /// Evaluations since `sizes` changed.
+    since: u32,
+}
+
+impl ScalarsLog {
+    const DETAILED: u32 = 16;
+
+    /// Whether the evaluation at `render` into `output` changes the sizes
+    /// (logged at info), is one of the first after a change (debug), or neither
+    /// (trace).
+    fn note(&mut self, render: [u32; 2], output: [u32; 2]) -> tracing::Level {
+        if self.sizes != Some((render, output)) {
+            self.sizes = Some((render, output));
+            self.since = 0;
+            return tracing::Level::INFO;
+        }
+        self.since = self.since.saturating_add(1);
+        if self.since < Self::DETAILED { tracing::Level::DEBUG } else { tracing::Level::TRACE }
+    }
+}
+
+static SCALARS_LOG: Mutex<ScalarsLog> = Mutex::new(ScalarsLog { sizes: None, since: 0 });
+
+/// Logs what NGX's DLSS-G is given for generated frame `index`: the render and
+/// output size, the upscaler's jitter and vector scale as they came, and the
+/// exact `DLSSG.JitterOffsetX/Y` and `DLSSG.MvecScaleX/Y` values set.
+fn log_scalars(inputs: &Inputs, output: [u32; 2], scalars: &DlssgScalars, index: u32) {
+    let level = held(&SCALARS_LOG).note(inputs.render, output);
+    macro_rules! say {
+        ($lvl:ident, $msg:literal) => {
+            tracing::$lvl!(
+                render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
+                output = format_args!("{}x{}", output[0], output[1]),
+                motion_vectors = format_args!("{}x{}", inputs.vectors_size[0], inputs.vectors_size[1]),
+                upscaler_jitter = format_args!("{:?} {:?}", inputs.jitter[0], inputs.jitter[1]),
+                upscaler_vectors_scale = format_args!("{:?} {:?}", inputs.vectors_scale[0], inputs.vectors_scale[1]),
+                jitter_offset = format_args!("{:?} {:?}", scalars.jitter[0], scalars.jitter[1]),
+                mvec_scale = format_args!("{:?} {:?}", scalars.vectors_scale[0], scalars.vectors_scale[1]),
+                index,
+                $msg
+            )
+        };
+    }
+    match level {
+        tracing::Level::INFO => say!(
+            info,
+            "DLSS frame generation: render or output size changed; the jitter and vector scale given to NGX"
+        ),
+        tracing::Level::DEBUG => {
+            say!(debug, "DLSS frame generation: the jitter and vector scale given to NGX")
+        }
+        _ => say!(trace, "DLSS frame generation: the jitter and vector scale given to NGX"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dlssg_scalars_logged_on_size_change() {
+    use tracing::Level;
+    let mut log = ScalarsLog::default();
+    assert_eq!(log.note([1280, 720], [2560, 1440]), Level::INFO);
+    for _ in 1..ScalarsLog::DETAILED {
+        assert_eq!(log.note([1280, 720], [2560, 1440]), Level::DEBUG);
+    }
+    assert_eq!(log.note([1280, 720], [2560, 1440]), Level::TRACE);
+    // Dynamic resolution: a new render size is logged again, then detailed again.
+    assert_eq!(log.note([1152, 648], [2560, 1440]), Level::INFO);
+    assert_eq!(log.note([1152, 648], [2560, 1440]), Level::DEBUG);
+    // So is a new output size at the same render size.
+    assert_eq!(log.note([1152, 648], [3440, 1440]), Level::INFO);
+}
+
 /// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
 /// code.
 fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
@@ -2250,6 +2330,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_f32(c"DLSSG.JitterOffsetY", scalars.jitter[1]);
     map.set_f32(c"DLSSG.MvecScaleX", scalars.vectors_scale[0]);
     map.set_f32(c"DLSSG.MvecScaleY", scalars.vectors_scale[1]);
+    log_scalars(inputs, [e.pictures.made_for.0, e.pictures.made_for.1], &scalars, index);
     map.set_f32(c"DLSSG.CameraPinholeOffsetX", 0.0);
     map.set_f32(c"DLSSG.CameraPinholeOffsetY", 0.0);
     for (names, v) in [
