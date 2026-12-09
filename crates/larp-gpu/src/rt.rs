@@ -960,7 +960,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        BOTTOMS.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -968,7 +968,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        BOTTOMS.fetch_add(1, Ordering::Release);
     }
     old
 }
@@ -1023,14 +1023,134 @@ where
     (table, offsets, buffers, leases, spans, ranges)
 }
 
+/// Where in the GPU buffer of a [`Live`] its two arrays lie: `(offsets_at, total)`, the
+/// offsets' first byte (on 256 bytes after the table, at least 16 bytes of it) and the bytes
+/// of both (on 256), for `table_words` qwords of the table and `offset_words` dwords of
+/// offsets.
+fn live_table_layout(table_words: usize, offset_words: usize) -> (u64, u64) {
+    let table_bytes = (table_words as u64 * 8).max(16);
+    let offsets_at = table_bytes.next_multiple_of(256);
+    let offsets_bytes = (offset_words as u64 * 4).max(16);
+    let total = (offsets_at + offsets_bytes).next_multiple_of(256);
+    (offsets_at, total)
+}
+
+/// The least size of a [`LiveSlab`].
+const LIVE_SLAB_MIN: u64 = 2 << 20;
+
+/// Snapshots of [`Live`] a new [`LiveSlab`] takes at least (of the size of the one that
+/// makes it), so that a large table does not make a slab at each change of the bottom levels.
+const LIVE_SLAB_SNAPSHOTS: u64 = 4;
+
+/// A buffer the CPU writes and the instance pass reads, holding the arrays of [`Live`]s one
+/// after the other ([`upload_live_tables`]): in the card's memory the CPU maps where the host
+/// has it (`card_mapped_buffer`), else in upload memory. Each snapshot's slice is written
+/// once, before any list reads it, and never again.
+struct LiveSlab {
+    resource: Option<ID3D12Resource>,
+    data: *mut u8,
+    gpu: u64,
+    cap: u64,
+}
+// SAFETY: D3D12 objects are free-threaded; each snapshot writes only the slice it carved
+// under [`LIVE_SLAB`]'s lock, once.
+unsafe impl Send for LiveSlab {}
+// SAFETY: as above.
+unsafe impl Sync for LiveSlab {}
+
+impl Drop for LiveSlab {
+    fn drop(&mut self) {
+        if let Some(resource) = self.resource.take() {
+            // (the lists that read it keep the buffer too, until they are reset)
+            crate::host::retire(resource);
+        }
+    }
+}
+
+/// The slab being filled and its bytes used.
+struct LiveSlabCursor {
+    slab: Arc<LiveSlab>,
+    used: u64,
+}
+
+static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
+
+/// A [`Live`]'s arrays in a [`LiveSlab`]: their GPU addresses, the slab held while it is.
+struct LiveGpu {
+    slab: Arc<LiveSlab>,
+    table_gpu: u64,
+    offsets_gpu: u64,
+}
+
+/// The arrays of a [`Live`] written once into a slice of the current [`LiveSlab`] (a new slab
+/// when it is full); `None` when no buffer can be had (the instance pass then copies them into
+/// its list's upload memory, [`upload_instance_table`]).
+fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
+    let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
+    let existing = {
+        let mut cursor = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
+        cursor.as_mut().and_then(|c| {
+            let end = c.used.checked_add(total)?;
+            (end <= c.slab.cap).then(|| {
+                let at = c.used;
+                c.used = end;
+                (c.slab.clone(), at)
+            })
+        })
+    };
+    let (slab, slice_at) = match existing {
+        Some(pair) => pair,
+        None => {
+            let host = host()?;
+            let cap = total.saturating_mul(LIVE_SLAB_SNAPSHOTS).max(LIVE_SLAB_MIN).next_multiple_of(64 << 10);
+            let (resource, data) = host
+                .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
+                .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
+            crate::host::name(&resource, || "host ray tracing: live bottom-level tables".into());
+            // SAFETY: a live buffer.
+            let gpu = unsafe { resource.GetGPUVirtualAddress() };
+            let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap });
+            // (the slab replaced is dropped out of the lock: its last holder retires it)
+            let old = LIVE_SLAB
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .replace(LiveSlabCursor { slab: slab.clone(), used: total });
+            drop(old);
+            (slab, 0)
+        }
+    };
+    // SAFETY: `[slice_at, slice_at + total)` was carved for this call alone, inside the
+    // slab's mapping of `cap` bytes; both arrays fit it by [`live_table_layout`].
+    unsafe {
+        let base = slab.data.add(slice_at as usize);
+        if table.is_empty() {
+            std::ptr::write_bytes(base, 0, 16);
+        } else {
+            std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), base, table.len() * 8);
+        }
+        let offsets_ptr = base.add(offsets_at as usize);
+        if offsets.is_empty() {
+            std::ptr::write_bytes(offsets_ptr, 0, 16);
+        } else {
+            std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), offsets_ptr, offsets.len() * 4);
+        }
+    }
+    let base_gpu = slab.gpu + slice_at;
+    Some(LiveGpu { slab, table_gpu: base_gpu, offsets_gpu: base_gpu + offsets_at })
+}
+
 /// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
 /// card address) in the order of the names (the two equal for a structure the title
 /// allocates; the pass puts a prebuilt one's card address in place of its title address),
-/// beside each entry the pool offset of its copy, what a top level built from the table holds
-/// ([`Holds`]), and the copies' ranges.
+/// beside each entry the pool offset of its copy, the entries' count, both arrays in a
+/// [`LiveSlab`] (written once for every top level built while the bottom levels stay), what a
+/// top level built from the table holds ([`Holds`]), and the copies' ranges. Without the
+/// debugging aids the CPU's arrays are dropped once the slab has them.
 struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
+    entries: u32,
+    gpu: Option<LiveGpu>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
 }
@@ -1043,15 +1163,29 @@ unsafe impl Sync for Live {}
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
 /// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
-static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
+static LIVE: std::sync::RwLock<Option<(u64, Arc<Live>)>> = std::sync::RwLock::new(None);
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
+///
+/// Ordering: [`BOTTOMS`] only grows, and only under the map's write lock ([`put`], [`gone`]).
+/// A snapshot is made under the map's read lock with the count loaded there, so it is the
+/// map at that count; [`LIVE`]'s lock publishes it with its count. The read path compares
+/// the count loaded now (Acquire, pairing with the Release adds) with the one the kept
+/// snapshot was made at: equal, no bottom level changed since, and the snapshot is the map as
+/// a reader holding its lock at that load would have made it (a change racing with the load
+/// is ordered after the read, as when the map's lock is taken first).
 fn live() -> Arc<Live> {
-    let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let current = BOTTOMS.load(Ordering::Acquire);
+    if let Some((made_at, live)) = LIVE.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && *made_at == current
+    {
+        return live.clone();
+    }
+    let mut kept = LIVE.write().unwrap_or_else(|e| e.into_inner());
     let (at, table, offsets, mut buffers, leases, spans, ranges) = {
         let m = map_read();
-        let at = BOTTOMS.load(Ordering::Relaxed);
+        let at = BOTTOMS.load(Ordering::Acquire);
         if let Some((made_at, live)) = kept.as_ref()
             && *made_at == at
         {
@@ -1083,15 +1217,97 @@ fn live() -> Arc<Live> {
     // (in the order of the title addresses: the map's)
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
+    let entries = offsets.len() as u32;
+    let gpu = upload_live_tables(&table, &offsets);
+    #[cfg(not(feature = "diagnostics"))]
+    let (table, offsets) = if gpu.is_some() { (Vec::new(), Vec::new()) } else { (table, offsets) };
     let live = Arc::new(Live {
         table,
         offsets,
+        entries,
+        gpu,
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
-    *kept = Some((at, live.clone()));
+    // (the snapshot replaced is dropped out of the lock: its holds may be the last)
+    let old = kept.replace((at, live.clone()));
+    drop(kept);
+    drop(old);
     live
+}
+
+/// The GPU addresses of the table and offsets of `snapshot` for a call's instance pass: those
+/// of `cached` when it is that snapshot (an `Arc` kept, so its address is not another's),
+/// else `upload`'s, cached; a failed upload leaves the cache as it was.
+fn instance_table<T>(
+    cached: &mut Option<(Arc<T>, [u64; 2])>,
+    snapshot: &Arc<T>,
+    upload: impl FnOnce(&T) -> Option<[u64; 2]>,
+) -> Option<[u64; 2]> {
+    if let Some((old, addresses)) = cached
+        && Arc::ptr_eq(old, snapshot)
+    {
+        return Some(*addresses);
+    }
+    let addresses = upload(snapshot)?;
+    *cached = Some((snapshot.clone(), addresses));
+    Some(addresses)
+}
+
+/// The GPU addresses of `live`'s table and offsets for `list`: its [`LiveSlab`] slice (the
+/// list keeps the slab), else both arrays copied into the list's upload memory, the offsets
+/// after the table (each entry 16 bytes, so both views stay on 16 bytes).
+fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
+    if let Some(gpu) = &live.gpu
+        && let Some(resource) = &gpu.slab.resource
+    {
+        list.keep(resource);
+        return Some([gpu.table_gpu, gpu.offsets_gpu]);
+    }
+    let offsets_at = (live.table.len() * size_of::<u64>()).max(16);
+    let size = offsets_at + (live.offsets.len() * size_of::<u32>()).max(16);
+    let (gpu, data) = list.scratch(size as u64)?;
+    // SAFETY: the list holds `size` bytes of upload memory; the two arrays fit apart in it.
+    unsafe {
+        std::ptr::copy_nonoverlapping(live.table.as_ptr(), data.cast(), live.table.len());
+        std::ptr::copy_nonoverlapping(live.offsets.as_ptr(), data.add(offsets_at).cast(), live.offsets.len());
+    }
+    Some([gpu, gpu + offsets_at as u64])
+}
+
+#[cfg(test)]
+mod live_table_tests {
+    use super::{instance_table, live_table_layout};
+    use std::sync::Arc;
+
+    #[test]
+    fn live_table_layout_keeps_both_arrays_apart_and_on_256_bytes() {
+        assert_eq!(live_table_layout(0, 0), (256, 512));
+        // one entry: a 16-byte pair, one offset
+        assert_eq!(live_table_layout(2, 1), (256, 512));
+        // 32 entries: 512 bytes of table
+        assert_eq!(live_table_layout(64, 32), (512, 768));
+        for entries in [1usize, 3, 31, 32, 33, 1000, 20_000] {
+            let (offsets_at, total) = live_table_layout(entries * 2, entries);
+            assert!(offsets_at >= entries as u64 * 16);
+            assert_eq!(offsets_at % 256, 0);
+            assert!(total >= offsets_at + entries as u64 * 4);
+            assert_eq!(total % 256, 0);
+        }
+    }
+
+    #[test]
+    fn instance_upload_reuses_only_the_same_snapshot_and_retries_failure() {
+        let first = Arc::new(1);
+        let second = Arc::new(1);
+        let mut cached = None;
+        assert_eq!(instance_table(&mut cached, &first, |_| Some([16, 32])), Some([16, 32]));
+        assert_eq!(instance_table(&mut cached, &first, |_| panic!("already uploaded")), Some([16, 32]));
+        assert_eq!(instance_table(&mut cached, &second, |_| None), None);
+        assert_eq!(instance_table(&mut cached, &first, |_| panic!("failed upload did not replace it")), Some([16, 32]));
+        assert_eq!(instance_table(&mut cached, &second, |_| Some([48, 64])), Some([48, 64]));
+    }
 }
 
 /// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
@@ -2330,9 +2546,20 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE
         };
         l.noted_barrier();
+        // The buffers the copy (and the copy of the positions, when there is one) reads and
+        // writes, waited for before it and for what follows after it: the source's, the
+        // destination's when it is another buffer, the pool's. Work on other buffers goes on.
+        let mut copy_barriers = Vec::with_capacity(3);
+        copy_barriers.push(uav_barrier_for(&from_resource));
+        if resource.as_raw() != from_resource.as_raw() {
+            copy_barriers.push(uav_barrier_for(&resource));
+        }
+        if from_range.is_some() && range.is_some() {
+            copy_barriers.push(uav_barrier_for(&ready.copies._pool));
+        }
         // SAFETY: an open list; both structures live while the list holds them.
         unsafe {
-            l4.ResourceBarrier(&[uav_barrier_for(&from_resource)]);
+            l4.ResourceBarrier(&copy_barriers);
             l4.CopyRaytracingAccelerationStructure(gpu, from_gpu, how);
         }
         if let (Some(f), Some(r)) = (&from_range, &range) {
@@ -2352,14 +2579,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
-        // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
-        unsafe {
-            if from_range.is_some() && range.is_some() {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource), uav_barrier_for(&ready.copies._pool)]);
-            } else {
-                l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
-            }
-        }
+        // SAFETY: an open list; the same buffers, for the work that reads them after.
+        unsafe { l4.ResourceBarrier(&copy_barriers) };
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -3129,8 +3350,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
-    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+    // (the instance descriptions' address, kept by `written`)
+    type InstanceTable = (u64, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    // The bottom levels' table as the call's dispatches read it (one upload for every top
+    // level built while the snapshot stays), and the addresses its root views were set to.
+    let mut table_upload = None;
+    let mut bound_table = None;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3147,16 +3373,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             continue;
         };
         let live = live();
-        let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
-        let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        let Some(addresses) = instance_table(&mut table_upload, &live, |live| upload_instance_table(l, live)) else {
+            continue;
+        };
         // The pass is bound (and the counters' view set) once for the call's dispatches.
         let (first, wait) = instances_prepared.push(array.at, passes);
         if first {
@@ -3165,16 +3384,21 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
-        count_instances(&job.described, table, offsets);
+        count_instances(&job.described, &live.table, &live.offsets);
         let array_gpu = ready.copies.gpu + array.at;
+        // SAFETY: a live buffer.
+        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            let constants = [job.count, live.entries, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            l.list.SetComputeRootShaderResourceView(2, table_gpu);
-            l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
-            l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
+            if bound_table != Some(addresses) {
+                l.list.SetComputeRootShaderResourceView(2, addresses[0]);
+                l.list.SetComputeRootShaderResourceView(3, addresses[1]);
+                bound_table = Some(addresses);
+            }
+            l.list.SetComputeRootUnorderedAccessView(4, out_gpu);
             if first {
                 l.list.SetComputeRootUnorderedAccessView(
                     5,
@@ -3194,7 +3418,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        tables.push((k, (out.clone(), holds, ranges)));
+        tables.push((k, (out_gpu, live.holds.clone(), live.ranges.clone())));
         written.push(out);
     }
     if !written.is_empty() {
@@ -3258,8 +3482,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
-            // SAFETY: a live buffer.
-            let instance_descs = instances.map_or(0, |t| unsafe { t.0.GetGPUVirtualAddress() });
+            let instance_descs = instances.map_or(0, |t| t.0);
             let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
             let updating = flags & 0x20 != 0;
@@ -4249,12 +4472,14 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (before(table.Load2(16u * mid), blas)) lo = mid + 1u; else hi = mid;
         }
         bool found = false;
+        uint2 found_gpu = uint2(0u, 0u);
         if (lo < entries) {
-            uint2 k = table.Load2(16u * lo);
-            found = k.x == blas.x && k.y == blas.y;
+            uint4 entry = table.Load4(16u * lo);
+            found = entry.x == blas.x && entry.y == blas.y;
+            found_gpu = entry.zw;
         }
         if (found) {
-            d3.zw = table.Load2(16u * lo + 8u);
+            d3.zw = found_gpu;
             copy = copies.Load(4u * lo);
         } else {
             d3.x &= 0x00FFFFFFu;
@@ -5484,6 +5709,41 @@ mod live_parts_tests {
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
         assert!(unsafe { blob.GetBufferSize() } > 0);
+    }
+
+    #[test]
+    fn instances_shader_reads_a_table_entry_once_and_compiles() {
+        use super::{D3DCompile, ID3DBlob, INSTANCES, PCSTR, s};
+
+        // (the found entry's name and card address in one load)
+        assert!(INSTANCES.contains("table.Load4(16u * lo)"));
+        assert!(!INSTANCES.contains("table.Load2(16u * lo + 8u)"));
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static source string and entry/target literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                INSTANCES.as_ptr().cast(),
+                INSTANCES.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        let text = errors.map(|e| {
+            // SAFETY: the blob's own bytes.
+            let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+            String::from_utf8_lossy(b).into_owned()
+        });
+        assert!(res.is_ok(), "INSTANCES shader failed to compile: {res:?} {text:?}");
+        // SAFETY: valid COM blob returned by D3DCompile.
+        assert!(unsafe { code.expect("compiled DXBC blob").GetBufferSize() } > 0);
     }
 
     #[test]
