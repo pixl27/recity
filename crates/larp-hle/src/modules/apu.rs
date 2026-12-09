@@ -25,6 +25,9 @@ use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
+/// `E_FAIL`: a command that panicked.
+const E_FAIL: i32 = 0x8000_4005_u32 as i32;
+
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleModule, hle_export};
@@ -206,7 +209,9 @@ struct Job {
 }
 
 // SAFETY: `Process` carries the title's buffer addresses in its connection
-// memory, which lives until every queued command has run (disconnect waits).
+// memory, which lives until every queued command has run: disconnect waits
+// for all of them, with no time limit, and a panicking command is counted
+// out too (`run`).
 unsafe impl Send for Job {}
 
 /// `LARP_AUDIO_ASYNC` (default on): Opus decoded and converted, and the DSP's
@@ -220,9 +225,15 @@ pub(crate) fn asynchronous() -> bool {
     })
 }
 
-/// Threads of ours for it (4).
+/// Threads of ours for it: one per four of the CPU's, 1 to 4, so a small
+/// CPU gives fewer of them to compete with the title's own threads.
 fn threads() -> usize {
-    4
+    threads_for(std::thread::available_parallelism().map_or(4, |n| n.get()), 4, 4)
+}
+
+/// `cpus / per` threads, at least 1 and at most `most`.
+pub(crate) fn threads_for(cpus: usize, per: usize, most: usize) -> usize {
+    (cpus / per).clamp(1, most)
 }
 
 fn workers() -> &'static [Mutex<Sender<Job>>] {
@@ -260,7 +271,33 @@ thread_local! {
 /// Runs one command on this thread and marks its result done.
 fn run(job: Job) {
     let Job { shared, connection, stream, signal, wake_owed, command, slot } = job;
-    let mut result = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    let before = *slot.result.lock().unwrap_or_else(|e| e.into_inner());
+    // A panic in a command fails that command and takes its stream down; the
+    // result is still marked done and counted out below, so neither the
+    // queue nor a disconnect waits for it forever.
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&shared, connection, stream, command, before)));
+    let result = ran.unwrap_or_else(|_| {
+        tracing::error!(stream, "audio decoder: a command panicked; it fails and its stream is deactivated");
+        *shared.streams[stream].lock().unwrap_or_else(|e| e.into_inner()) = None;
+        ApuResult { error: E_FAIL, ..before }
+    });
+    report(&result.id, shared.process, &result);
+    *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
+    if signal {
+        // Counted before it is done, so a dequeue never takes it off first.
+        shared.owed.fetch_add(1, Ordering::AcqRel);
+    }
+    slot.done.store(true, Ordering::Release);
+    if shared.event != 0 && (signal || (wake_owed && shared.owed.load(Ordering::Acquire) != 0)) {
+        // SAFETY: our event, closed only once nothing is in flight.
+        unsafe { SetEvent(shared.event as HANDLE) };
+    }
+    shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// Runs one command on its stream: the result `before` filled in.
+fn execute(shared: &Shared, connection: usize, stream: usize, command: Command, before: ApuResult) -> ApuResult {
+    let mut result = before;
     {
         let mut slot = shared.streams[stream].lock().unwrap_or_else(|e| e.into_inner());
         match command {
@@ -306,18 +343,7 @@ fn run(job: Job) {
         }
     }
     let _ = connection;
-    report(&result.id, shared.process, &result);
-    *slot.result.lock().unwrap_or_else(|e| e.into_inner()) = result;
-    if signal {
-        // Counted before it is done, so a dequeue never takes it off first.
-        shared.owed.fetch_add(1, Ordering::AcqRel);
-    }
-    slot.done.store(true, Ordering::Release);
-    if shared.event != 0 && (signal || (wake_owed && shared.owed.load(Ordering::Acquire) != 0)) {
-        // SAFETY: our event, closed only once nothing is in flight.
-        unsafe { SetEvent(shared.event as HANDLE) };
-    }
-    shared.in_flight.fetch_sub(1, Ordering::AcqRel);
+    result
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -415,18 +441,11 @@ pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     }
     // SAFETY: made by `XApuConnect`; disconnected once.
     let connection = unsafe { Box::from_raw(handle) };
-    // Commands still running write into the connection memory: wait for them.
-    let started = std::time::Instant::now();
-    while connection.shared.in_flight.load(Ordering::Acquire) != 0 {
-        if started.elapsed() > std::time::Duration::from_secs(5) {
-            // Their outputs are in the connection memory, so keeping it (and the event) is enough
-            // for them to finish safely; only that much leaks.
-            tracing::warn!("audio decoder: commands still running 5 s after disconnect; the connection's memory and event are kept (leaked) so they can finish");
-            std::mem::forget(connection);
-            return S_OK;
-        }
-        std::thread::yield_now();
-    }
+    // Commands still running write into the connection memory and the
+    // title's buffers: wait for every one, however long, before saying the
+    // title may free them. Each is bounded work (one packet), and a command
+    // that panics is still counted out (`run`).
+    super::dsp::wait_until_none(&connection.shared.in_flight, "audio decoder: disconnect");
     if connection.shared.event != 0 {
         // SAFETY: our event.
         unsafe { CloseHandle(connection.shared.event as HANDLE) };
