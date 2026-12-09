@@ -10069,6 +10069,17 @@ impl Host {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
+        // The copies between host copies go into the send-up's list, after
+        // its passes, where no buffer of theirs is one the send-up writes
+        // or hashes: one list and one `ExecuteCommandLists` less. Where one
+        // is, they keep a list of their own, so that every buffer is back
+        // in the common state between the two (implicit decay).
+        let merge_copies = !dirty.is_empty() && !copies.is_empty() && {
+            let dirty_keys: Vec<usize> = dirty.iter().map(|(s, _)| Arc::as_ptr(s) as usize).collect();
+            let copy_keys: Vec<(usize, usize)> =
+                copies.iter().map(|c| (Arc::as_ptr(&c.src) as usize, Arc::as_ptr(&c.dst) as usize)).collect();
+            shadow_sets_disjoint(&dirty_keys, &copy_keys)
+        };
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -10084,7 +10095,7 @@ impl Host {
                         list.Reset(allocator, None)
                     })?;
                     crate::cardzones::layer(list, true, "layer: card copies brought up to date");
-                    let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
+                    let record_uploads = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
                         for &(a, b) in ranges {
                             list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
@@ -10097,7 +10108,7 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        copies(shadow, staging, ranges);
+                        record_uploads(shadow, staging, ranges);
                         if before.is_some() && !ranges.is_empty() {
                             barriers.push(transition(
                                 &shadow.buffer,
@@ -10109,6 +10120,9 @@ impl Host {
                     if !barriers.is_empty() {
                         list.ResourceBarrier(&barriers);
                     }
+                    // The hash pass's root signature, pipeline and flags
+                    // buffer, set once for all the copies.
+                    let mut hash_bound = false;
                     for (shadow, ranges) in &dirty {
                         let Some((_, before, size)) = shadow.card_sides() else {
                             continue;
@@ -10116,28 +10130,41 @@ impl Host {
                         let Some(before) = before else {
                             continue;
                         };
+                        let whole_copy = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
+                        if !whole_copy && ranges.is_empty() {
+                            continue;
+                        }
                         // No twin (it cost the card the copy's size again,
                         // 399 MB in one run): `before` holds a 128-bit hash
                         // of each 64 KiB piece. The pieces just sent up are
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
+                        if !hash_bound {
+                            list.SetComputeRootSignature(&work.root);
+                            list.SetPipelineState(&work.pso);
+                            list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                            hash_bound = true;
+                        }
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
-                        };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
+                        let pass = |run: crate::shadow::CardSpan| {
                             let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
                             list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                             list.Dispatch(run.pieces, 1, 1);
+                            u64::from(run.pieces)
+                        };
+                        let (passes, pieces) = if whole_copy {
+                            (1, pass(shadow.card_run(0, usize::MAX)))
+                        } else {
+                            (ranges.len() as u64, ranges.iter().map(|&(a, b)| pass(shadow.card_run(a, b))).sum())
+                        };
+                        CARD_PASSES[0].fetch_add(passes, Ordering::Relaxed);
+                        CARD_PASSES[1].fetch_add(pieces, Ordering::Relaxed);
+                    }
+                    if merge_copies {
+                        for c in &copies {
+                            list.CopyBufferRegion(&c.dst.buffer, c.to, &c.src.buffer, c.from, c.len);
                         }
                     }
                     crate::cardzones::layer_close(list);
@@ -10155,13 +10182,13 @@ impl Host {
             self.card_sent(crate::queues::GRAPHICS);
             used.push((false, sync));
         }
-        // Behind the send-up, in a list of their own (every buffer starts
-        // it in the common state and is in one state there: a copy's
-        // source, or its destination): the copies between host copies,
-        // behind the flights' shader writes (the graphics queue's by its
-        // order, the compute queue's by the wait above), ahead of the
-        // submission's lists.
-        if !copies.is_empty() {
+        // Behind the send-up, in a list of their own where they were not
+        // merged into it above (every buffer starts it in the common state
+        // and is in one state there: a copy's source, or its destination):
+        // the copies between host copies, behind the flights' shader writes
+        // (the graphics queue's by its order, the compute queue's by the
+        // wait above), ahead of the submission's lists.
+        if !copies.is_empty() && !merge_copies {
             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
                 fail(format_args!("no host list for copies between host copies on the card"));
             };
@@ -20402,6 +20429,18 @@ mod timing_switch_tests {
     }
 }
 
+/// Whether no host copy of `dirty` (the send-up's, by address) is the
+/// source or the destination of one of `copy_pairs` (the copies between
+/// host copies, by address).
+fn shadow_sets_disjoint(dirty: &[usize], copy_pairs: &[(usize, usize)]) -> bool {
+    if dirty.len() <= 16 {
+        copy_pairs.iter().all(|(src, dst)| !dirty.contains(src) && !dirty.contains(dst))
+    } else {
+        let set: FastSet<usize> = dirty.iter().copied().collect();
+        copy_pairs.iter().all(|(src, dst)| !set.contains(src) && !set.contains(dst))
+    }
+}
+
 /// What [`Host::send_groups`] does at one group's end.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GroupAction {
@@ -20430,6 +20469,24 @@ fn plan_group_actions(ends: &[usize]) -> impl Iterator<Item = GroupAction> + '_ 
             GroupAction::SignalEmpty
         }
     })
+}
+
+#[cfg(test)]
+mod card_copy_merge_tests {
+    use super::shadow_sets_disjoint;
+
+    #[test]
+    fn copies_merge_only_when_no_buffer_is_the_send_ups() {
+        assert!(shadow_sets_disjoint(&[], &[(1, 2)]));
+        assert!(shadow_sets_disjoint(&[1, 2], &[]));
+        assert!(shadow_sets_disjoint(&[1, 2, 3], &[(4, 5), (6, 7)]));
+        assert!(!shadow_sets_disjoint(&[1, 2, 3], &[(4, 2)]), "a destination the send-up writes");
+        assert!(!shadow_sets_disjoint(&[1, 2, 3], &[(3, 9)]), "a source the send-up writes");
+        // Past 16 copies the lookup is a set: same answers.
+        let many: Vec<usize> = (1..=32).collect();
+        assert!(shadow_sets_disjoint(&many, &[(100, 200), (300, 400)]));
+        assert!(!shadow_sets_disjoint(&many, &[(100, 200), (17, 400)]));
+    }
 }
 
 #[cfg(test)]
