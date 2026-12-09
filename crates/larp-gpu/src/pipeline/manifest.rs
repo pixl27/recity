@@ -446,7 +446,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// slot (`view_heap_limit`) and the end of the title's slots there
 /// (`view_title_limit`), whether the host runs waves of 32
 /// (`host_uses_wave32`), the host's float lowering mode
-/// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`), every switch a translation reads
+/// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
+/// every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
