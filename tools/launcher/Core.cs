@@ -30,10 +30,13 @@ public sealed class Config
     /// <summary>Borderless over the monitor from the start (larp's display_mode; its own default is a window).</summary>
     public bool Fullscreen { get; set; } = true;
     /// <summary>
-    /// The title's budget for streamed textures and geometry in MB (larp's --stream-budget); 0 leaves
-    /// larp's own choice, a third of the card's memory on a card under 10 GiB. Measured here on 07/12
-    /// (8 GB card, DLSS balanced, camera pan): at 2 418 MB the title's streaming thread asks again without
-    /// end (12-25 million refusals a minute, 73 % of a processor); 3 000 MB leaves the card under its budget.
+    /// The target in MB for the title's budgets of streamed textures and geometry by category (larp's
+    /// --stream-budget); 0 leaves larp's own choice, a third of the card's memory on a card under 10 GiB.
+    /// Since 09/12 (vodka G4-28, #2411) the target scales the ten category budgets only and the title's
+    /// total pool stays its own (3 977 MB). Before, it lowered that pool: measured here on 07/12 and again
+    /// on 09/12 (runs v13c1, jb1, v13off2), at 2 418 MB the title's streaming thread asked again without end,
+    /// 12-66 million refusals a minute (73 % of a processor on 07/12); with the category target, none
+    /// (runs p2off, p2c), the card at 5.9 GB of its 7.2 GB budget.
     /// </summary>
     public int StreamBudgetMb { get; set; } = 0;
 
