@@ -126,7 +126,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -394,6 +394,8 @@ pub(crate) struct Framed {
     /// The host copy it reads, resolved at its making after `stamp` was
     /// taken (as [`Kept::resolved`]).
     resolved: Option<Resolved>,
+    /// As [`Kept::is_texture`].
+    is_texture: bool,
     #[cfg(feature = "diagnostics")]
     why: u8,
 }
@@ -798,6 +800,11 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
+    /// It views a texture (`super::host::is_texture_view`), found at its
+    /// making: a bind asks it of every entry it takes, and asked of the view
+    /// it reads the title's resource object. (A resource's dimension never
+    /// changes while it lives, and a view is used only while it does.)
+    is_texture: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
 }
@@ -1075,7 +1082,9 @@ pub(crate) fn left(start: u64, end: u64) {
 /// once.
 const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
-static SHARED: [Mutex<Option<Map<Arc<Kept>>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+/// (Read-locked by a bind that finds its view there, [`take_placed`]:
+/// binds on several threads find theirs at once.)
+static SHARED: [RwLock<Option<Map<Arc<Kept>>>>; SHARDS] = [const { RwLock::new(None) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
 /// view. A view is put here and taken out with its map locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
@@ -1090,7 +1099,7 @@ fn unranged(key: u64) -> Option<Arc<Kept>> {
 }
 
 /// The map of [`SHARED`] the record `key` is in.
-fn shard(key: u64) -> &'static Mutex<Option<Map<Arc<Kept>>>> {
+fn shard(key: u64) -> &'static RwLock<Option<Map<Arc<Kept>>>> {
     let mut h = KeyHasher::default();
     h.write_u64(key);
     &SHARED[(h.finish() >> 40) as usize % SHARDS]
@@ -1339,6 +1348,15 @@ impl Taken {
         }
     }
 
+    /// Whether its view is of a texture (`super::host::is_texture_view`),
+    /// as found at its making: with no look at the title's resource.
+    pub(crate) fn is_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).is_texture,
+            Shows::Framed(f) => live_ref(*f).is_texture,
+        }
+    }
+
     /// Of a texture view, what a use of it finds it to be, if its making
     /// kept that ([`Kept::texture`]).
     pub(crate) fn texture(&self) -> Option<&super::host::TextureUse> {
@@ -1521,7 +1539,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1601,7 +1619,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1687,7 +1705,20 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
     let now = now();
-    let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
+    // Found and answering: what the write-locked look below does for it,
+    // read-locked, so binds on other threads find theirs meanwhile. (Its
+    // `used` is an atomic; `met` is read with Acquire as below, and a view
+    // is taken out of the map only write-locked.)
+    {
+        let shared = shard(key).read().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = shared.as_ref().and_then(|m| m.get(&key))
+            && !found.met.load(Acquire)
+        {
+            touch(&found.used, now);
+            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+        }
+    }
+    let mut shared = shard(key).write().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
@@ -1836,6 +1867,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
+    let is_texture = super::host::is_texture_view(&view);
     Ok(Arc::new(Kept {
         staged,
         view,
@@ -1845,6 +1877,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         met: AtomicBool::new(false),
         resolved,
         texture,
+        is_texture,
         used: AtomicU64::new(0),
     }))
 }
@@ -2024,6 +2057,7 @@ impl Mine {
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
         let framed = Framed {
+            is_texture: super::host::is_texture_view(&view),
             view,
             slot,
             index: heap.base + slot,
@@ -2226,7 +2260,7 @@ pub(crate) fn sweep() {
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(shared) = shared.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
                 .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
@@ -2491,7 +2525,7 @@ pub(crate) fn line(frames: f64) {
         let mut views: Vec<(bool, bool, Option<u64>, [bool; 3])> = Vec::new();
         let mut in_pieces = 0u32;
         for shared in &SHARED {
-            if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(shared) = shared.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 views.extend(shared.values().map(|k| {
                     let texture = super::host::is_texture_view(&k.view);
                     let unordered = matches!(k.view, View::Placed(true, ..));
@@ -2523,7 +2557,7 @@ pub(crate) fn line(frames: f64) {
     let ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let ranged_placed = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let placed: usize =
-        SHARED.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
+        SHARED.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
         (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
     });
@@ -2632,6 +2666,7 @@ mod tests {
             met: AtomicBool::new(false),
             resolved: None,
             texture: None,
+            is_texture: false,
             used: AtomicU64::new(0),
         })
     }
@@ -2868,5 +2903,51 @@ mod tests {
              old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
              new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
         );
+    }
+
+    /// A view kept by address is found, read-locked, while it answers, and
+    /// noted used; once a change met it, the write-locked look ends it, out
+    /// of its map, as before the read-locked look.
+    #[test]
+    fn a_view_kept_by_address_is_found_read_locked_until_a_change_meets_it() {
+        // Record words of no placed view (its kind is not `PLACED`): no set
+        // of per-frame views is looked at.
+        let (i, generation) = (0x5eed_u32, 7_u32);
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let kept = fake_kept(key, None);
+        shard(key).write().unwrap().get_or_insert_with(Map::default).insert(key, kept.clone());
+        for _ in 0..2 {
+            let Got::Staged(taken) = take_placed(i, generation, false) else {
+                panic!("an answering view kept by address is found");
+            };
+            assert_eq!(taken.index(), 0);
+            assert!(!taken.is_texture());
+        }
+        assert_eq!(kept.used.load(Relaxed), now(), "its use is noted");
+        kept.met.store(true, Release);
+        assert!(matches!(take_placed(i, generation, false), Got::Gone));
+        assert!(
+            shard(key).read().unwrap().as_ref().is_some_and(|m| !m.contains_key(&key)),
+            "a met view leaves its map"
+        );
+    }
+
+    /// Readers of one shard find their views at once: a read-locked look
+    /// does not wait for another's.
+    #[test]
+    fn read_locked_looks_of_one_shard_do_not_wait_for_each_other() {
+        let (i, generation) = (0x5eee_u32, 7_u32);
+        let key = u64::from(generation) << 32 | u64::from(i);
+        shard(key).write().unwrap().get_or_insert_with(Map::default).insert(key, fake_kept(key, None));
+        // One thread holds the shard read-locked while another looks (a
+        // look that waited would time out here instead of hanging).
+        let held = shard(key).read().unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tell.send(matches!(take_placed(i, generation, false), Got::Staged(_)));
+        });
+        let found = told.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        assert_eq!(found, Ok(true), "the look waited for the held read lock, or found nothing");
     }
 }
