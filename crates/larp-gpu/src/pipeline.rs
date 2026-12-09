@@ -1326,6 +1326,7 @@ mod stream_tests {
         let make_shader = |stage: &'static str, container: Vec<u8>| super::Shader {
             stage,
             hash: "0000000000000000".to_owned(),
+            cull: false,
             container,
             builder_spilled: std::sync::OnceLock::new(),
             translated: std::sync::OnceLock::new(),
