@@ -10996,16 +10996,27 @@ impl Host {
     ) -> windows::core::Result<(Vec<u64>, u64)> {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
-        for &end in ends {
-            // A group of no lists (its list was not sent) calls nothing.
-            if start != end {
-                crate::cardzones::sending(self, queue);
-                // SAFETY: closed lists and our queue.
-                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+        for action in plan_group_actions(ends) {
+            match action {
+                GroupAction::ExecuteAndSignal(a, b) => {
+                    crate::cardzones::sending(self, queue);
+                    // SAFETY: closed lists and our queue.
+                    unsafe { self.queues[queue].ExecuteCommandLists(&lists[a..b]) };
+                    marks.push(self.signal(submitted, queue)?);
+                    crate::queues::marked(queue);
+                    start = b;
+                }
+                // No list was sent since the last mark: the queue stands at
+                // the same place, so that mark is this group's too.
+                GroupAction::ReusePreviousMark => {
+                    let previous = *marks.last().expect("a later group follows a first one, which pushed a mark");
+                    marks.push(previous);
+                }
+                GroupAction::SignalEmpty => {
+                    marks.push(self.signal(submitted, queue)?);
+                    crate::queues::marked(queue);
+                }
             }
-            marks.push(self.signal(submitted, queue)?);
-            crate::queues::marked(queue);
-            start = end;
         }
         let last = self.send_lists(submitted, queue, &lists[start..])?;
         Ok((marks, last))
@@ -20052,6 +20063,53 @@ mod timing_switch_tests {
                 }
             }
         }
+    }
+}
+
+/// What [`Host::send_groups`] does at one group's end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GroupAction {
+    /// Send `lists[a..b]` and signal a new fence value behind them.
+    ExecuteAndSignal(usize, usize),
+    /// No list was sent since the previous group's end (its list was not
+    /// sent): that group's fence value is this one's.
+    ReusePreviousMark,
+    /// The first group holds no list: the queue is signalled as it stands.
+    SignalEmpty,
+}
+
+/// The sends and signals of [`Host::send_groups`] for group ends `ends`,
+/// with no `ExecuteCommandLists` of no lists and no second signal where a
+/// group's list was left out and two ends fall on the same place.
+fn plan_group_actions(ends: &[usize]) -> impl Iterator<Item = GroupAction> + '_ {
+    let mut start = 0;
+    ends.iter().enumerate().map(move |(group, &end)| {
+        if start != end {
+            let action = GroupAction::ExecuteAndSignal(start, end);
+            start = end;
+            action
+        } else if group != 0 {
+            GroupAction::ReusePreviousMark
+        } else {
+            GroupAction::SignalEmpty
+        }
+    })
+}
+
+#[cfg(test)]
+mod group_plan_tests {
+    use super::{GroupAction, plan_group_actions};
+
+    #[test]
+    fn empty_groups_send_nothing_and_reuse_the_last_mark() {
+        use GroupAction::*;
+        let plan = |ends: &[usize]| plan_group_actions(ends).collect::<Vec<_>>();
+        assert_eq!(plan(&[]), []);
+        assert_eq!(plan(&[2, 5]), [ExecuteAndSignal(0, 2), ExecuteAndSignal(2, 5)]);
+        // A list ending at a write that was not sent: same place as the end before.
+        assert_eq!(plan(&[2, 2, 4]), [ExecuteAndSignal(0, 2), ReusePreviousMark, ExecuteAndSignal(2, 4)]);
+        // The first group's list was not sent: the queue is signalled as it is.
+        assert_eq!(plan(&[0, 0, 3]), [SignalEmpty, ReusePreviousMark, ExecuteAndSignal(0, 3)]);
     }
 }
 
