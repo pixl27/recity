@@ -2886,15 +2886,19 @@ fn fast_trace_on() -> bool {
 /// The host's build flags for the title's `flags`: with [`fast_trace_on`], a top level and a
 /// bottom level without ALLOW_UPDATE prefer fast tracing (in place of fast building, the two
 /// exclusive). Made the same way for the prebuild that sizes a structure, its build and its
-/// updates (all through [`host_inputs`]; whether it applies does not depend on PERFORM_UPDATE),
-/// so the sizes the title is told are the ones the builds take.
+/// updates (all through [`host_inputs`]), so the sizes the title is told are the ones the
+/// builds take. A bottom-level update (PERFORM_UPDATE) keeps the title's flags even without
+/// ALLOW_UPDATE: D3D12 lets an update drop ALLOW_UPDATE, but its other flags "must match the
+/// flags in the source acceleration structure", which was built with ALLOW_UPDATE and so
+/// kept fast building. A top level's build and updates are all swapped, so they match.
 fn fast_trace_flags(top: bool, flags: u32) -> u32 {
     with_fast_trace(fast_trace_on(), top, flags)
 }
 
 fn with_fast_trace(on: bool, top: bool, flags: u32) -> u32 {
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
-    if on && (top || flags & allow_update == 0) {
+    let perform_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
+    if on && (top || flags & (allow_update | perform_update) == 0) {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
         let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
         (flags & !fast_build) | fast_trace
@@ -2921,6 +2925,12 @@ mod fast_trace_tests {
         assert_eq!(
             with_fast_trace(true, false, ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE),
             ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE
+        );
+        // an update that drops ALLOW_UPDATE (its source had it, so kept fast building): unchanged
+        assert_eq!(with_fast_trace(true, false, FAST_BUILD | PERFORM_UPDATE), FAST_BUILD | PERFORM_UPDATE);
+        assert_eq!(
+            with_fast_trace(true, false, FAST_BUILD | ALLOW_COMPACTION | PERFORM_UPDATE),
+            FAST_BUILD | ALLOW_COMPACTION | PERFORM_UPDATE
         );
         // a top level, its build and its update the same way
         assert_eq!(with_fast_trace(true, true, ALLOW_UPDATE | FAST_BUILD), ALLOW_UPDATE | FAST_TRACE);
