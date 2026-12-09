@@ -1229,6 +1229,28 @@ fn voice_log(xma: &Xma) {
     }
 }
 
+/// `LARP_XMA_PRIORITY=critical` ([`wake_decoder`]): the calling thread at
+/// time-critical priority and in the multimedia scheduler's "Pro Audio"
+/// task (avrt.dll looked up at run time, never an import). From vodka
+/// (b7669275).
+#[cfg(windows)]
+fn raise_for_audio() {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+    // SAFETY: this thread's own priority.
+    let critical = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) != 0 };
+    let mmcss = crate::host::function("avrt.dll", "AvSetMmThreadCharacteristicsW").is_some_and(|address| {
+        type SetCharacteristics = unsafe extern "system" fn(*const u16, *mut u32) -> *mut c_void;
+        // SAFETY: the export has this signature; the task name is
+        // null-terminated and the registration lasts for the thread's life.
+        unsafe {
+            let set: SetCharacteristics = std::mem::transmute(address);
+            let mut index = 0;
+            !set(windows_sys::w!("Pro Audio"), &mut index).is_null()
+        }
+    });
+    tracing::info!(critical, mmcss, "XMA decoder: time-critical, Pro Audio task");
+}
+
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
 /// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
@@ -1237,23 +1259,27 @@ fn voice_log(xma: &Xma) {
 /// threads starved the decoder: a voice's output ring ran dry under a
 /// submission's load and the audio lagged and stuttered (#1970). At the
 /// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0. If the
-/// thread does not start, the log says so and there is nothing to wake.
+/// rather keeps the decoder out of the way of everything sets 0.
+/// `LARP_XMA_PRIORITY=critical` is vodka's cure for crackling (b7669275):
+/// time-critical priority and the multimedia scheduler's "Pro Audio" task.
+/// If the thread does not start, the log says so and there is nothing to
+/// wake.
 fn wake_decoder() {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);
     static DIRTY: AtomicBool = AtomicBool::new(false);
     let Some(thread) = DECODER.get_or_init(|| {
-        let priority = std::env::var("LARP_XMA_PRIORITY")
-            .ok()
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .map_or(1, |p| p.clamp(-2, 2));
-        tracing::info!(priority, "XMA decoder: thread (LARP_XMA_PRIORITY)");
+        let asked = std::env::var("LARP_XMA_PRIORITY").ok();
+        let critical = asked.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("critical"));
+        let priority = asked.and_then(|v| v.trim().parse::<i32>().ok()).map_or(1, |p| p.clamp(-2, 2));
+        tracing::info!(priority, critical, "XMA decoder: thread (LARP_XMA_PRIORITY)");
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
                 #[cfg(windows)]
-                if priority != 0 {
+                if critical {
+                    raise_for_audio();
+                } else if priority != 0 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
                     // SAFETY: this thread's own priority.
                     unsafe { SetThreadPriority(GetCurrentThread(), priority) };
