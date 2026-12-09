@@ -973,7 +973,7 @@ pub(crate) fn mouse_drives_cursor() -> bool {
 /// the title's own cursor is the pad's again, as with the touchpad, until the
 /// mouse leaves where it stands now.
 pub(crate) fn pad_moved() {
-    if !*ON || BASE.load(Ordering::Relaxed) == 0 || !CURSOR_ACTIVE.load(Ordering::Relaxed) || !is_map_active() {
+    if !CURSOR_ACTIVE.load(Ordering::Relaxed) || !on() || BASE.load(Ordering::Relaxed) == 0 || !is_map_active() {
         return;
     }
     CURSOR_ACTIVE.store(false, Ordering::Relaxed);
