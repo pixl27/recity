@@ -44,7 +44,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -839,18 +839,110 @@ const PIECE: usize = 64 << 10;
 
 type Job = Box<dyn FnOnce() + Send>;
 
-/// Threads kept for [`wide`]: what they are to do, a batch to each call
-/// of it, and the word that there is something.
+/// Threads kept for [`wide`]: active batches queued in FIFO order, and the
+/// word that a batch has unclaimed jobs.
 struct Workers {
-    jobs: Mutex<Vec<WideBatch>>,
+    batches: Mutex<std::collections::VecDeque<Arc<WideBatch>>>,
     more: std::sync::Condvar,
 }
 
-/// The jobs of one call of [`wide`] not yet taken: the call's number and
-/// the jobs.
+/// The jobs of one call of [`wide`], stolen in small chunks by atomic index
+/// without per-job allocations or per-job locks.
 struct WideBatch {
     id: u64,
-    jobs: std::collections::VecDeque<Job>,
+    next: AtomicUsize,
+    remaining: AtomicUsize,
+    slots: Box<[std::cell::UnsafeCell<Option<Job>>]>,
+    done: (Mutex<bool>, std::sync::Condvar),
+    panic: Mutex<Option<Box<dyn std::any::Any + Send>>>,
+}
+
+// SAFETY: Each index in `slots` is claimed exclusively by one thread via
+// `next.fetch_add`, `Job: Send`, and `WideBatch` is shared via `Arc`.
+unsafe impl Sync for WideBatch {}
+
+impl WideBatch {
+    fn chunk_size(&self) -> usize {
+        (self.slots.len() / 16).clamp(1, 4)
+    }
+
+    fn record_panic(&self, panic: Box<dyn std::any::Any + Send>) {
+        let mut slot = self.panic.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(panic);
+            return;
+        }
+        drop(slot);
+        drop(panic);
+    }
+}
+
+struct ChunkDone<'a> {
+    batch: &'a WideBatch,
+    left: usize,
+}
+
+impl ChunkDone<'_> {
+    fn finish(&mut self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        self.left -= n;
+        if self.batch.remaining.fetch_sub(n, Ordering::AcqRel) == n {
+            let mut done = self.batch.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            self.batch.done.1.notify_all();
+        }
+    }
+}
+
+impl Drop for ChunkDone<'_> {
+    fn drop(&mut self) {
+        self.finish(self.left);
+    }
+}
+
+fn next_batch(batches: &mut std::collections::VecDeque<Arc<WideBatch>>) -> Option<Arc<WideBatch>> {
+    // Advisory "fully claimed" hint: monotonic fetch_add only under-reports, never over-claims.
+    while batches.front().is_some_and(|b| b.next.load(Ordering::Relaxed) >= b.slots.len()) {
+        batches.pop_front();
+    }
+    batches.front().cloned()
+}
+
+fn run_batch(batch: &WideBatch, stop_when: Option<&AtomicUsize>) -> usize {
+    let total = batch.slots.len();
+    let chunk = batch.chunk_size();
+    let mut ran = 0usize;
+    loop {
+        if stop_when.is_some_and(|rem| rem.load(Ordering::Acquire) == 0) {
+            break;
+        }
+        let start = batch.next.fetch_add(chunk, Ordering::Relaxed);
+        if start >= total {
+            break;
+        }
+        let end = (start + chunk).min(total);
+        let mut done = ChunkDone { batch, left: end - start };
+        let mut panicked = false;
+        for i in start..end {
+            // SAFETY: `next.fetch_add` gives this thread exclusive access to
+            // indices `start..end`, and `slots` was initialized before publishing `batch`.
+            let job = unsafe { (*batch.slots[i].get()).take() };
+            if let Some(job) = job {
+                let _zone = larp_tracy::zone!("refresh job");
+                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                    && !panicked
+                {
+                    batch.record_panic(panic);
+                    panicked = true;
+                }
+                ran += 1;
+            }
+            done.finish(1);
+        }
+    }
+    ran
 }
 
 thread_local! {
@@ -864,32 +956,34 @@ pub(crate) fn wide_behind() {
     WIDE_BEHIND.with(|b| b.set(true));
 }
 
+/// Slot in [`WIDE_POOL`] / [`wide_stats`] counting individual foreign jobs
+/// executed directly by a [`wide`] caller while waiting on its own batch.
+const WIDE_FOREIGN_JOBS: usize = 6;
+
 /// Since the last frame-rate line, of [`wide`] calls of more than one job:
-/// calls of the submitting side and their wall time (microseconds), the
-/// time those callers waited for the kept threads after their own jobs;
-/// the same for calls from behind ([`wide_behind`]); jobs of another call
-/// run by a caller.
+/// - `0..=2`: submitting-side calls, total wall microseconds, microseconds
+///   spent waiting for kept threads after the caller finished running jobs;
+/// - `3..=5`: the same for [`wide_behind`] calls (flight-landing thread);
+/// - `6` ([`WIDE_FOREIGN_JOBS`]): individual jobs (not stolen chunks or
+///   batches) from another [`wide`] call run directly by a caller while its
+///   own batch still had remaining work.
 static WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
-/// [`WIDE_POOL`], taken.
+/// Takes and resets [`WIDE_POOL`], preserving the 7-slot layout for callers:
+/// - `0..=2`: `submit_calls`, `submit_wall_us`, `submit_wait_us`
+/// - `3..=5`: `behind_calls`, `behind_wall_us`, `behind_wait_us`
+/// - `6` (`WIDE_FOREIGN_JOBS`): individual foreign jobs run on calling threads
+///   across chunk-steals (not chunk claims or batches).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn wide_stats() -> [u64; 7] {
     std::array::from_fn(|i| WIDE_POOL[i].swap(0, Ordering::Relaxed))
-}
-
-/// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
-    let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
-    batches.retain(|b| !b.jobs.is_empty());
-    job
 }
 
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
     let workers = WORKERS.get_or_init(|| Workers {
-        jobs: Mutex::new(Vec::new()),
+        batches: Mutex::new(std::collections::VecDeque::new()),
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
@@ -899,18 +993,19 @@ fn workers() -> &'static Workers {
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = {
-                        let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    let batch = {
+                        let mut batches = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
                         let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                         loop {
-                            if let Some(job) = next_job(&mut jobs) {
-                                break job;
+                            if let Some(batch) = next_batch(&mut batches) {
+                                break batch;
                             }
-                            jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
+                            batches = workers.more.wait(batches).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let _zone = larp_tracy::zone!("refresh job");
-                    job();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let _ = run_batch(&batch, None);
+                    }));
                 }
             });
         }
@@ -919,7 +1014,8 @@ fn workers() -> &'static Workers {
 }
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
+/// of them are done. If any job panics, all remaining jobs still run to
+/// completion before the first panic is resumed on the calling thread.
 fn wide(jobs: Vec<Job>) {
     let _zone = larp_tracy::zone!("refreshes spread over threads");
     if jobs.len() < 2 {
@@ -933,56 +1029,49 @@ fn wide(jobs: Vec<Job>) {
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let total = jobs.len();
+    let slots = jobs.into_iter().map(|j| std::cell::UnsafeCell::new(Some(j))).collect();
+    let batch = Arc::new(WideBatch {
+        id,
+        next: AtomicUsize::new(0),
+        remaining: AtomicUsize::new(total),
+        slots,
+        done: (Mutex::new(false), std::sync::Condvar::new()),
+        panic: Mutex::new(None),
+    });
     {
-        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let jobs = jobs
-            .into_iter()
-            .map(|job| {
-                let left = left.clone();
-                Box::new(move || {
-                    job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
-                }) as Job
-            })
-            .collect();
-        queue.push(WideBatch { id, jobs });
+        let mut batches = workers.batches.lock().unwrap_or_else(|e| e.into_inner());
+        batches.push_back(batch.clone());
     }
     workers.more.notify_all();
-    loop {
-        let job = {
-            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            // Whatever is at the head of the line.
-            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
-            let job = next_job(&mut queue);
-            if foreign && job.is_some() {
-                WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
-            }
-            job
+    while batch.remaining.load(Ordering::Acquire) > 0 {
+        let Some(target) = next_batch(&mut workers.batches.lock().unwrap_or_else(|e| e.into_inner())) else {
+            break;
         };
-        match job {
-            Some(job) => {
-                let _zone = larp_tracy::zone!("refresh job");
-                job()
-            }
-            None => break,
+        let foreign = target.id != id;
+        let stop = foreign.then_some(&batch.remaining);
+        let ran_jobs = run_batch(&target, stop);
+        if foreign && ran_jobs > 0 {
+            // Count individual jobs executed from the foreign batch (not chunk claims).
+            WIDE_POOL[WIDE_FOREIGN_JOBS].fetch_add(ran_jobs as u64, Ordering::Relaxed);
         }
     }
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    if batch.remaining.load(Ordering::Acquire) > 0 {
+        let mut done = batch.done.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let left = batch.remaining.load(Ordering::Relaxed);
+            let _noted = crate::stall::doing(crate::stall::Doing::WideWait, left as u64);
+            done = batch.done.1.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
     }
-    drop(n);
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    if let Some(panic) = batch.panic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -5096,6 +5185,827 @@ mod tests {
             }
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
         }
+    }
+
+    #[test]
+    fn wide_executes_empty_single_chunked_and_concurrent_batches() {
+        wide(Vec::new());
+
+        let one = Arc::new(AtomicUsize::new(0));
+        let one_ref = one.clone();
+        wide(vec![Box::new(move || {
+            one_ref.fetch_add(1, Ordering::Relaxed);
+        })]);
+        assert_eq!(one.load(Ordering::Relaxed), 1);
+
+        const N: usize = 96;
+        let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..N).map(|_| AtomicUsize::new(0)).collect());
+        let jobs = (0..N)
+            .map(|i| {
+                let seen = seen.clone();
+                Box::new(move || {
+                    seen[i].fetch_add(1, Ordering::Relaxed);
+                }) as Job
+            })
+            .collect();
+        wide(jobs);
+        for (i, c) in seen.iter().enumerate() {
+            assert_eq!(c.load(Ordering::Relaxed), 1, "job {i} ran unexpected count");
+        }
+
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                s.spawn(move || {
+                    let count = Arc::new(AtomicUsize::new(0));
+                    let jobs = (0..32)
+                        .map(|_| {
+                            let count = count.clone();
+                            Box::new(move || {
+                                count.fetch_add(1, Ordering::Relaxed);
+                            }) as Job
+                        })
+                        .collect();
+                    wide(jobs);
+                    assert_eq!(count.load(Ordering::Relaxed), 32, "thread {t}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn wide_handles_zero_and_one_job_batches() {
+        for _ in 0..32 {
+            wide(Vec::new());
+
+            let ran = Arc::new(AtomicUsize::new(0));
+            let ran_ref = ran.clone();
+            wide(vec![Box::new(move || {
+                ran_ref.fetch_add(1, Ordering::Relaxed);
+            })]);
+            assert_eq!(ran.load(Ordering::Relaxed), 1);
+        }
+
+        let single_ran = Arc::new(AtomicUsize::new(0));
+        let single_ran_ref = single_ran.clone();
+        let single_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wide(vec![Box::new(move || {
+                if single_ran_ref.fetch_add(1, Ordering::Relaxed) == 0 {
+                    panic!("single-job panic");
+                }
+            }) as Job]);
+        }));
+        assert!(single_panic.is_err());
+        assert_eq!(single_ran.load(Ordering::Relaxed), 1);
+
+        let both = Arc::new(AtomicUsize::new(0));
+        let jobs = (0..2)
+            .map(|_| {
+                let both = both.clone();
+                Box::new(move || {
+                    both.fetch_add(1, Ordering::Relaxed);
+                }) as Job
+            })
+            .collect();
+        wide(jobs);
+        assert_eq!(both.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn wide_stress_many_workers_tiny_batches_execute_once() {
+        let warmup = Arc::new(AtomicUsize::new(0));
+        let (w1, w2) = (warmup.clone(), warmup.clone());
+        wide(vec![
+            Box::new(move || {
+                w1.fetch_add(1, Ordering::Relaxed);
+            }),
+            Box::new(move || {
+                w2.fetch_add(1, Ordering::Relaxed);
+            }),
+        ]);
+        assert_eq!(warmup.load(Ordering::Relaxed), 2);
+
+        const WORKERS: usize = 8;
+        const ROUNDS: usize = 500;
+        std::thread::scope(|s| {
+            for t in 0..WORKERS {
+                s.spawn(move || {
+                    for round in 0..ROUNDS {
+                        let n = 1 + ((round + t) % 8);
+                        let seen: Arc<Vec<AtomicUsize>> =
+                            Arc::new((0..n).map(|_| AtomicUsize::new(0)).collect());
+                        let jobs = (0..n)
+                            .map(|i| {
+                                let seen = seen.clone();
+                                Box::new(move || {
+                                    seen[i].fetch_add(1, Ordering::Relaxed);
+                                }) as Job
+                            })
+                            .collect();
+                        wide(jobs);
+                        for (i, count) in seen.iter().enumerate() {
+                            assert_eq!(
+                                count.load(Ordering::Relaxed),
+                                1,
+                                "worker {t} round {round} job {i}/{n} ran unexpected count"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn wide_panic_runs_same_chunk_siblings_and_wakes_submitter() {
+        // 64 jobs => chunk_size() == 4, so each 4-job slice is one claimed chunk.
+        // Panics at 0, 5, 18, 63 cover first, middle, and last positions in a chunk.
+        const N: usize = 64;
+        let panic_indices = [0usize, 5, 18, 63];
+        let seen: Arc<Vec<AtomicUsize>> = Arc::new((0..N).map(|_| AtomicUsize::new(0)).collect());
+        let threads: Arc<Vec<Mutex<Option<std::thread::ThreadId>>>> =
+            Arc::new((0..N).map(|_| Mutex::new(None)).collect());
+
+        let jobs: Vec<Job> = (0..N)
+            .map(|i| {
+                let seen = seen.clone();
+                let threads = threads.clone();
+                let should_panic = panic_indices.contains(&i);
+                Box::new(move || {
+                    *threads[i].lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(std::thread::current().id());
+                    seen[i].fetch_add(1, Ordering::Relaxed);
+                    if should_panic {
+                        panic!("intentional wide job panic at {i}");
+                    }
+                }) as Job
+            })
+            .collect();
+
+        let concurrent_seen: Arc<Vec<AtomicUsize>> =
+            Arc::new((0..N).map(|_| AtomicUsize::new(0)).collect());
+        let concurrent_jobs: Vec<Job> = (0..N)
+            .map(|i| {
+                let concurrent_seen = concurrent_seen.clone();
+                Box::new(move || {
+                    concurrent_seen[i].fetch_add(1, Ordering::Relaxed);
+                }) as Job
+            })
+            .collect();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wide(jobs)));
+            let _ = tx.send(res);
+        });
+        let (tx_other, rx_other) = std::sync::mpsc::channel();
+        let handle_other = std::thread::spawn(move || {
+            let res =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wide(concurrent_jobs)));
+            let _ = tx_other.send(res);
+        });
+
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("wide() submitter hung after panicking chunk jobs");
+        let err = res.expect_err("wide() should propagate the first job panic");
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&'static str>().copied())
+            .unwrap_or("");
+        assert!(msg.starts_with("intentional wide job panic at "), "unexpected panic: {msg:?}");
+        handle.join().expect("submitter wrapper thread failed");
+
+        let res_other = rx_other
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("concurrent wide() submitter hung");
+        assert!(res_other.is_ok(), "concurrent healthy batch should not inherit foreign panic");
+        handle_other.join().expect("concurrent wrapper thread failed");
+
+        for (i, count) in seen.iter().enumerate() {
+            assert_eq!(count.load(Ordering::Relaxed), 1, "job {i} ran unexpected count");
+        }
+        for (i, count) in concurrent_seen.iter().enumerate() {
+            assert_eq!(count.load(Ordering::Relaxed), 1, "concurrent job {i} ran unexpected count");
+        }
+
+        // Verify all 4 jobs in each panicking chunk shared the same thread and still ran.
+        for chunk_start in [0usize, 4, 16, 60] {
+            let first = threads[chunk_start]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .expect("chunk start ran");
+            for offset in 1..4 {
+                let sibling = threads[chunk_start + offset]
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expect("chunk sibling ran");
+                assert_eq!(
+                    sibling,
+                    first,
+                    "job {} should share chunk thread with {}",
+                    chunk_start + offset,
+                    chunk_start
+                );
+            }
+        }
+
+        // Verify pool workers survived and continue serving new batches without hanging.
+        let after = Arc::new(AtomicUsize::new(0));
+        let follow_up: Vec<Job> = (0..16)
+            .map(|_| {
+                let after = after.clone();
+                Box::new(move || {
+                    after.fetch_add(1, Ordering::Relaxed);
+                }) as Job
+            })
+            .collect();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let handle2 = std::thread::spawn(move || {
+            wide(follow_up);
+            let _ = tx2.send(());
+        });
+        rx2.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker pool hung on follow-up batch after panic");
+        handle2.join().expect("follow-up wrapper thread failed");
+        assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn next_batch_and_run_batch_drain_claimed_and_count_individual_jobs() {
+        let make_batch = |id: u64, jobs: Vec<Job>| -> Arc<WideBatch> {
+            let total = jobs.len();
+            let slots = jobs.into_iter().map(|j| std::cell::UnsafeCell::new(Some(j))).collect();
+            Arc::new(WideBatch {
+                id,
+                next: AtomicUsize::new(0),
+                remaining: AtomicUsize::new(total),
+                slots,
+                done: (Mutex::new(false), std::sync::Condvar::new()),
+                panic: Mutex::new(None),
+            })
+        };
+
+        let first_ran = Arc::new(AtomicUsize::new(0));
+        let first_jobs: Vec<Job> = (0..8)
+            .map(|_| {
+                let first_ran = first_ran.clone();
+                Box::new(move || {
+                    first_ran.fetch_add(1, Ordering::Relaxed);
+                }) as Job
+            })
+            .collect();
+        let first = make_batch(1, first_jobs);
+        first.next.store(8, Ordering::Relaxed);
+
+        let second_ran = Arc::new(AtomicUsize::new(0));
+        let stop_after_chunk = Arc::new(AtomicUsize::new(1));
+        let second_jobs: Vec<Job> = (0..32)
+            .map(|_| {
+                let second_ran = second_ran.clone();
+                let stop_after_chunk = stop_after_chunk.clone();
+                Box::new(move || {
+                    second_ran.fetch_add(1, Ordering::Relaxed);
+                    stop_after_chunk.store(0, Ordering::Release);
+                }) as Job
+            })
+            .collect();
+        let second = make_batch(2, second_jobs);
+
+        let mut batches = std::collections::VecDeque::from([first, second.clone()]);
+        let picked = next_batch(&mut batches).expect("unclaimed second batch should remain");
+        assert_eq!(picked.id, 2);
+        assert_eq!(batches.len(), 1);
+
+        // chunk_size() for 32 jobs is 2; stopping after the first chunk must count
+        // the 2 individual jobs executed rather than 1 chunk claim.
+        assert_eq!(run_batch(&picked, Some(&stop_after_chunk)), 2);
+        assert_eq!(second_ran.load(Ordering::Relaxed), 2);
+        assert_eq!(run_batch(&picked, Some(&stop_after_chunk)), 0);
+
+        // Drain the remaining 30 jobs and verify a stale advisory hit on an already-claimed
+        // batch is harmless and next_batch clears it once visible.
+        assert_eq!(run_batch(&picked, None), 30);
+        assert_eq!(second_ran.load(Ordering::Relaxed), 32);
+        assert_eq!(second.remaining.load(Ordering::Acquire), 0);
+        assert_eq!(run_batch(&second, None), 0);
+        assert_eq!(first_ran.load(Ordering::Relaxed), 0);
+        assert!(next_batch(&mut batches).is_none());
+        assert!(batches.is_empty());
+    }
+
+    struct BenchAlloc;
+
+    static BENCH_ALLOC_ON: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static BENCH_ALLOC_CALLS: AtomicU64 = AtomicU64::new(0);
+    static BENCH_ALLOC_BYTES: AtomicU64 = AtomicU64::new(0);
+
+    // SAFETY: Delegates all allocations to `std::alloc::System` and only records
+    // counts/bytes when `BENCH_ALLOC_ON` is enabled by the ignored A/B benchmark.
+    unsafe impl std::alloc::GlobalAlloc for BenchAlloc {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            if BENCH_ALLOC_ON.load(Ordering::Relaxed) {
+                BENCH_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+                BENCH_ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            }
+            // SAFETY: Caller contract forwarded to `std::alloc::System`.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            if BENCH_ALLOC_ON.load(Ordering::Relaxed) {
+                BENCH_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+                BENCH_ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
+            }
+            // SAFETY: Caller contract forwarded to `std::alloc::System`.
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            // SAFETY: Caller contract forwarded to `std::alloc::System`.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(
+            &self,
+            ptr: *mut u8,
+            layout: std::alloc::Layout,
+            new_size: usize,
+        ) -> *mut u8 {
+            if BENCH_ALLOC_ON.load(Ordering::Relaxed) {
+                BENCH_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+                BENCH_ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
+            }
+            // SAFETY: Caller contract forwarded to `std::alloc::System`.
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static BENCH_ALLOC: BenchAlloc = BenchAlloc;
+
+    mod legacy_wide_ab {
+        use super::*;
+
+        struct LegacyWorkers {
+            jobs: Mutex<Vec<LegacyWideBatch>>,
+            more: std::sync::Condvar,
+        }
+
+        struct LegacyWideBatch {
+            id: u64,
+            jobs: std::collections::VecDeque<Job>,
+        }
+
+        static LEGACY_WIDE_POOL: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+        fn next_job(batches: &mut Vec<LegacyWideBatch>) -> Option<Job> {
+            let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
+            let job = batches[pick].jobs.pop_front();
+            batches.retain(|b| !b.jobs.is_empty());
+            job
+        }
+
+        fn workers() -> &'static LegacyWorkers {
+            static WORKERS: std::sync::OnceLock<LegacyWorkers> = std::sync::OnceLock::new();
+            static STARTED: std::sync::Once = std::sync::Once::new();
+            let workers = WORKERS.get_or_init(|| LegacyWorkers {
+                jobs: Mutex::new(Vec::new()),
+                more: std::sync::Condvar::new(),
+            });
+            STARTED.call_once(|| {
+                let n = std::thread::available_parallelism()
+                    .map_or(4, |n| n.get() / 4)
+                    .clamp(2, 6);
+                for i in 0..n {
+                    let _ = std::thread::Builder::new()
+                        .name(format!("larp-wide-legacy-{i}"))
+                        .spawn(move || {
+                            crate::host::frame_thread();
+                            let workers = WORKERS.get().expect("made above");
+                            loop {
+                                let job = {
+                                    let mut jobs =
+                                        workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _noted =
+                                        crate::stall::doing(crate::stall::Doing::Idle, 0);
+                                    loop {
+                                        if let Some(job) = next_job(&mut jobs) {
+                                            break job;
+                                        }
+                                        jobs = workers
+                                            .more
+                                            .wait(jobs)
+                                            .unwrap_or_else(|e| e.into_inner());
+                                    }
+                                };
+                                let _zone = larp_tracy::zone!("refresh job");
+                                job();
+                            }
+                        });
+                }
+            });
+            workers
+        }
+
+        pub(super) fn wide(jobs: Vec<Job>) {
+            let _zone = larp_tracy::zone!("refreshes spread over threads");
+            if jobs.len() < 2 {
+                for job in jobs {
+                    job();
+                }
+                return;
+            }
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            let id = CALLS.fetch_add(1, Ordering::Relaxed);
+            let behind = WIDE_BEHIND.with(|b| b.get());
+            let started = std::time::Instant::now();
+            let workers = workers();
+            let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+            {
+                let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                let jobs = jobs
+                    .into_iter()
+                    .map(|job| {
+                        let left = left.clone();
+                        Box::new(move || {
+                            job();
+                            let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+                            *n -= 1;
+                            if *n == 0 {
+                                left.1.notify_all();
+                            }
+                        }) as Job
+                    })
+                    .collect();
+                queue.push(LegacyWideBatch { id, jobs });
+            }
+            workers.more.notify_all();
+            loop {
+                let job = {
+                    let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+                    let foreign = queue
+                        .iter()
+                        .position(|b| !b.jobs.is_empty())
+                        .is_some_and(|i| queue[i].id != id);
+                    let job = next_job(&mut queue);
+                    if foreign && job.is_some() {
+                        LEGACY_WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
+                    }
+                    job
+                };
+                match job {
+                    Some(job) => {
+                        let _zone = larp_tracy::zone!("refresh job");
+                        job();
+                    }
+                    None => break,
+                }
+            }
+            let ran = started.elapsed();
+            let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+            let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
+            while *n > 0 {
+                n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+            }
+            drop(n);
+            let at = if behind { 3 } else { 0 };
+            LEGACY_WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
+            LEGACY_WIDE_POOL[at + 1]
+                .fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+            LEGACY_WIDE_POOL[at + 2].fetch_add(
+                started.elapsed().saturating_sub(ran).as_micros() as u64,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "wide dispatcher benchmark; run alone in release mode with --nocapture"]
+    fn wide_chunk_steal_vs_legacy_ab_bench() {
+        use std::hint::black_box;
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        fn make_jobs(count: usize, sink: &Arc<AtomicUsize>) -> Vec<Job> {
+            let mut jobs = Vec::with_capacity(count);
+            for i in 0..count {
+                let sink = sink.clone();
+                jobs.push(Box::new(move || {
+                    black_box(sink.fetch_add(i + 1, Ordering::Relaxed));
+                }) as Job);
+            }
+            jobs
+        }
+
+        fn pct_us(sorted_ns: &[u64], num: usize, den: usize) -> f64 {
+            let idx = (sorted_ns.len().saturating_sub(1) * num) / den;
+            sorted_ns[idx] as f64 / 1_000.0
+        }
+
+        fn run_concurrent_wave(
+            dispatch: fn(Vec<Job>),
+            threads: usize,
+            rounds: usize,
+            batch_len: usize,
+            count_allocs: bool,
+        ) -> (u64, Vec<u64>) {
+            let sink = Arc::new(AtomicUsize::new(0));
+            let mut per_thread: Vec<Vec<Vec<Job>>> = (0..threads)
+                .map(|_| (0..rounds).map(|_| make_jobs(batch_len, &sink)).collect())
+                .collect();
+            let start_barrier = Barrier::new(threads);
+            let round_barrier = Barrier::new(threads);
+            let end_barrier = Barrier::new(threads);
+            let wall_ns = AtomicU64::new(0);
+            let all_samples = Mutex::new(Vec::with_capacity(threads * rounds));
+
+            std::thread::scope(|s| {
+                for (tid, batches) in per_thread.iter_mut().enumerate() {
+                    let sink_ref = &sink;
+                    let start_b = &start_barrier;
+                    let round_b = &round_barrier;
+                    let end_b = &end_barrier;
+                    let wall_ref = &wall_ns;
+                    let samples_ref = &all_samples;
+                    let taken = std::mem::take(batches);
+                    s.spawn(move || {
+                        let mut local_ns = Vec::with_capacity(rounds);
+                        start_b.wait();
+                        if tid == 0 && count_allocs {
+                            BENCH_ALLOC_CALLS.store(0, Ordering::Relaxed);
+                            BENCH_ALLOC_BYTES.store(0, Ordering::Relaxed);
+                            BENCH_ALLOC_ON.store(true, Ordering::Relaxed);
+                            std::sync::atomic::fence(Ordering::SeqCst);
+                        }
+                        start_b.wait();
+                        let wave_t0 = (tid == 0).then(Instant::now);
+                        for batch in taken {
+                            round_b.wait();
+                            let t0 = Instant::now();
+                            dispatch(batch);
+                            local_ns.push(t0.elapsed().as_nanos() as u64);
+                        }
+                        end_b.wait();
+                        if tid == 0 {
+                            if let Some(t0) = wave_t0 {
+                                wall_ref.store(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                            }
+                            if count_allocs {
+                                std::sync::atomic::fence(Ordering::SeqCst);
+                                BENCH_ALLOC_ON.store(false, Ordering::Relaxed);
+                            }
+                        }
+                        let _ = sink_ref;
+                        samples_ref
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .extend(local_ns);
+                    });
+                }
+            });
+
+            let expected = threads * rounds * (batch_len * (batch_len + 1) / 2);
+            assert_eq!(sink.load(Ordering::Relaxed), expected);
+            (wall_ns.load(Ordering::Relaxed), all_samples.into_inner().unwrap())
+        }
+
+        // Warm up both worker pools and concurrent queue capacities before timing/alloc passes.
+        let warm_sink = Arc::new(AtomicUsize::new(0));
+        for _ in 0..16 {
+            legacy_wide_ab::wide(make_jobs(64, &warm_sink));
+            wide(make_jobs(64, &warm_sink));
+        }
+        let _ = run_concurrent_wave(legacy_wide_ab::wide, 4, 8, 64, false);
+        let _ = run_concurrent_wave(wide, 4, 8, 64, false);
+
+        const TIERS: [(usize, usize); 4] = [(4, 2000), (32, 1000), (256, 400), (2048, 120)];
+        let total_batches: usize = TIERS.iter().map(|&(_, r)| r).sum();
+        let total_jobs: usize = TIERS.iter().map(|&(b, r)| b * r).sum();
+        let mut all_legacy_ns = Vec::with_capacity(total_batches);
+        let mut all_head_ns = Vec::with_capacity(total_batches);
+
+        for &(batch, rounds) in &TIERS {
+            let mut leg_ns = Vec::with_capacity(rounds);
+            let mut head_ns = Vec::with_capacity(rounds);
+            let leg_sink = Arc::new(AtomicUsize::new(0));
+            let head_sink = Arc::new(AtomicUsize::new(0));
+            let slices = 10;
+            let per_slice = rounds / slices;
+            assert_eq!(per_slice * slices, rounds);
+
+            for slice in 0..slices {
+                if slice % 2 == 0 {
+                    for _ in 0..per_slice {
+                        let jobs = make_jobs(batch, &leg_sink);
+                        let t0 = Instant::now();
+                        legacy_wide_ab::wide(jobs);
+                        leg_ns.push(t0.elapsed().as_nanos() as u64);
+                    }
+                    for _ in 0..per_slice {
+                        let jobs = make_jobs(batch, &head_sink);
+                        let t0 = Instant::now();
+                        wide(jobs);
+                        head_ns.push(t0.elapsed().as_nanos() as u64);
+                    }
+                } else {
+                    for _ in 0..per_slice {
+                        let jobs = make_jobs(batch, &head_sink);
+                        let t0 = Instant::now();
+                        wide(jobs);
+                        head_ns.push(t0.elapsed().as_nanos() as u64);
+                    }
+                    for _ in 0..per_slice {
+                        let jobs = make_jobs(batch, &leg_sink);
+                        let t0 = Instant::now();
+                        legacy_wide_ab::wide(jobs);
+                        leg_ns.push(t0.elapsed().as_nanos() as u64);
+                    }
+                }
+            }
+
+            let expected = rounds * (batch * (batch + 1) / 2);
+            assert_eq!(leg_sink.load(Ordering::Relaxed), expected);
+            assert_eq!(head_sink.load(Ordering::Relaxed), expected);
+
+            all_legacy_ns.extend_from_slice(&leg_ns);
+            all_head_ns.extend_from_slice(&head_ns);
+            leg_ns.sort_unstable();
+            head_ns.sort_unstable();
+            let leg_sum_ms = leg_ns.iter().sum::<u64>() as f64 / 1_000_000.0;
+            let head_sum_ms = head_ns.iter().sum::<u64>() as f64 / 1_000_000.0;
+            println!(
+                "tier batch={batch} rounds={rounds} jobs={} legacy_ms={leg_sum_ms:.3} \
+                 head_ms={head_sum_ms:.3} speedup={:.2}x legacy_p50_us={:.2} \
+                 legacy_p95_us={:.2} legacy_p99_us={:.2} head_p50_us={:.2} \
+                 head_p95_us={:.2} head_p99_us={:.2}",
+                batch * rounds,
+                leg_sum_ms / head_sum_ms,
+                pct_us(&leg_ns, 50, 100),
+                pct_us(&leg_ns, 95, 100),
+                pct_us(&leg_ns, 99, 100),
+                pct_us(&head_ns, 50, 100),
+                pct_us(&head_ns, 95, 100),
+                pct_us(&head_ns, 99, 100),
+            );
+        }
+
+        all_legacy_ns.sort_unstable();
+        all_head_ns.sort_unstable();
+        let leg_total_ms = all_legacy_ns.iter().sum::<u64>() as f64 / 1_000_000.0;
+        let head_total_ms = all_head_ns.iter().sum::<u64>() as f64 / 1_000_000.0;
+        println!(
+            "single_overall batches={total_batches} jobs={total_jobs} \
+             legacy_ms={leg_total_ms:.3} head_ms={head_total_ms:.3} speedup={:.2}x \
+             legacy_p50_us={:.2} legacy_p95_us={:.2} legacy_p99_us={:.2} \
+             head_p50_us={:.2} head_p95_us={:.2} head_p99_us={:.2}",
+            leg_total_ms / head_total_ms,
+            pct_us(&all_legacy_ns, 50, 100),
+            pct_us(&all_legacy_ns, 95, 100),
+            pct_us(&all_legacy_ns, 99, 100),
+            pct_us(&all_head_ns, 50, 100),
+            pct_us(&all_head_ns, 95, 100),
+            pct_us(&all_head_ns, 99, 100),
+        );
+
+        let measure_single_allocs = |dispatch: fn(Vec<Job>)| -> (u64, u64) {
+            let sink = Arc::new(AtomicUsize::new(0));
+            BENCH_ALLOC_CALLS.store(0, Ordering::Relaxed);
+            BENCH_ALLOC_BYTES.store(0, Ordering::Relaxed);
+            for &(batch, rounds) in &TIERS {
+                for _ in 0..rounds {
+                    let jobs = make_jobs(batch, &sink);
+                    BENCH_ALLOC_ON.store(true, Ordering::Relaxed);
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    dispatch(jobs);
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    BENCH_ALLOC_ON.store(false, Ordering::Relaxed);
+                }
+            }
+            (
+                BENCH_ALLOC_CALLS.load(Ordering::Relaxed),
+                BENCH_ALLOC_BYTES.load(Ordering::Relaxed),
+            )
+        };
+
+        let (leg_calls, leg_bytes) = measure_single_allocs(legacy_wide_ab::wide);
+        let (head_calls, head_bytes) = measure_single_allocs(wide);
+        assert!(head_calls < leg_calls && head_bytes < leg_bytes);
+        println!(
+            "single_allocs batches={total_batches} jobs={total_jobs} legacy_calls={leg_calls} \
+             legacy_bytes={leg_bytes} head_calls={head_calls} head_bytes={head_bytes} \
+             saved_calls={} saved_bytes={}",
+            leg_calls - head_calls,
+            leg_bytes - head_bytes,
+        );
+
+        // Concurrent 4-submitter foreign-steal benchmark exercising WIDE_FOREIGN_JOBS.
+        const CONC_THREADS: usize = 4;
+        const CONC_WAVES: usize = 10;
+        const CONC_ROUNDS_PER_WAVE: usize = 25;
+        const CONC_BATCH: usize = 64;
+        let conc_batches = CONC_THREADS * CONC_WAVES * CONC_ROUNDS_PER_WAVE;
+        let conc_jobs = conc_batches * CONC_BATCH;
+
+        WIDE_POOL[WIDE_FOREIGN_JOBS].store(0, Ordering::Relaxed);
+        let mut conc_leg_wall_ns = 0u64;
+        let mut conc_head_wall_ns = 0u64;
+        let mut conc_leg_samples = Vec::with_capacity(conc_batches);
+        let mut conc_head_samples = Vec::with_capacity(conc_batches);
+
+        for wave in 0..CONC_WAVES {
+            if wave % 2 == 0 {
+                let (lw, ls) = run_concurrent_wave(
+                    legacy_wide_ab::wide,
+                    CONC_THREADS,
+                    CONC_ROUNDS_PER_WAVE,
+                    CONC_BATCH,
+                    false,
+                );
+                conc_leg_wall_ns += lw;
+                conc_leg_samples.extend(ls);
+                let (hw, hs) = run_concurrent_wave(
+                    wide,
+                    CONC_THREADS,
+                    CONC_ROUNDS_PER_WAVE,
+                    CONC_BATCH,
+                    false,
+                );
+                conc_head_wall_ns += hw;
+                conc_head_samples.extend(hs);
+            } else {
+                let (hw, hs) = run_concurrent_wave(
+                    wide,
+                    CONC_THREADS,
+                    CONC_ROUNDS_PER_WAVE,
+                    CONC_BATCH,
+                    false,
+                );
+                conc_head_wall_ns += hw;
+                conc_head_samples.extend(hs);
+                let (lw, ls) = run_concurrent_wave(
+                    legacy_wide_ab::wide,
+                    CONC_THREADS,
+                    CONC_ROUNDS_PER_WAVE,
+                    CONC_BATCH,
+                    false,
+                );
+                conc_leg_wall_ns += lw;
+                conc_leg_samples.extend(ls);
+            }
+        }
+        let foreign_jobs = WIDE_POOL[WIDE_FOREIGN_JOBS].swap(0, Ordering::Relaxed);
+        assert!(foreign_jobs > 0, "concurrent benchmark must exercise WIDE_FOREIGN_JOBS");
+
+        conc_leg_samples.sort_unstable();
+        conc_head_samples.sort_unstable();
+        let conc_leg_ms = conc_leg_wall_ns as f64 / 1_000_000.0;
+        let conc_head_ms = conc_head_wall_ns as f64 / 1_000_000.0;
+        println!(
+            "concurrent batches={conc_batches} jobs={conc_jobs} foreign_jobs={foreign_jobs} \
+             legacy_wall_ms={conc_leg_ms:.3} head_wall_ms={conc_head_ms:.3} \
+             wall_speedup={:.2}x legacy_p50_us={:.2} legacy_p95_us={:.2} legacy_p99_us={:.2} \
+             head_p50_us={:.2} head_p95_us={:.2} head_p99_us={:.2}",
+            conc_leg_ms / conc_head_ms,
+            pct_us(&conc_leg_samples, 50, 100),
+            pct_us(&conc_leg_samples, 95, 100),
+            pct_us(&conc_leg_samples, 99, 100),
+            pct_us(&conc_head_samples, 50, 100),
+            pct_us(&conc_head_samples, 95, 100),
+            pct_us(&conc_head_samples, 99, 100),
+        );
+
+        let _ = run_concurrent_wave(
+            legacy_wide_ab::wide,
+            CONC_THREADS,
+            CONC_WAVES * CONC_ROUNDS_PER_WAVE,
+            CONC_BATCH,
+            true,
+        );
+        let conc_leg_calls = BENCH_ALLOC_CALLS.load(Ordering::Relaxed);
+        let conc_leg_bytes = BENCH_ALLOC_BYTES.load(Ordering::Relaxed);
+
+        WIDE_POOL[WIDE_FOREIGN_JOBS].store(0, Ordering::Relaxed);
+        let _ = run_concurrent_wave(
+            wide,
+            CONC_THREADS,
+            CONC_WAVES * CONC_ROUNDS_PER_WAVE,
+            CONC_BATCH,
+            true,
+        );
+        let conc_head_calls = BENCH_ALLOC_CALLS.load(Ordering::Relaxed);
+        let conc_head_bytes = BENCH_ALLOC_BYTES.load(Ordering::Relaxed);
+        let foreign_alloc_jobs = WIDE_POOL[WIDE_FOREIGN_JOBS].swap(0, Ordering::Relaxed);
+        assert!(conc_head_calls < conc_leg_calls && conc_head_bytes < conc_leg_bytes);
+        println!(
+            "concurrent_allocs batches={conc_batches} jobs={conc_jobs} \
+             foreign_jobs={foreign_alloc_jobs} legacy_calls={conc_leg_calls} \
+             legacy_bytes={conc_leg_bytes} head_calls={conc_head_calls} \
+             head_bytes={conc_head_bytes} saved_calls={} saved_bytes={}",
+            conc_leg_calls - conc_head_calls,
+            conc_leg_bytes - conc_head_bytes,
+        );
     }
 }
 
