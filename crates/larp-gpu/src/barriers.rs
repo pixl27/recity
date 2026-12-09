@@ -602,6 +602,11 @@ pub(crate) struct Read {
     told: Vec<(usize, u32)>,
     #[cfg(feature = "diagnostics")]
     ranged_named: Vec<usize>,
+    /// Diagnostics: the call's entries by their four values (and the
+    /// buffer a buffer entry names), counted under one lock once the
+    /// call is read ([`stats::entries`]), not while host textures are made.
+    #[cfg(feature = "diagnostics")]
+    entries: Vec<(Global, Option<usize>)>,
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
@@ -623,6 +628,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     {
         read.told.clear();
         read.ranged_named.clear();
+        read.entries.clear();
     }
     if groups.is_null() || count > MOST_GROUPS {
         #[cfg(feature = "diagnostics")]
@@ -631,14 +637,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
-        #[cfg(feature = "diagnostics")]
-        let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "diagnostics")]
-        let pairs = pairs.get_or_insert_with(Default::default);
-        #[cfg(feature = "diagnostics")]
-        let mut objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "diagnostics")]
-        let objects = objects.get_or_insert_with(Default::default);
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
@@ -657,10 +655,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
-                        {
-                            *pairs.entry(g).or_insert(0) += 1;
-                            *objects.entry(r.resource).or_insert(0) += 1;
-                        }
+                        read.entries.push((g, Some(r.resource)));
                         read.take(g);
                     }
                 }
@@ -674,7 +669,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     for r in records {
                         #[cfg(feature = "diagnostics")]
                         {
-                            *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
+                            read.entries.push((Global { sync: r.sync, access: r.access }, None));
                             if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
                                 read.ranged_named.push(r.resource);
                             } else if let Some(t) = read.told.iter_mut().find(|t| t.0 == r.resource) {
@@ -696,6 +691,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     }
     #[cfg(feature = "diagnostics")]
     {
+        stats::entries(&read.entries);
         stats::add(stats::PASSED, read.kept.len() as u64);
         stats::add(stats::DROPPED_BEFORE, u64::from(read.dropped[0]));
         stats::add(stats::DROPPED_AFTER, u64::from(read.dropped[1]));
@@ -763,10 +759,12 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        // (Read before `copy` moves into `copies`: no Arc clone per entry.)
+        let resource = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
-                self.copies.push(copy.clone());
+                self.copies.push(copy);
                 self.copies.len() - 1
             }
         };
@@ -787,7 +785,7 @@ impl Read {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
-            resource: copy.texture.as_raw(),
+            resource,
             sub: r.sub,
             flags: r.flags,
         });
@@ -1479,10 +1477,24 @@ pub(crate) mod stats {
     const COUNTERS: usize = 34;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
-    /// Entries by their four values (all read, kept or not).
-    pub(crate) static PAIRS: Mutex<Option<HashMap<Global, u64>>> = Mutex::new(None);
-    /// Buffer entries by the object they name.
-    pub(crate) static OBJECTS: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+    /// Entries by their four values (all read, kept or not), and buffer
+    /// entries by the object they name: one lock for both.
+    static ENTRIES: Mutex<Option<(HashMap<Global, u64>, HashMap<usize, u64>)>> = Mutex::new(None);
+
+    /// A title call's entries ([`super::Read`]'s `entries`), counted.
+    pub(crate) fn entries(entries: &[(Global, Option<usize>)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut counts = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        let (pairs, objects) = counts.get_or_insert_with(Default::default);
+        for &(global, buffer) in entries {
+            *pairs.entry(global).or_default() += 1;
+            if let Some(buffer) = buffer {
+                *objects.entry(buffer).or_default() += 1;
+            }
+        }
+    }
 
     pub(crate) fn add(c: usize, n: u64) {
         COUNT[c].fetch_add(n, Relaxed);
@@ -1520,8 +1532,7 @@ pub(crate) mod stats {
     /// The barrier lines of the diagnostics report, per frame.
     pub(crate) fn report(frames: f64) {
         let c: Vec<f64> = COUNT.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
-        let pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let (pairs, objects) = ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let mut objects: Vec<(usize, u64)> = objects.into_iter().collect();
         objects.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let most = objects.first().map_or_else(
