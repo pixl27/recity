@@ -25,6 +25,7 @@ mod texheap;
 mod barriers;
 mod barstat;
 mod byteviews;
+mod cullfirst;
 mod pix;
 mod made;
 mod heaps;
@@ -215,3 +216,11 @@ pub use watch::{
 };
 
 pub mod hud_layout;
+
+/// A `LARP_*` switch that is on unless set to `0` or `off`.
+fn enabled_by_default(name: &str) -> bool {
+    !std::env::var(name).is_ok_and(|value| {
+        let value = value.trim();
+        value == "0" || value.eq_ignore_ascii_case("off")
+    })
+}

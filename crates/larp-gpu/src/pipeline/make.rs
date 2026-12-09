@@ -649,6 +649,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if p.shaders.iter().any(|shader| shader.cull) {
+            // The title's culling chain: never dropped, whatever the wait
+            // budget or the quad variant rules below say ([`crate::cullfirst`]).
+            wait_for(p, frame);
+            return p.made.get()?.as_ref();
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
