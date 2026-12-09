@@ -76,6 +76,13 @@ pub struct FrameMeta {
 /// Cached within-packet frame index from sequential
 /// [`read_frame_into_with_cursor`] calls so advancing within a packet is `O(1)`
 /// instead of rescanning from `first_frame_bit` on every frame.
+///
+/// The cached index is trusted only when the slice address, slice length,
+/// start bit and packet index all match the previous call; it does not look
+/// at the bytes. A caller that rewrites a buffer in place (same address and
+/// length) and then resumes reading it must reset the cursor to
+/// `PacketCursor::default()` first, or a stale frame index may be used. A
+/// default cursor always takes the stateless path of [`read_frame_into`].
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketCursor {
     data_ptr: usize,
@@ -171,6 +178,9 @@ pub fn read_frame_into(data: &[u8], start: usize, out: &mut Vec<u8>) -> Option<F
 /// frame index in `cursor` across consecutive frames, avoiding `O(frames^2)`
 /// rescans per packet while matching [`read_frame_into`] identically on seeks
 /// or buffer changes.
+///
+/// Precondition: if `data` was rewritten in place since the previous call with
+/// this `cursor`, reset `cursor` first (see [`PacketCursor`]).
 pub fn read_frame_into_with_cursor(
     data: &[u8],
     start: usize,
@@ -280,14 +290,22 @@ pub fn read_frame(data: &[u8], start: usize) -> Option<Frame> {
     })
 }
 
-/// Where the frame after the one at `start`..`end` begins: right after it,
-/// unless it was the last frame to begin in its packet and the rest of that
-/// packet is padding.
+/// Stateless form of [`next_frame_indexed`], kept only so the older
+/// `next_frame` tests keep exercising the full rescan; production code goes
+/// through [`read_frame_into`] / [`read_frame_into_with_cursor`].
 #[cfg(test)]
 fn next_frame(data: &[u8], start: usize, end: usize) -> Option<usize> {
     next_frame_indexed(data, start, end, None).0
 }
 
+/// Where the frame after the one at `start`..`end` begins: right after it,
+/// unless it was the last frame to begin in its packet and the rest of that
+/// packet is padding.
+///
+/// `known_index` is the index of the frame at `start` within its packet when
+/// the caller already knows it (`None` rescans from `first_frame_bit`). The
+/// second value is the index of the next frame when it begins in the same
+/// packet without a jump, for the caller to pass back on the next call.
 fn next_frame_indexed(
     data: &[u8],
     start: usize,
@@ -2881,6 +2899,56 @@ mod tests {
         // Out-of-bounds offset resets cursor cleanly.
         assert!(read_frame_into_with_cursor(&data_a, data_a.len() * 8 + 32, &mut out_c, &mut cursor).is_none());
         assert_eq!(cursor, PacketCursor::default());
+    }
+
+    /// The cursor keys on slice address and length, not content: a buffer
+    /// rewritten in place keeps both. This pins the contract that such a
+    /// caller must reset the cursor, and that after the reset the read
+    /// matches the stateless walk on the same allocation.
+    #[test]
+    fn cursor_reset_after_in_place_refill_of_the_same_allocation() {
+        let mut data = build_synthetic_xma_stream(2, 40, 200);
+        // The refill: same frame lengths, but packet 0 now has two frames
+        // and its first one begins at bit 400 of the payload.
+        let mut refill = data.clone();
+        refill[0..4].copy_from_slice(&((2u32 << 26) | (400u32 << 11)).to_be_bytes());
+        let (ptr, len) = (data.as_ptr(), data.len());
+
+        let mut cursor = PacketCursor::default();
+        let mut out_c = Vec::new();
+        let mut out_s = Vec::new();
+        let m0 = read_frame_into_with_cursor(&data, HEADER_BITS, &mut out_c, &mut cursor).unwrap();
+        let m1 = read_frame_into_with_cursor(&data, m0.next.unwrap(), &mut out_c, &mut cursor).unwrap();
+        let resume = m1.next.unwrap();
+        assert_eq!(resume, HEADER_BITS + 400, "the refill's first frame is where the cursor expects frame 2");
+
+        data.copy_from_slice(&refill);
+        assert_eq!((data.as_ptr(), data.len()), (ptr, len), "same allocation and length");
+        let expected = read_frame_into(&data, resume, &mut out_s).unwrap();
+        assert_eq!(expected.next, Some(HEADER_BITS + 600), "frame 0 of 2: the next one is in this packet");
+
+        // Without a reset the address/length key cannot see the rewrite and
+        // the stale index (2 of 2 frames) makes the frame look like the
+        // packet's last: this is why every in-place refill must reset.
+        let mut stale = cursor;
+        let wrong = read_frame_into_with_cursor(&data, resume, &mut out_c, &mut stale).unwrap();
+        assert_ne!(wrong.next, expected.next);
+
+        // With the reset the cursor matches the stateless read, and goes on
+        // matching it to the end of the buffer.
+        cursor = PacketCursor::default();
+        let mut at = Some(resume);
+        let mut visited = 0usize;
+        while let Some(bit) = at {
+            let c = read_frame_into_with_cursor(&data, bit, &mut out_c, &mut cursor);
+            let s = read_frame_into(&data, bit, &mut out_s);
+            assert_eq!(c.map(|m| (m.bits, m.start, m.next)), s.map(|m| (m.bits, m.start, m.next)), "mismatch at bit {bit}");
+            assert_eq!(out_c, out_s, "payload mismatch at bit {bit}");
+            at = s.and_then(|m| m.next);
+            visited += 1;
+            assert!(visited < 1000, "unexpected infinite loop");
+        }
+        assert!(visited > 2);
     }
 
     #[test]
