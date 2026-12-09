@@ -3476,7 +3476,7 @@ impl Found {
 }
 
 /// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+const KEPT: usize = 16;
 
 thread_local! {
     /// The thread's kept answers and the place of the next one.
