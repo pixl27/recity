@@ -9298,6 +9298,10 @@ impl Host {
         for handle in drained.mirrors {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
+        // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
+        for handle in drained.remakes {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+        }
     }
 
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
