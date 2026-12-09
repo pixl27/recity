@@ -1123,15 +1123,21 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
+    // The host barriers of a call, in a vector each thread keeps: taken out
+    // for the call and put back after (no borrow held across the host
+    // calls below), so a call allocates only when it needs more room.
+    thread_local! {
+        static LEGACY: std::cell::Cell<Vec<Barrier>> = const { std::cell::Cell::new(Vec::new()) };
+    }
     if let Some(list) = host_list(this)
         && !barriers.is_null()
+        && count != 0
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host: Vec<Barrier> = LEGACY.take();
+        host.clear();
+        host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -1159,6 +1165,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
+        // (`Barrier` is plain data: clearing releases nothing.)
+        host.clear();
+        LEGACY.set(host);
     }
     0
 }
