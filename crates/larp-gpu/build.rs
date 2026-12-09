@@ -15,6 +15,10 @@ fn main() {
     cc::Build::new()
         .cpp(true)
         .std("c++17")
+        // MSVC 17.10's constexpr std::mutex constructor needs a Visual C++ Redistributable of
+        // 14.40 or later: with an older one installed, `_Mtx_lock` in MSVCP140.dll faults on
+        // D3D12MemAlloc's mutexes. Built without it, the mutex works on both.
+        .define("_DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR", None)
         .include("d3d12ma")
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
