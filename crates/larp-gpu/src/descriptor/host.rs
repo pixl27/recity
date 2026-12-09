@@ -98,9 +98,13 @@ pub(crate) struct HostHeap {
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
     kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// By dynamic slot (from `dynamic_base`), a bit set when its `kept`
+    /// holds a resource ([`HostHeap::keep`], [`HostHeap::keep_shown`]): a
+    /// release locks the `kept` of those slots only ([`give_back`]).
+    kept_dynamic: Box<[std::sync::atomic::AtomicU64]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
-    next: Mutex<(u32, Vec<bool>)>,
+    next: Mutex<DynamicSlots>,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a taker needs, the search is not made.
     free: std::sync::atomic::AtomicU32,
@@ -554,10 +558,11 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept_dynamic: (0..(dynamic as usize).div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
+            next: Mutex::new(DynamicSlots::new(dynamic, fixed)),
             free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
@@ -1030,30 +1035,14 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        // Searched from the place after the last taken on, then from the
+        // start ([`DynamicSlots::take`]).
+        let found = if enough { guard.take(n as usize) } else { None };
         let Some(first) = found else {
             if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.fetch_min(n, std::sync::atomic::Ordering::Relaxed);
             }
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
@@ -1067,11 +1056,9 @@ impl HostHeap {
         };
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+        self.free.fetch_sub(n, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         drawstat::free_left(self.free.load(std::sync::atomic::Ordering::Relaxed));
-        *next = ((first + n) % self.dynamic as usize) as u32;
         Some(self.dynamic_base + first as u32)
     }
 
@@ -1406,7 +1393,7 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let old = give_back(&self.next, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
+        let old = give_back(&self.next, &self.kept_dynamic, &self.kept, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         });
@@ -1497,12 +1484,37 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let has = resource.is_some();
+            let old = {
+                let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+                self.mark_kept_dynamic(index, has);
+                std::mem::replace(&mut *kept, resource)
+            };
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
                 crate::host::retire(old);
             }
+        }
+    }
+
+    /// Notes in `kept_dynamic` whether dynamic slot `index` keeps a
+    /// resource (nothing for another slot). Called under the slot's `kept`
+    /// lock, so the bit and the slot change together for a release, which
+    /// reads the bits under the allocator's lock and locks the slots whose
+    /// bit was set ([`give_back`]). Release here, Acquire there: a release
+    /// that finds the bit finds the slot's resource under its lock. (A bit
+    /// set for an empty slot costs a lock for nothing; a slot's taker sets
+    /// its bit after it takes the slot, so a release of the slot finds it.)
+    fn mark_kept_dynamic(&self, index: u32, kept: bool) {
+        let Some(at) = index.checked_sub(self.dynamic_base).filter(|&at| at < self.dynamic) else {
+            return;
+        };
+        let (word, bit) = (&self.kept_dynamic[at as usize / 64], 1u64 << (at % 64));
+        if kept {
+            word.fetch_or(bit, std::sync::atomic::Ordering::Release);
+        } else {
+            word.fetch_and(!bit, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1517,6 +1529,7 @@ impl HostHeap {
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            self.mark_kept_dynamic(index, true);
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 return;
             }
@@ -4271,9 +4284,13 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// written. It is taken while the slots still read taken and `next` is
 /// held: once they read free, another taker may get them and keep its own
 /// resources there, which a later take here would retire from under it.
-/// Only slots that were taken are emptied.
+/// Only slots that were taken are emptied, and of those only the ones
+/// whose bit in `kept_bits` (by dynamic slot) says they keep something are
+/// locked.
+#[allow(clippy::too_many_arguments)]
 fn give_back<T>(
-    next: &Mutex<(u32, Vec<bool>)>,
+    next: &Mutex<DynamicSlots>,
+    kept_bits: &[std::sync::atomic::AtomicU64],
     kept: &[Mutex<Option<T>>],
     base: u32,
     dynamic: u32,
@@ -4281,28 +4298,196 @@ fn give_back<T>(
     n: u32,
     given: impl FnOnce(u32),
 ) -> Vec<T> {
-    let mut old = Vec::new();
     let mut guard = next.lock().unwrap_or_else(|e| e.into_inner());
-    let end = at.saturating_add(n).min(dynamic) as usize;
-    if let Some(slots) = guard.1.get_mut(at as usize..end) {
-        let mut count = 0;
-        for (i, taken) in slots.iter_mut().enumerate() {
-            if !*taken {
-                continue;
-            }
-            count += 1;
-            let index = (base as usize).saturating_add(at as usize + i);
-            if let Some(slot) = kept.get(index)
-                && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-            {
-                old.push(resource);
-            }
-            *taken = false;
-        }
-        given(count);
+    let (start, end) = (at as usize, at.saturating_add(n).min(dynamic) as usize);
+    if start > end {
+        return Vec::new();
     }
+    let old = guard.take_kept(start, end, base as usize, kept_bits, kept);
+    given(guard.clear_range_count(start, end));
     drop(guard);
     old
+}
+
+/// Bits `[lo, hi)` of a word (`lo < hi <= 64`).
+fn word_mask(lo: usize, hi: usize) -> u64 {
+    let ones = if hi - lo == 64 { u64::MAX } else { (1u64 << (hi - lo)) - 1 };
+    ones << lo
+}
+
+/// Which dynamic slots of a view heap are taken, a bit by slot (1: taken),
+/// and where the search for free ones starts: 131,072 slots in 16 KiB, a
+/// search that passes 64 taken slots at a time ([`HostHeap::dynamic`]).
+/// The bits past the last slot read taken.
+struct DynamicSlots {
+    next: u32,
+    len: u32,
+    words: Box<[u64]>,
+}
+
+impl DynamicSlots {
+    /// `len` slots, the first `fixed` taken for good.
+    fn new(len: u32, fixed: u32) -> Self {
+        let mut words = vec![0u64; (len as usize).div_ceil(64)].into_boxed_slice();
+        if !len.is_multiple_of(64)
+            && let Some(last) = words.last_mut()
+        {
+            *last = !0 << (len % 64);
+        }
+        let mut slots = Self { next: 0, len, words };
+        let fixed = fixed.min(len);
+        slots.set_range(0, fixed as usize);
+        slots.next = if fixed == len { 0 } else { fixed };
+        slots
+    }
+
+    /// `n` free slots in a row, taken: the first, searched from `next` to
+    /// the end, then from the start to `next` (a run does not wrap, nor
+    /// reach past `next` from before it).
+    fn take(&mut self, n: usize) -> Option<usize> {
+        let len = self.len as usize;
+        if n == 0 || n > len {
+            return None;
+        }
+        let first = if n == 1 {
+            self.free_one()?
+        } else {
+            let next = self.next as usize;
+            self.find_run_in(next, len, n).or_else(|| self.find_run_in(0, next, n))?
+        };
+        self.set_range(first, n);
+        self.next = ((first + n) % len) as u32;
+        Some(first)
+    }
+
+    /// The first free slot from `next` on, then from the start.
+    fn free_one(&self) -> Option<usize> {
+        let start = self.next as usize;
+        let (at, bit) = (start / 64, start % 64);
+        let free = |w: u64| (!w).trailing_zeros() as usize;
+        let head = !self.words[at] & (!0 << bit);
+        if head != 0 {
+            return Some(at * 64 + head.trailing_zeros() as usize);
+        }
+        if let Some((k, &w)) = self.words.iter().enumerate().skip(at + 1).find(|(_, w)| **w != u64::MAX) {
+            return Some(k * 64 + free(w));
+        }
+        if let Some((k, &w)) = self.words[..at].iter().enumerate().find(|(_, w)| **w != u64::MAX) {
+            return Some(k * 64 + free(w));
+        }
+        let tail = !self.words[at] & ((1u64 << bit) - 1);
+        (tail != 0).then(|| at * 64 + tail.trailing_zeros() as usize)
+    }
+
+    /// The first of `n` free slots in a row within `[start, end)`.
+    fn find_run_in(&self, start: usize, end: usize, n: usize) -> Option<usize> {
+        if end.saturating_sub(start) < n {
+            return None;
+        }
+        let mut run = 0usize;
+        let mut pos = start;
+        while pos < end {
+            let (at, bit) = (pos / 64, pos % 64);
+            let word = self.words[at];
+            // A whole word taken, or free.
+            if bit == 0 && word == u64::MAX {
+                run = 0;
+                pos += 64;
+                continue;
+            }
+            if bit == 0 && word == 0 {
+                let here = (end - pos).min(64);
+                if run + here >= n {
+                    return Some(pos - run);
+                }
+                run += here;
+                pos += here;
+                continue;
+            }
+            // Through the word's bits, a stretch of taken or free at a time.
+            let mut left = (end - at * 64).min(64) - bit;
+            let mut bits = word >> bit;
+            while left > 0 {
+                let taken = bits & 1 != 0;
+                let stretch = (if taken { bits.trailing_ones() } else { bits.trailing_zeros() } as usize).min(left);
+                if taken {
+                    run = 0;
+                } else if run + stretch >= n {
+                    return Some(pos - run);
+                } else {
+                    run += stretch;
+                }
+                pos += stretch;
+                left -= stretch;
+                bits = bits.checked_shr(stretch as u32).unwrap_or(0);
+            }
+        }
+        None
+    }
+
+    fn set_range(&mut self, start: usize, len: usize) {
+        let (mut pos, end) = (start, start + len);
+        while pos < end {
+            let (at, lo) = (pos / 64, pos % 64);
+            let hi = (end - at * 64).min(64);
+            self.words[at] |= word_mask(lo, hi);
+            pos = at * 64 + hi;
+        }
+    }
+
+    /// Frees `[start, end)`: how many of them were taken.
+    fn clear_range_count(&mut self, start: usize, end: usize) -> u32 {
+        let (mut pos, mut given) = (start, 0);
+        while pos < end {
+            let (at, lo) = (pos / 64, pos % 64);
+            let hi = (end - at * 64).min(64);
+            let mask = word_mask(lo, hi);
+            given += (self.words[at] & mask).count_ones();
+            self.words[at] &= !mask;
+            pos = at * 64 + hi;
+        }
+        given
+    }
+
+    /// What the taken slots of `[start, end)` keep (slot `base + k` of
+    /// `kept` for dynamic slot `k`), taken out, with their bits in
+    /// `kept_bits` cleared; only slots whose bit was set are locked. Called
+    /// with the allocator's lock held until the range is cleared
+    /// ([`give_back`]). (Acquire: with the Release that set a bit,
+    /// `HostHeap::mark_kept_dynamic`, the slot's resource is found.)
+    fn take_kept<T>(
+        &self,
+        start: usize,
+        end: usize,
+        base: usize,
+        kept_bits: &[std::sync::atomic::AtomicU64],
+        kept: &[Mutex<Option<T>>],
+    ) -> Vec<T> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let mut old = Vec::new();
+        let mut pos = start;
+        while pos < end {
+            let (at, lo) = (pos / 64, pos % 64);
+            let hi = (end - at * 64).min(64);
+            let mask = word_mask(lo, hi) & self.words[at];
+            if let Some(word) = kept_bits.get(at)
+                && word.load(Acquire) & mask != 0
+            {
+                let mut set = word.fetch_and(!mask, AcqRel) & mask;
+                while set != 0 {
+                    let k = at * 64 + set.trailing_zeros() as usize;
+                    set &= set - 1;
+                    if let Some(slot) = kept.get(base + k)
+                        && let Some(resource) = slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    {
+                        old.push(resource);
+                    }
+                }
+            }
+            pos = at * 64 + hi;
+        }
+        old
+    }
 }
 
 #[cfg(test)]
@@ -5198,21 +5383,28 @@ mod tests {
     #[test]
     fn a_released_slot_taken_again_keeps_the_new_takers_resource() {
         use std::sync::{Arc, Barrier};
+        use std::sync::atomic::{AtomicU64, Ordering::Release};
         const ROUNDS: usize = 20_000;
-        let next = Arc::new(Mutex::new((0u32, vec![true])));
+        let next = Arc::new(Mutex::new(DynamicSlots::new(1, 1)));
+        let bits = Arc::new([AtomicU64::new(0)]);
         let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
         let barrier = Arc::new(Barrier::new(2));
         let releaser = {
-            let (next, kept, barrier) = (Arc::clone(&next), Arc::clone(&kept), Arc::clone(&barrier));
+            let (next, bits, kept, barrier) = (Arc::clone(&next), Arc::clone(&bits), Arc::clone(&kept), Arc::clone(&barrier));
             std::thread::spawn(move || {
                 let mut retired = Vec::new();
                 for round in 0..ROUNDS {
-                    // The slot is taken and keeps this round's old resource.
-                    *kept[0].lock().unwrap() = Some(2 * round);
-                    next.lock().unwrap().1[0] = true;
+                    // The slot is taken and keeps this round's old resource
+                    // (its bit set under its lock, as `HostHeap::keep`).
+                    {
+                        let mut slot = kept[0].lock().unwrap();
+                        bits[0].fetch_or(1, Release);
+                        *slot = Some(2 * round);
+                    }
+                    next.lock().unwrap().set_range(0, 1);
                     barrier.wait();
                     let mut count = 0;
-                    retired.extend(give_back(&next, &kept, 0, 1, 0, 1, |given| count = given));
+                    retired.extend(give_back(&next, &*bits, &kept, 0, 1, 0, 1, |given| count = given));
                     assert_eq!(count, 1);
                     barrier.wait();
                     // The taker looks at the slot before the next round.
@@ -5225,16 +5417,14 @@ mod tests {
         for round in 0..ROUNDS {
             barrier.wait();
             // Take the slot as soon as it reads free, and keep a new resource.
-            loop {
-                let mut guard = next.lock().unwrap();
-                if !guard.1[0] {
-                    guard.1[0] = true;
-                    break;
-                }
-                drop(guard);
+            while next.lock().unwrap().take(1).is_none() {
                 std::hint::spin_loop();
             }
-            let old = kept[0].lock().unwrap().replace(2 * round + 1);
+            let old = {
+                let mut slot = kept[0].lock().unwrap();
+                bits[0].fetch_or(1, Release);
+                slot.replace(2 * round + 1)
+            };
             assert_ne!(old, Some(2 * round + 1));
             barrier.wait();
             if *kept[0].lock().unwrap() != Some(2 * round + 1) {
@@ -5254,17 +5444,159 @@ mod tests {
     /// the dynamic slots or one that overflows is cut where they end.
     #[test]
     fn give_back_counts_and_empties_only_taken_slots() {
-        let next = Mutex::new((0u32, vec![true, false, true, true]));
+        // Slots 0, 2 and 3 of 4 taken, each keeping a resource.
+        let mut slots = DynamicSlots::new(4, 0);
+        slots.set_range(0, 1);
+        slots.set_range(2, 2);
+        let next = Mutex::new(slots);
+        let bits = [std::sync::atomic::AtomicU64::new(0b1111)];
         let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
         let mut count = 0;
-        let old = give_back(&next, &kept, 2, 4, 0, 3, |given| count = given);
+        let old = give_back(&next, &bits, &kept, 2, 4, 0, 3, |given| count = given);
         assert_eq!((count, old), (2, vec![2, 4]));
         assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
-        assert_eq!(next.lock().unwrap().1, [false, false, false, true]);
-        let old = give_back(&next, &kept, 2, 4, 3, u32::MAX, |given| count = given);
+        assert_eq!(next.lock().unwrap().words[0] & 0b1111, 0b1000);
+        assert_eq!(bits[0].load(std::sync::atomic::Ordering::Relaxed), 0b1010, "the bits of the slots emptied go");
+        let old = give_back(&next, &bits, &kept, 2, 4, 3, u32::MAX, |given| count = given);
         assert_eq!((count, old), (1, vec![5]));
-        let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
+        let old = give_back(&next, &bits, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+        // Slot 1 (free) kept its resource and its bit: taken again and
+        // given back, it gives the resource.
+        next.lock().unwrap().set_range(1, 1);
+        let old = give_back(&next, &bits, &kept, 2, 4, 1, 1, |given| count = given);
+        assert_eq!((count, old), (1, vec![3]));
+        // A taken slot whose bit says it keeps nothing is not looked at.
+        *kept[3].lock().unwrap() = Some(3);
+        next.lock().unwrap().set_range(1, 1);
+        let old = give_back(&next, &bits, &kept, 2, 4, 1, 1, |given| count = given);
+        assert_eq!((count, old), (1, vec![]));
+        assert_eq!(*kept[3].lock().unwrap(), Some(3));
+    }
+
+    /// vodka's: across a word's end, only taken slots with their bit set
+    /// give what they keep.
+    #[test]
+    fn recycling_only_takes_resources_from_allocated_slots() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let mut slots = DynamicSlots::new(66, 0);
+        slots.set_range(63, 1);
+        slots.set_range(65, 1);
+        let kept: Vec<_> = (0..67).map(|i| Mutex::new(Some(i))).collect();
+        let bits = [AtomicU64::new(1 << 63), AtomicU64::new(0b11)];
+        assert_eq!(slots.take_kept(63, 66, 1, &bits, &kept), [64, 66]);
+        assert_eq!(slots.clear_range_count(63, 66), 2);
+        assert_eq!(bits[1].load(Relaxed), 1);
+        assert_eq!(*kept[65].lock().unwrap(), Some(65));
+        assert!(slots.take_kept(63, 66, 1, &bits, &kept).is_empty());
+    }
+
+    /// vodka's: runs across words, the padding past the last slot never
+    /// taken, no run across the end.
+    #[test]
+    fn dynamic_slots_single_and_runs_across_words() {
+        let mut s = DynamicSlots::new(130, 2);
+        assert_eq!(s.take(1), Some(2));
+        assert_eq!(s.take(62), Some(3));
+        assert_eq!(s.take(65), Some(65));
+        assert_eq!(s.take(1), None);
+        assert_eq!(s.clear_range_count(60, 70), 10);
+        assert_eq!(s.clear_range_count(60, 70), 0);
+        assert_eq!(s.take(11), None);
+        assert_eq!(s.take(10), Some(60));
+        assert_eq!(s.take(1), None);
+        assert_eq!(s.clear_range_count(126, 130), 4);
+        assert_eq!(s.clear_range_count(2, 6), 4);
+        assert_eq!(s.take(5), None);
+        assert_eq!(s.take(4), Some(126));
+        assert_eq!(s.take(4), Some(2));
+        assert_eq!(s.take(1), None);
+    }
+
+    /// vodka's: single slots found after the search's start wraps.
+    #[test]
+    fn dynamic_slots_wrap_single() {
+        let mut s = DynamicSlots::new(70, 1);
+        for expected in 1..70 {
+            assert_eq!(s.take(1), Some(expected));
+        }
+        assert_eq!(s.take(1), None);
+        assert_eq!(s.clear_range_count(35, 36), 1);
+        assert_eq!(s.take(1), Some(35));
+        assert_eq!(s.clear_range_count(10, 11), 1);
+        assert_eq!(s.take(1), Some(10));
+        assert_eq!(s.clear_range_count(3, 4), 1);
+        assert_eq!(s.take(1), Some(3));
+        assert_eq!(s.take(1), None);
+    }
+
+    /// The bitmap's search takes the same slots as a search slot by slot
+    /// (`HostHeap::dynamic` before it): from the place after the last
+    /// taken to the end, then from the start to that place, no run across
+    /// either; through takes, gives back, fixed slots and lengths that do
+    /// and do not end on a word.
+    #[test]
+    fn dynamic_slots_take_what_a_slot_by_slot_search_takes() {
+        struct Plain {
+            next: usize,
+            taken: Vec<bool>,
+        }
+        impl Plain {
+            fn take(&mut self, n: usize) -> Option<usize> {
+                let len = self.taken.len();
+                if n == 0 || n > len {
+                    return None;
+                }
+                let (mut run, mut last, mut found) = (0, usize::MAX, None);
+                for at in (self.next..len).chain(0..self.next) {
+                    if at != last.wrapping_add(1) {
+                        run = 0;
+                    }
+                    last = at;
+                    run = if self.taken[at] { 0 } else { run + 1 };
+                    if run == n {
+                        found = Some(at + 1 - n);
+                        break;
+                    }
+                }
+                let first = found?;
+                self.taken[first..first + n].fill(true);
+                self.next = (first + n) % len;
+                Some(first)
+            }
+        }
+        let mut state: u64 = 0x5eed_0f_d1ce;
+        let mut next = || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize
+        };
+        for (len, fixed) in [(1u32, 0u32), (2, 1), (63, 2), (64, 1), (65, 0), (200, 2), (1000, 7)] {
+            let mut bits = DynamicSlots::new(len, fixed);
+            let mut plain = Plain { next: 0, taken: (0..len).map(|at| at < fixed).collect() };
+            for _ in 0..4_000 {
+                if next() % 3 == 0 {
+                    // Give back a range (the fixed slots stay taken).
+                    let start = fixed as usize + next() % (len as usize + 1 - fixed as usize).max(1);
+                    let end = (start + 1 + next() % 80).min(len as usize);
+                    if start < end {
+                        let was = plain.taken[start..end].iter().filter(|&&t| t).count();
+                        plain.taken[start..end].fill(false);
+                        assert_eq!(bits.clear_range_count(start, end) as usize, was);
+                    }
+                } else {
+                    let n = match next() % 4 {
+                        0 => 1,
+                        1 => 1 + next() % 4,
+                        2 => 1 + next() % 70,
+                        _ => 1 + next() % (len as usize + 1),
+                    };
+                    assert_eq!(bits.take(n), plain.take(n), "{len} slots, {fixed} fixed, {n} asked");
+                }
+                for (at, &taken) in plain.taken.iter().enumerate() {
+                    assert_eq!(bits.words[at / 64] >> (at % 64) & 1 == 1, taken, "slot {at} of {len}");
+                }
+            }
+        }
     }
 
     /// Only a sampler's records are taken for one in a heap of views.
