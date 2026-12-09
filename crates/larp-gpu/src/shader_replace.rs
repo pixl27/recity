@@ -1440,6 +1440,116 @@ mod tests {
             NvidiaShadowPolicy::UseOd
         );
     }
+
+    #[test]
+    fn purple_outline_shaders_sanitize_math_and_gate_has_obj() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let ps = std::fs::read_to_string(dir.join("7c649c422f6208e4.pixel.hlsl"))
+            .expect("read 7c649c422f6208e4.pixel.hlsl");
+        assert!(ps.contains("isfinite(_c3087) ? _c3087 : 0.0f"));
+        assert!(ps.contains("isfinite(_c3088) ? _c3088 : 0.0f"));
+        assert!(ps.contains("isfinite(_c3086) ? _c3086 : 0.0f"));
+        assert!(!ps.contains("max(_c3087, 0.0f)"));
+        assert!(!ps.contains("max(_c3088, 0.0f)"));
+        assert!(!ps.contains("max(_c3086, 0.0f)"));
+        assert!(ps.contains("safe_log2(_201)"));
+
+        for name in ["b96880482a17f632.compute.hlsl", "c4183d3cbee28e8e.compute.hlsl"] {
+            let cs = std::fs::read_to_string(dir.join(name)).expect("read compute shader");
+            assert!(cs.contains("has_obj = (vis.y & 0xffffu) != 0u"));
+            assert!(!cs.contains("has_obj ? uav("));
+            assert!(!cs.contains("1e-12f"));
+            assert!(cs.contains("isfinite("));
+        }
+
+        let cs_classify = std::fs::read_to_string(dir.join("b96880482a17f632.compute.hlsl"))
+            .expect("read b96880482a17f632.compute.hlsl");
+        let (_, classify_hit) = cs_classify
+            .split_once("bool pixel_hit(")
+            .expect("pixel_hit present");
+        let (before_obj_classify, after_obj_classify) = classify_hit
+            .split_once("if (vis.y == 0u || !has_obj) return false;")
+            .expect("has_obj early return present in pixel_hit");
+        assert!(!before_obj_classify.contains("triangle_indices("));
+        assert!(!before_obj_classify.contains("uav(g.objects)"));
+        assert!(after_obj_classify.contains("uint obj = (vis.y & 0xffffu) - 1u;"));
+        assert!(cs_classify.contains("(rad == 0.0f) ? asfloat(0x7f800000u) : (1.0f / rad)"));
+
+        let cs_resolve = std::fs::read_to_string(dir.join("c4183d3cbee28e8e.compute.hlsl"))
+            .expect("read c4183d3cbee28e8e.compute.hlsl");
+        let (_, resolve_main) = cs_resolve
+            .split_once("void main(")
+            .expect("main present in c4183d3c");
+        let (before_has_obj, after_has_obj) = resolve_main
+            .split_once("if (has_obj) {")
+            .expect("has_obj block present in c4183d3c");
+        assert!(!before_has_obj.contains("triangle_indices("));
+        assert!(!before_has_obj.contains("uav(objects)"));
+        assert!(after_has_obj.contains("uint obj = (vis.y & 0xffffu) - 1u;"));
+        assert!(after_has_obj.contains("triangle_indices(w0,"));
+        assert!(cs_resolve.contains("safe_rsqrt("));
+        assert!(cs_resolve.contains("safe_sqrt("));
+
+        // Verify low-16-bit zero with non-zero high instance bits (`vis.y != 0`)
+        // keeps `has_obj == false` and never indexes object 0.
+        let decode_obj = |vis_y: u32| -> Option<u32> {
+            let has_obj = (vis_y & 0xffff) != 0;
+            if vis_y == 0 || !has_obj { None } else { Some((vis_y & 0xffff) - 1) }
+        };
+        assert_eq!(decode_obj(0), None);
+        assert_eq!(decode_obj(0x0001_0000), None);
+        assert_eq!(decode_obj(0x0001_0002), Some(1));
+
+        let safe_rsqrt = |l: f32| -> f32 {
+            let r = if l > 0.0 && l.is_finite() { l.sqrt().recip() } else { 0.0 };
+            if r.is_finite() { r } else { 0.0 }
+        };
+        assert!((safe_rsqrt(4.0_f32) - 0.5_f32).abs() < 1e-7);
+        assert!((safe_rsqrt(1e-20_f32) - 1e10_f32).abs() < 1.0);
+        assert!((safe_rsqrt(1e-36_f32) - 1e18_f32).abs() < 1e12);
+        assert_eq!(safe_rsqrt(f32::MIN_POSITIVE), f32::MIN_POSITIVE.sqrt().recip());
+        for bad in [0.0_f32, -0.0_f32, -1.0_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(safe_rsqrt(bad).to_bits(), 0);
+        }
+
+        let safe_sqrt = |x: f32| -> f32 {
+            if x > 0.0 && x.is_finite() { x.sqrt() } else { 0.0 }
+        };
+        assert_eq!(safe_sqrt(4.0_f32), 2.0_f32);
+        for bad in [0.0_f32, -0.0_f32, -1.0_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(safe_sqrt(bad).to_bits(), 0);
+        }
+
+        let safe_inv = |d: f32| -> f32 {
+            let r = if d != 0.0 && d.is_finite() { 1.0 / d } else { 0.0 };
+            if r.is_finite() { r } else { 0.0 }
+        };
+        assert_eq!(safe_inv(2.0_f32), 0.5_f32);
+        assert_eq!(safe_inv(-2.0_f32), -0.5_f32);
+        for bad in [0.0_f32, -0.0_f32, 1e-40_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(safe_inv(bad).to_bits(), 0);
+        }
+
+        let safe_log2 = |x: f32| -> f32 {
+            let r = if x > 0.0 && x.is_finite() { x.log2() } else { -126.0 };
+            if r.is_finite() { r } else { -126.0 }
+        };
+        let sanitize_lut_input = |v: f32| -> f32 {
+            let c = if v.is_finite() { v } else { 0.0 };
+            safe_log2(0.003105052_f32 + c)
+        };
+        assert!((sanitize_lut_input(0.5_f32) - (0.503105052_f32).log2()).abs() < 1e-6);
+        assert!((sanitize_lut_input(-0.001_f32) - (0.002105052_f32).log2()).abs() < 1e-6);
+        assert_eq!(sanitize_lut_input(0.0_f32), 0.003105052_f32.log2());
+        assert_eq!(sanitize_lut_input(-0.0_f32), 0.003105052_f32.log2());
+        assert_eq!(sanitize_lut_input(-0.01_f32).to_bits(), (-126.0_f32).to_bits());
+        for non_finite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(sanitize_lut_input(non_finite), 0.003105052_f32.log2());
+        }
+        for bad_log2 in [0.0_f32, -0.0_f32, -1.0_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(safe_log2(bad_log2).to_bits(), (-126.0_f32).to_bits());
+        }
+    }
 }
 
 #[cfg(test)]
