@@ -51,3 +51,29 @@ fn tiled_shadows_without_cross_lane_code_are_lane_pairs() {
         );
     }
 }
+
+/// The six tiled shadow programs #432 took off lane pairs, and plain Cascades, whose
+/// replacement (`shaders/replace/191ecaed66eea3b1.compute.hlsl`) runs in place of a
+/// translation: no rule in `WHOLE`, so lane pairs never take them, and each still in
+/// `STRIPPED_GONE`, so a stripped form of any of them keeps its marks. Adapted from the
+/// test of larpcity PR #3121 (f07d709b, 4ca08f2a), whose lane-pair half is the test above.
+#[test]
+fn tiled_shadows_off_lane_pairs_keep_their_guarded_forms() {
+    let programs: [(u64, &str); 7] = [
+        (0xf133e35efed2a48a, "CS_ShadowRenderTiledCascadesAlphaCBPPPC"),
+        (0x20b78ee12ecdb57d, "CS_ShadowRenderTiledCascadesCBPPPC"),
+        (0xce79e9eba7ae0348, "CS_ShadowRenderTiledCascadesPPPC"),
+        (0xfa0bd10a35bfef3c, "CS_ShadowRenderTiledMiscAlphaPPPC"),
+        (0x922e1d0ee1e19a85, "CS_ShadowRenderTiledCascadesAlphaCB"),
+        (0xbe6ce5d849d51127, "CS_ShadowRenderTiledCascadesCB"),
+        (0x191ecaed66eea3b1, "CS_ShadowRenderTiledCascades"),
+    ];
+    for (hash, name) in programs {
+        let rule = WHOLE.iter().find(|e| e.0 == hash).map(|e| e.1);
+        assert_eq!(rule, None, "{name} ({hash:016x})");
+        assert!(
+            STRIPPED_GONE.contains(&hash),
+            "{name} ({hash:016x}): its stripped form would lose its marks"
+        );
+    }
+}
