@@ -2575,8 +2575,10 @@ pub(super) fn retake_after_release() {
     }
     let pending = MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
-        || (FOCUS_RELEASED.load(Ordering::Relaxed) && os_is_foreground(hwnd));
-    if pending && !crate::mapmouse::is_map_active() {
+        || FOCUS_RELEASED.load(Ordering::Relaxed);
+    // Only while the window is in front: the handler's take-back needs it, so a
+    // window behind another is not nudged once a poll until it comes back.
+    if pending && os_is_foreground(hwnd) && !crate::mapmouse::is_map_active() {
         os_post_cursor_sync(hwnd);
     }
 }
@@ -4773,6 +4775,7 @@ mod tests {
         mnk_live_enabled: bool,
         rebind_capturing: bool,
         map_released: bool,
+        focus_released: bool,
         menu_open: bool,
         menu_capture: u8,
         mouse_buttons: u32,
@@ -4801,6 +4804,7 @@ mod tests {
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
                 rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                focus_released: FOCUS_RELEASED.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
@@ -4841,7 +4845,7 @@ mod tests {
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
-            FOCUS_RELEASED.store(false, Ordering::Relaxed);
+            FOCUS_RELEASED.store(self.focus_released, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
@@ -5011,6 +5015,7 @@ mod tests {
 
         const TEST_RAW: usize = 0x1003;
         let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
         let retaken_by_the_poll = || {
             let _ = MockOsGuard::take_ops();
             retake_after_release();
@@ -5049,8 +5054,15 @@ mod tests {
         assert_eq!(MockOsGuard::take_ops(), vec![]);
         assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
         assert!(!mouse_captured());
+        // Nor for a map let-go left pending while another window is in front.
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        for _ in 0..3 {
+            retake_after_release();
+        }
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
         MockOsGuard::set_foreground(TEST_RAW);
         retaken_by_the_poll();
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
 
         // Let go with F6 (the player's choice): a later refocus leaves it let go.
         assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
