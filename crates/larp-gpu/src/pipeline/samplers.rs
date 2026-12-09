@@ -17,13 +17,17 @@
 //! the table's order, and kept ([`prime`]). The places are part of a blob's
 //! name ([`places`]): blobs written before this are not read.
 //!
-//! So is a [`GENERATION`]: blobs with static samplers written before it
-//! (larp 1.2.2 to 1.2.6-rc.1, whose names had none) are not read either, and
-//! their pipelines are compiled again, once, in the same order and places.
-//! Only larp's own blob names change: the serialized root signatures stay
-//! byte for byte the same, so the driver's own shader cache still serves
-//! what it holds, and pipelines without static samplers, AMD, Intel and Wine
-//! are as before.
+//! Upstream (v1.3.0, #2206) adds a [`GENERATION`] to the names: blobs with
+//! static samplers written before it (larp 1.2.2 to 1.2.6-rc.1, whose names
+//! had none) are not read either, and their pipelines are compiled again,
+//! once, in the same order and places. Here it is opt-in
+//! (`LARP_BLOB_GENERATION=1`, [`generation`]): the stale places it passes
+//! over were written by 1.2.2 and 1.2.3, before #1858 made the order one in
+//! every run, and this fork's cache was started empty on 07/12 by a build
+//! with #1858 (`d256160`). With the tag, every such pipeline was compiled
+//! again by the driver (warm-up v13w1, 09/12: 72 % of the workers' time in
+//! nvgpucomp64.dll, about 3 pipelines a second for 88 797, hours at the
+//! menu), the driver's own cache serving none of them here.
 //!
 //! The same idea as Darner's static sampler order (TrustNo1/Darner,
 //! GPL-3.0-or-later) and its Wine version in larpcity/larp #1008.
@@ -76,6 +80,19 @@ const TITLE: [Words; 25] = [
 /// under names no longer asked for.
 const GENERATION: u32 = 1;
 
+/// The generation blob names carry: none unless `LARP_BLOB_GENERATION=1`
+/// (upstream's [`GENERATION`]); see the module's notes.
+fn generation() -> Option<u32> {
+    static ON: OnceLock<Option<u32>> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_BLOB_GENERATION").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(generation = GENERATION, "static samplers: blob names carry a generation (LARP_BLOB_GENERATION=1)");
+        }
+        on.then_some(GENERATION)
+    })
+}
+
 /// The samplers made, by place, and their root signatures: kept, so that the
 /// driver keeps the places.
 struct Made {
@@ -126,6 +143,7 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
     places_in(
         list,
         samplers,
+        generation(),
         || {
             RUN_OWN.set(true);
             run()
@@ -139,11 +157,12 @@ pub(crate) fn places(device: &ID3D12Device, samplers: &[StaticSampler]) -> Vec<u
 
 /// [`places`] without the device: looks each sampler up in `made` (the
 /// samplers made, by place), appends one not there and calls `unlisted` with
-/// it to make it, and gives the bytes of [`encode`]. `run` is asked only for
-/// a sampler whose place is not its index in [`TITLE`].
+/// it to make it, and gives the bytes of [`encode`] with `generation`. `run`
+/// is asked only for a sampler whose place is not its index in [`TITLE`].
 fn places_in(
     made: &mut Vec<Words>,
     samplers: &[StaticSampler],
+    generation: Option<u32>,
     run: impl Fn() -> u128,
     mut unlisted: impl FnMut(&Words),
 ) -> Vec<u8> {
@@ -158,17 +177,21 @@ fn places_in(
         });
         places.push((place as u32, (TITLE.get(place) != Some(&w)).then(&run)));
     }
-    encode(&places)
+    encode(&places, generation)
 }
 
-/// The bytes [`places`] gives: the [`GENERATION`], then each place, followed
-/// by this run's number for one not in [`TITLE`]. Nothing for no places.
-fn encode(places: &[(u32, Option<u128>)]) -> Vec<u8> {
+/// The bytes [`places`] gives: the generation if there is one (upstream's
+/// [`GENERATION`]; none gives larp 1.2.2 to 1.2.6-rc.1's names), then each
+/// place, followed by this run's number for one not in [`TITLE`]. Nothing for
+/// no places.
+fn encode(places: &[(u32, Option<u128>)], generation: Option<u32>) -> Vec<u8> {
     if places.is_empty() {
         return Vec::new();
     }
     let mut name = b"sampler places".to_vec();
-    name.extend(GENERATION.to_le_bytes());
+    if let Some(generation) = generation {
+        name.extend(generation.to_le_bytes());
+    }
     for &(place, run) in places {
         name.extend(place.to_le_bytes());
         if let Some(run) = run {
@@ -303,18 +326,49 @@ mod tests {
     fn generation_passes_over_earlier_blobs() {
         let root = b"a serialized root signature".as_slice();
         let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        let on = Some(GENERATION);
         for place in [0u32, 1, 7, 24] {
             let before = [b"sampler places".as_slice(), &place.to_le_bytes()].concat();
-            let now = encode(&[(place, None)]);
+            let now = encode(&[(place, None)], on);
             assert_eq!(now, [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &place.to_le_bytes()].concat());
             assert_ne!(now, before);
             assert_ne!(named(&now), named(&before));
         }
-        let two = encode(&[(3, None), (5, None)]);
+        let two = encode(&[(3, None), (5, None)], on);
         assert_ne!(two, [b"sampler places".as_slice(), &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat());
-        assert_eq!(encode(&[(3, Some(9))]).len(), 14 + 4 + 4 + 16);
-        assert!(encode(&[]).is_empty());
-        assert_eq!(named(&encode(&[])), super::super::blobs::name("compute", root, &[b"code"], ""));
+        assert_eq!(encode(&[(3, Some(9))], on).len(), 14 + 4 + 4 + 16);
+        assert!(encode(&[], on).is_empty());
+        assert_eq!(named(&encode(&[], on)), super::super::blobs::name("compute", root, &[b"code"], ""));
+    }
+
+    /// Without a generation (the default here, see the module's notes) the
+    /// bytes are larp 1.2.2 to 1.2.6-rc.1's: `"sampler places"` and the
+    /// places, each followed by this run's number for one not listed; so a
+    /// blob written by 1.2.6-rc.1 is read again under the same name.
+    #[test]
+    fn no_generation_keeps_the_earlier_names() {
+        let root = b"a serialized root signature".as_slice();
+        let named = |places: &[u8]| super::super::blobs::name("compute", &[root, places].concat(), &[b"code"], "");
+        for place in [0u32, 1, 7, 24] {
+            let before = [b"sampler places".as_slice(), &place.to_le_bytes()].concat();
+            let now = encode(&[(place, None)], None);
+            assert_eq!(now, before);
+            assert_eq!(named(&now), named(&before));
+            assert_ne!(named(&now), named(&encode(&[(place, None)], Some(GENERATION))));
+        }
+        assert_eq!(
+            encode(&[(3, None), (5, None)], None),
+            [b"sampler places".as_slice(), &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat()
+        );
+        assert_eq!(
+            encode(&[(3, Some(9))], None),
+            [b"sampler places".as_slice(), &3u32.to_le_bytes(), &9u128.to_le_bytes()].concat()
+        );
+        assert!(encode(&[], None).is_empty());
+        // `LARP_BLOB_GENERATION` is not set by the test runner.
+        if std::env::var_os("LARP_BLOB_GENERATION").is_none() {
+            assert_eq!(generation(), None);
+        }
     }
 
     /// [`places`] without a device, on the list [`prime`] makes: every
@@ -341,21 +395,22 @@ mod tests {
         let made_now = Cell::new(0);
         let mut made = TITLE.to_vec();
 
+        let on = Some(GENERATION);
         for (i, w) in TITLE.iter().enumerate() {
-            let now = places_in(&mut made, &[sampler(w)], run, |_| made_now.set(made_now.get() + 1));
+            let now = places_in(&mut made, &[sampler(w)], on, run, |_| made_now.set(made_now.get() + 1));
             let before = [b"sampler places".as_slice(), &(i as u32).to_le_bytes()].concat();
             assert_eq!(now, tag(&[i as u32]));
             assert_ne!(now, before);
             assert_ne!(named(&now), named(&before));
         }
-        let two = places_in(&mut made, &[sampler(&TITLE[3]), sampler(&TITLE[5])], run, |_| unreachable!());
+        let two = places_in(&mut made, &[sampler(&TITLE[3]), sampler(&TITLE[5])], on, run, |_| unreachable!());
         assert_eq!(two, tag(&[3, 5]));
         assert_ne!(named(&two), named(&[b"sampler places".as_slice(), &3u32.to_le_bytes(), &5u32.to_le_bytes()].concat()));
         assert_eq!((runs.get(), made_now.get(), made.len()), (0, 0, TITLE.len()));
 
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
-        let first = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |w| {
+        let first = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], on, run, |w| {
             assert_eq!(*w, other);
             made_now.set(made_now.get() + 1);
         });
@@ -363,13 +418,17 @@ mod tests {
         own.extend(run_id.to_le_bytes());
         assert_eq!(first, own);
         assert_eq!((runs.get(), made_now.get(), made.len(), made[TITLE.len()]), (1, 1, TITLE.len() + 1, other));
-        let again = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], run, |_| unreachable!());
+        let again = places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], on, run, |_| unreachable!());
         assert_eq!(again, first);
         assert_eq!((runs.get(), made.len()), (2, TITLE.len() + 1));
+        let mut earlier = [b"sampler places".as_slice(), &2u32.to_le_bytes(), &(TITLE.len() as u32).to_le_bytes()].concat();
+        earlier.extend(run_id.to_le_bytes());
+        assert_eq!(places_in(&mut made, &[sampler(&TITLE[2]), sampler(&other)], None, run, |_| unreachable!()), earlier);
+        assert_eq!((runs.get(), made.len()), (3, TITLE.len() + 1));
 
-        let none = places_in(&mut made, &[], run, |_| unreachable!());
+        let none = places_in(&mut made, &[], on, run, |_| unreachable!());
         assert!(none.is_empty());
-        assert_eq!(runs.get(), 2);
+        assert_eq!(runs.get(), 3);
         assert_eq!(named(&none), super::super::blobs::name("compute", root, &[b"code"], ""));
     }
 
@@ -389,16 +448,17 @@ mod tests {
         let _ = take_run_own();
         for (i, w) in TITLE.iter().enumerate() {
             let name = places(device, &[sampler(w)]);
+            let tag = generation().map(u32::to_le_bytes);
             assert_eq!(
                 name,
-                [b"sampler places".as_slice(), &GENERATION.to_le_bytes(), &(i as u32).to_le_bytes()].concat()
+                [b"sampler places".as_slice(), tag.as_ref().map_or(&[][..], |t| &t[..]), &(i as u32).to_le_bytes()].concat()
             );
             assert!(!take_run_own(), "a listed sampler's place is every run's");
         }
         let mut other = TITLE[0];
         other[4] = 0.25f32.to_bits();
         let name = places(device, &[sampler(&other)]);
-        assert_eq!(name.len(), 14 + 4 + 4 + 16);
+        assert_eq!(name.len(), 14 + (if generation().is_some() { 4 } else { 0 }) + 4 + 16);
         assert!(take_run_own(), "one not listed has this run's own");
         assert!(!take_run_own(), "taken");
         assert_eq!(name, places(device, &[sampler(&other)]));
