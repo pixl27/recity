@@ -20595,9 +20595,21 @@ mod in_air_bounds_tests {
                     }
                 });
             }
-            for i in 0..200_000usize {
+            // At least 200 000 writes, and on until the readers have had
+            // answers (a loaded machine may not run them during the first
+            // ones), within 20 s; a yield now and then lets them in.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut i = 0usize;
+            while i < 200_000
+                || (answered.load(std::sync::atomic::Ordering::Relaxed) < 1_000
+                    && std::time::Instant::now() < deadline)
+            {
                 let from = 0x1000 * (i % 97 + 1);
                 set(&bounds, &[(from, from + 0x1000)], &[]);
+                if i % 64 == 0 {
+                    std::thread::yield_now();
+                }
+                i += 1;
             }
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         });
