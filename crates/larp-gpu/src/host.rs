@@ -10016,12 +10016,18 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
+                        // Of the compare's writes the fetch reads `differs`
+                        // alone (its `now` is the copies' buffer, which the
+                        // compare only reads; the hashes it stores are not
+                        // read): a barrier on that buffer, not on every UAV.
                         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                             Anonymous: D3D12_RESOURCE_BARRIER_0 {
                                 UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
+                                    // SAFETY: borrows `work.differs.0` for the
+                                    // barrier call only (never released here).
+                                    pResource: std::mem::ManuallyDrop::new(std::mem::transmute_copy(&work.differs.0)),
                                 }),
                             },
                         }]);
