@@ -33,10 +33,10 @@
 //! for it, so that pieces gather in few heaps and the others empty. A heap
 //! with every piece free is released, but for one spare of each kind kept
 //! empty for the next buffers: made and let go every frame, they would
-//! otherwise make and release a heap at the boundary, also while the card's
-//! use is past the layer's target, where it stays on a small card. So
-//! memory the reserved buffers give back is the card's again, but for one
-//! heap. A heap's number stays its own while it lives (pieces name it); a released
+//! otherwise make and release a heap at the boundary. When memory use
+//! reaches the target on a tight-budget card, the sweep can release a card
+//! spare that has stayed empty for several seconds. A heap's number stays
+//! its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
@@ -62,6 +62,8 @@ const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
+/// Let buffers made every frame keep reusing the spare under pressure.
+const SPARE_IDLE_MS: u64 = 5_000;
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,8 @@ struct Heap {
     free: BTreeMap<u64, u64>,
     /// Their bytes.
     free_bytes: u64,
+    /// When a DEFAULT heap became completely free, cleared on reuse.
+    empty_since: Option<u64>,
 }
 
 impl Heap {
@@ -160,6 +164,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
                 h.free.insert(at + len, n - len);
             }
             h.free_bytes -= len;
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -206,7 +211,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if HEAP > len {
         free.insert(len, HEAP - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len, empty_since: None };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -223,7 +228,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
-fn give(kind: usize, heap: usize, at: u64, len: u64) {
+fn give(kind: Kind, heap: usize, at: u64, len: u64) {
     put_back(kind, heap, at, len);
     COUNT[1].fetch_add(1, Ordering::Relaxed);
 }
@@ -231,10 +236,10 @@ fn give(kind: usize, heap: usize, at: u64, len: u64) {
 /// A piece free again: joined with the free pieces beside it. A heap it
 /// leaves empty is released unless it is its kind's spare (module comment,
 /// "Heaps go back").
-fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
+fn put_back(kind: Kind, heap: usize, mut at: u64, mut len: u64) {
     let released = {
         let mut pools = pools();
-        let pool = &mut pools[kind];
+        let pool = &mut pools[kind as usize];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free_bytes += len;
         if let Some((&before, &n)) = h.free.range(..at).next_back()
@@ -249,19 +254,62 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
             len += n;
         }
         h.free.insert(at, len);
-        let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if !h.empty() {
+            return;
+        }
+        if kind == Kind::Card {
+            h.empty_since = Some(crate::host::now_ms());
+        }
+        if pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)) {
             pool.heaps[heap].take()
         } else {
             None
         }
     };
     // Dropped outside the lock: the host's release of the heap.
+    release(kind, released);
+}
+
+fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
-        let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+    }
+}
+
+fn spare_idle(empty_since: Option<u64>, now: u64) -> bool {
+    empty_since.is_some_and(|since| now.saturating_sub(since) >= SPARE_IDLE_MS)
+}
+
+/// Releases a cold, fully empty DEFAULT heap under local memory pressure.
+/// The pool lock covers the age check and removal, so a racing allocation
+/// either gets the heap and clears its age or searches for another one.
+pub(crate) fn trim_idle_card_spare() {
+    if !crate::cardmem::tight_budget() || !crate::cardmem::figures().is_some_and(|f| f.used >= f.target()) {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let released = {
+        let mut pools = pools();
+        pools[Kind::Card as usize].heaps.iter_mut()
+            .find(|h| h.as_ref().is_some_and(|h| spare_idle(h.empty_since, now)))
+            .and_then(Option::take)
+    };
+    release(Kind::Card, released);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_requires_a_continuously_empty_spare() {
+        assert!(!spare_idle(None, 20_000));
+        assert!(!spare_idle(Some(1_000), 999));
+        assert!(!spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS - 1));
+        assert!(spare_idle(Some(1_000), 1_000 + SPARE_IDLE_MS));
+        assert!(!spare_idle(Some(6_001), 6_001));
     }
 }
 
@@ -321,7 +369,7 @@ impl Piece {
             // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
-            give(piece.kind as usize, piece.heap, piece.at, piece.len);
+            give(piece.kind, piece.heap, piece.at, piece.len);
         }
         left
     }
@@ -360,7 +408,7 @@ pub(crate) fn buffer(
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
     let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind as usize, number, at, len);
+        give(kind, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
@@ -436,7 +484,7 @@ impl Tiles {
 impl Drop for Tiles {
     fn drop(&mut self) {
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
-        put_back(self.kind as usize, self.number, self.at, self.len);
+        put_back(self.kind, self.number, self.at, self.len);
     }
 }
 
