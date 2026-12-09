@@ -203,23 +203,7 @@ float cos_c(float x) { P float f = x - round(x); f = x == 0.0f ? x : f; P float 
 // v_cvt_f16_f32 (round to nearest even), the bits.
 uint f16_bits(float f)
 {
-    uint x = asuint(f);
-    uint s = (x >> 16u) & 0x8000u;
-    uint a = x & 0x7fffffffu;
-    if (a > 0x7f800000u) return s | 0x7e00u | ((a >> 13u) & 0x3ffu);
-    if (a >= 0x477ff000u) return s | 0x7c00u;
-    if (a < 0x38800000u) {
-        uint e = a >> 23u;
-        uint sh = min(126u - e, 31u);
-        uint m = e == 0u ? 0u : ((a & 0x7fffffu) | 0x800000u);
-        uint r = m >> sh;
-        uint rem = m & ((1u << sh) - 1u);
-        uint half_ = 1u << (sh - 1u);
-        r += (rem > half_ || (rem == half_ && (r & 1u) != 0u)) ? 1u : 0u;
-        return s | r;
-    }
-    uint b = a - 0x38000000u;
-    return s | ((b + 0xfffu + ((b >> 13u) & 1u)) >> 13u);
+    return uint(asuint16(float16_t(f)));
 }
 
 // The console's unsigned division sequence (0x2c08-0x2ca8: v_rcp_iflag_f32 of the divisor, two corrections).
