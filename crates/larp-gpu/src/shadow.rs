@@ -5935,6 +5935,11 @@ mod tests {
 
     #[test]
     fn cold_skip_skips_untouched_2mib_chunks_and_catches_new_writes() {
+        // `LARP_COLD_SKIP=0`: the journal keeps no chunk marks, and the
+        // shadows pass none to `plan_stale_spans`; nothing of this to test.
+        if cold_skip::mode() == 0 {
+            return;
+        }
         let base_page = 0x40_000usize; // chunk-aligned (divisible by 32)
         let chunk_pages = cold_skip::CHUNK_PAGES;
         assert_eq!(base_page % chunk_pages, 0);

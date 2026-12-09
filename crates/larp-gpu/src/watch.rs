@@ -3318,7 +3318,11 @@ mod watch_tests {
         let first = 0x30_0000usize;
         let last = first + 2;
         journal_clear_range(first, last);
-        assert!(dirty4k());
+        // `LARP_DIRTY_4K=0` keeps no 4 KiB masks: nothing of this to test
+        // (the masks' off case is in `write_watch_4k_masks_mark_only_the_written_kernel_pages`).
+        if !dirty4k() {
+            return;
+        }
 
         let _ = journal_record_and_read(&[(first, 0x0002)], 10, first, last, true);
         // Same asking ORs sub-page bits instead of clobbering.
