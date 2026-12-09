@@ -2521,10 +2521,21 @@ extern "system" fn execute_indirect(
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
-    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if !seen.contains(&(signature as usize)) {
-        seen.push(signature as usize);
+    // Said once per signature: a signature this thread dropped lately takes
+    // no lock.
+    thread_local! {
+        static RECENT: [std::cell::Cell<Option<usize>>; 16] = const { [const { std::cell::Cell::new(None) }; 16] };
+    }
+    static SEEN: std::sync::Mutex<Option<crate::host::FastSet<usize>>> = std::sync::Mutex::new(None);
+    let key = signature as usize;
+    let first = RECENT.with(|recent| {
+        let index = (((key >> 4) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize;
+        if recent[index].replace(Some(key)) == Some(key) {
+            return false;
+        }
+        SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(key)
+    });
+    if first {
         tracing::warn!(
             stride,
             ?args,

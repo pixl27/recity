@@ -126,7 +126,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -248,8 +248,9 @@ fn cpu(heap: &Heap, slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
 }
 
 /// A host view in a staging slot, with the host resource it shows. Its
-/// slot is given back and its resource let go when its kept view is
-/// dropped, which only the order of lists does ([`retire`]).
+/// slot is made null by [`Kept::drop`], then given back and its resource
+/// let go when its kept view is dropped, which only the order of lists
+/// does ([`retire`]).
 pub(crate) struct Staged {
     slot: u32,
     /// The slot's index in its heap.
@@ -288,6 +289,9 @@ pub(crate) struct FrameSet {
     /// Its number, never 0 and never another set's: what a record that
     /// carries one of its slots names it by.
     serial: u64,
+    /// Where its views' memory may lie, for a change to pass the set by
+    /// without its lock ([`changed`]).
+    filter: RangeFilter,
     inner: Mutex<SetInner>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -299,8 +303,112 @@ unsafe impl Sync for FrameSet {}
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
+    /// Its views' memory and slots, `(start, end, slot)`, side by side for
+    /// [`changed`] to scan without going through each `Arc<Framed>`.
+    ranges: Vec<(u64, u64, u32)>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
+}
+
+/// The memory a set's views may lie in, told without a lock: the lowest
+/// start and highest end, and a 256-bit bloom filter of the 64 KiB blocks
+/// they touch (or, once a view spans more than [`Self::BLOOM_MAX_BLOCKS`]
+/// blocks, the bounds alone). [`Self::may_meet`] is false only for memory
+/// no recorded range meets: it may say true for memory none does, never
+/// false for memory one does.
+///
+/// Every field only grows (bits set, bounds widened, `wide` set) while the
+/// set lives. A view is recorded ([`FrameSet::add`]) before it is among
+/// the set's views and before its making's check of the change log
+/// ([`Mine::frame`]); [`changed`] counts its change ([`SEQ`]) before it
+/// reads a filter. All of these are SeqCst, so in their single order
+/// either the change's reads come after the record (and it looks through
+/// the set, under its lock, as before), or the making's check comes after
+/// the change's count and finds it in the log. (A record that finds a
+/// field covering it already writes nothing: the SeqCst load that read the
+/// covering write comes after that write in the order, which is enough.)
+struct RangeFilter {
+    min: AtomicU64,
+    max: AtomicU64,
+    bloom: [AtomicU64; 4],
+    wide: AtomicBool,
+}
+
+impl RangeFilter {
+    const BLOCK_SHIFT: u32 = 16;
+    const BLOOM_MAX_BLOCKS: u64 = 8;
+    /// A change over more blocks than this is taken to meet the set.
+    const QUERY_MAX_BLOCKS: u64 = 64;
+
+    const fn new() -> Self {
+        Self {
+            min: AtomicU64::new(u64::MAX),
+            max: AtomicU64::new(0),
+            bloom: [const { AtomicU64::new(0) }; 4],
+            wide: AtomicBool::new(false),
+        }
+    }
+
+    /// The word and bit of `block` in [`Self::bloom`].
+    fn block_bit(block: u64) -> (usize, u64) {
+        let h = block.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
+        ((h >> 6) as usize, 1u64 << (h & 63))
+    }
+
+    /// A view's memory `[start, end)`. (An empty one, which a view's range
+    /// never is, meets a change around its start in the scan of
+    /// [`changed`]: recorded as its first byte, not left out as by vodka.)
+    fn record(&self, start: u64, end: u64) {
+        let end = end.max(start.saturating_add(1));
+        if end <= start {
+            return;
+        }
+        if start < self.min.load(SeqCst) {
+            self.min.fetch_min(start, SeqCst);
+        }
+        if end > self.max.load(SeqCst) {
+            self.max.fetch_max(end, SeqCst);
+        }
+        let first = start >> Self::BLOCK_SHIFT;
+        let last = (end - 1) >> Self::BLOCK_SHIFT;
+        if last - first >= Self::BLOOM_MAX_BLOCKS {
+            if !self.wide.load(SeqCst) {
+                self.wide.store(true, SeqCst);
+            }
+            return;
+        }
+        // (SeqCst, not vodka's Relaxed: a record that skips its bits
+        // because `wide` is set relies on a change seeing `wide`.)
+        if self.wide.load(SeqCst) {
+            return;
+        }
+        for b in first..=last {
+            let (word, bit) = Self::block_bit(b);
+            if self.bloom[word].load(SeqCst) & bit == 0 {
+                self.bloom[word].fetch_or(bit, SeqCst);
+            }
+        }
+    }
+
+    /// Whether a change of `[start, end)` (not empty) may meet a recorded
+    /// range.
+    fn may_meet(&self, start: u64, end: u64) -> bool {
+        if self.min.load(SeqCst) >= end || self.max.load(SeqCst) <= start {
+            return false;
+        }
+        if self.wide.load(SeqCst) {
+            return true;
+        }
+        let first = start >> Self::BLOCK_SHIFT;
+        let last = (end - 1) >> Self::BLOCK_SHIFT;
+        if last - first >= Self::QUERY_MAX_BLOCKS {
+            return true;
+        }
+        (first..=last).any(|b| {
+            let (word, bit) = Self::block_bit(b);
+            self.bloom[word].load(SeqCst) & bit != 0
+        })
+    }
 }
 
 /// Sets not yet ended, now (the slots they hold are counted from
@@ -319,7 +427,11 @@ static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 impl FrameSet {
     fn new() -> Arc<Self> {
         SETS[0].fetch_add(1, Relaxed);
-        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::default() });
+        let set = Arc::new(FrameSet {
+            serial: SERIALS.fetch_add(1, Relaxed),
+            filter: RangeFilter::new(),
+            inner: Mutex::default(),
+        });
         let mut open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
         open.retain(|s| s.strong_count() > 0);
         open.push(Arc::downgrade(&set));
@@ -344,6 +456,9 @@ impl FrameSet {
         if framed.range.1 > FRAMED_TO.load(SeqCst) {
             FRAMED_TO.fetch_max(framed.range.1, SeqCst);
         }
+        // So too in the set's filter ([`RangeFilter`]).
+        let range = framed.range;
+        self.filter.record(range.0, range.1);
         let framed = Arc::new(framed);
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
@@ -354,6 +469,7 @@ impl FrameSet {
         {
             inner.resources.push(resource);
         }
+        inner.ranges.push((range.0, range.1, slot));
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
     }
@@ -393,6 +509,8 @@ pub(crate) struct Framed {
     /// The host copy it reads, resolved at its making after `stamp` was
     /// taken (as [`Kept::resolved`]).
     resolved: Option<Resolved>,
+    /// As [`Kept::is_texture`].
+    is_texture: bool,
     #[cfg(feature = "diagnostics")]
     why: u8,
 }
@@ -460,7 +578,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, ranges: _ } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -661,13 +779,35 @@ pub(crate) fn changed(start: u64, end: u64) {
         return;
     }
     let Some(heap) = heap() else { return };
-    let sets: Vec<Arc<FrameSet>> =
-        OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    for set in sets {
+    // The open sets, the first 16 on the stack (no allocation for the
+    // usual few: one per recording thread).
+    let mut on_stack: [Option<Arc<FrameSet>>; 16] = [const { None }; 16];
+    let mut on_stack_len = 0;
+    let mut spill: Vec<Arc<FrameSet>> = Vec::new();
+    {
+        let open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
+        for set in open.iter().filter_map(Weak::upgrade) {
+            if on_stack_len < on_stack.len() {
+                on_stack[on_stack_len] = Some(set);
+                on_stack_len += 1;
+            } else {
+                spill.push(set);
+            }
+        }
+    }
+    for set in on_stack[..on_stack_len].iter().flatten().chain(&spill) {
+        // A set none of whose views' memory it may meet is passed by
+        // without its lock ([`RangeFilter`]: read after the count).
+        if !set.filter.may_meet(start, end) {
+            continue;
+        }
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
-        count_n(N::LookedFramed, inner.framed.len() as u64);
-        for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
-            if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
+        count_n(N::LookedFramed, inner.ranges.len() as u64);
+        for &(from, to, slot) in &inner.ranges {
+            if from < end
+                && start < to
+                && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
+            {
                 moved_now();
                 count(N::Cleared);
             }
@@ -797,8 +937,30 @@ pub(crate) struct Kept {
     /// host side has a twin (an unordered view of a depth texture, whose
     /// host view is of the twin) keeps none, and its uses find it again.
     texture: Option<super::host::TextureUse>,
+    /// It views a texture (`super::host::is_texture_view`), found at its
+    /// making: a bind asks it of every entry it takes, and asked of the view
+    /// it reads the title's resource object. (A resource's dimension never
+    /// changes while it lives, and a view is used only while it does.)
+    is_texture: bool,
     /// Kept by address: the frame of its last use plus one.
     used: AtomicU64,
+}
+
+impl Drop for Kept {
+    /// Before `Staged::drop` gives its slot back and lets its resource go:
+    /// a null view of its kind in the slot, so a slot given back never
+    /// shows a host resource that is gone. Its title resource may be gone
+    /// already: the kind is asked of the host resource it holds
+    /// (`null_for_shown`). The slot is still its own here, so the write
+    /// meets no other taker's view.
+    fn drop(&mut self) {
+        if let Some(shown) = &self.staged.resource
+            && let Some(heap) = heap()
+        {
+            super::host::null_for_shown(&self.view, shown, cpu(heap, self.staged.slot));
+            super::host::write_shift(heap.shifts.as_deref(), heap.base + self.staged.slot, 0);
+        }
+    }
 }
 
 /// The kept views of table entries, by the entry's index, in pages made at
@@ -1057,7 +1219,9 @@ pub(crate) fn left(start: u64, end: u64) {
 /// once.
 const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
-static SHARED: [Mutex<Option<Map<Arc<Kept>>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+/// (Read-locked by a bind that finds its view there, [`take_placed`]:
+/// binds on several threads find theirs at once.)
+static SHARED: [RwLock<Option<Map<Arc<Kept>>>>; SHARDS] = [const { RwLock::new(None) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
 /// view. A view is put here and taken out with its map locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
@@ -1072,7 +1236,7 @@ fn unranged(key: u64) -> Option<Arc<Kept>> {
 }
 
 /// The map of [`SHARED`] the record `key` is in.
-fn shard(key: u64) -> &'static Mutex<Option<Map<Arc<Kept>>>> {
+fn shard(key: u64) -> &'static RwLock<Option<Map<Arc<Kept>>>> {
     let mut h = KeyHasher::default();
     h.write_u64(key);
     &SHARED[(h.finish() >> 40) as usize % SHARDS]
@@ -1321,6 +1485,15 @@ impl Taken {
         }
     }
 
+    /// Whether its view is of a texture (`super::host::is_texture_view`),
+    /// as found at its making: with no look at the title's resource.
+    pub(crate) fn is_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).is_texture,
+            Shows::Framed(f) => live_ref(*f).is_texture,
+        }
+    }
+
     /// Of a texture view, what a use of it finds it to be, if its making
     /// kept that ([`Kept::texture`]).
     pub(crate) fn texture(&self) -> Option<&super::host::TextureUse> {
@@ -1503,7 +1676,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1583,7 +1756,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1669,7 +1842,20 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
     let now = now();
-    let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
+    // Found and answering: what the write-locked look below does for it,
+    // read-locked, so binds on other threads find theirs meanwhile. (Its
+    // `used` is an atomic; `met` is read with Acquire as below, and a view
+    // is taken out of the map only write-locked.)
+    {
+        let shared = shard(key).read().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = shared.as_ref().and_then(|m| m.get(&key))
+            && !found.met.load(Acquire)
+        {
+            touch(&found.used, now);
+            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+        }
+    }
+    let mut shared = shard(key).write().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
@@ -1747,23 +1933,32 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         crate::nullviews::clear();
         crate::nullviews::path(crate::nullviews::PATH_LIST);
     }
+    let range = range(&view);
+    let placed = matches!(view, View::Placed(..));
+    let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
     // With the bytes its raw view begins early by, for the slot's entry in
-    // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
-        Some((resource, shift)) => {
+    // the heap's table of shifts; and the copy the view reads, as
+    // `readable` would resolve it now (after `stamp`: a change it does not
+    // see comes after), if the memory it was found by lies in `range`,
+    // whose changes make the view again (not so for a view that begins
+    // past its buffer's end, found by its own range). A buffer view's
+    // making finds that copy: it is not looked up again
+    // (`host::make_resolved`).
+    let (resource, resolved) = match super::host::make_resolved(&view, at, if buffer { range } else { None }) {
+        Some((resource, shift, resolved)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
             }
-            resource
+            (resource, resolved)
         }
         // The title's own null view: the host's null view of its kind,
-        // staged like any other.
+        // staged like any other. (Of no resource: no range, so no copy.)
         None if null => {
             super::host::null_for(&view, at);
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
-            None
+            (None, None)
         }
         None => {
             with_mine(|m| m.slots.push(slot));
@@ -1771,9 +1966,6 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
             return Err(Got::Refused(view));
         }
     };
-    let range = range(&view);
-    let placed = matches!(view, View::Placed(..));
-    let buffer = range.is_some() && !matches!(&view, View::Placed(false, resource, _) if resource[0] != BUFFER);
     if null {
         count(N::Nulls);
     } else {
@@ -1789,23 +1981,12 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         count(N::PlacedClass + class);
     }
     // The bind path's finds (`drawstat::FINDS`): a buffer view's making
-    // finds its copy, and resolving it below again.
+    // finds its copy once, and resolving it reuses it.
     #[cfg(feature = "diagnostics")]
     if buffer {
         use super::host::drawstat;
         drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
     }
-    // The copy the view reads, as `readable` would resolve it now (after
-    // `stamp`: a change it does not see comes after), if the memory it was
-    // found by lies in `range`, whose changes make the view again (not so
-    // for a view that begins past its buffer's end, found by its own
-    // range).
-    let resolved = match range {
-        Some((start, end)) if buffer => super::host::buffer_copy_by(&view)
-            .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
-            .map(|((copy, at, len), _)| (copy.shared(), at, len)),
-        _ => None,
-    };
     // Of a texture view, what a use of it finds it to be, as `readable`
     // would find it now (after `stamp`, and after its host view made its
     // host copy): kept if it holds no host resource but the one the view's
@@ -1823,6 +2004,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
+    let is_texture = super::host::is_texture_view(&view);
     Ok(Arc::new(Kept {
         staged,
         view,
@@ -1832,6 +2014,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         met: AtomicBool::new(false),
         resolved,
         texture,
+        is_texture,
         used: AtomicU64::new(0),
     }))
 }
@@ -1994,7 +2177,8 @@ impl Mine {
             crate::nullviews::clear();
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
-        let Some((resource, shift)) = super::host::make(&view, cpu(heap, slot)) else {
+        // As for a kept view ([`make_kept`]), with the copy the view reads.
+        let Some((resource, shift, resolved)) = super::host::make_resolved(&view, cpu(heap, slot), Some(range)) else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -2009,11 +2193,8 @@ impl Mine {
             use super::host::drawstat;
             drawstat::add(drawstat::FINDS + drawstat::FIND_KINDS - 1, 1);
         }
-        // As for a kept view ([`make_kept`]).
-        let resolved = super::host::buffer_copy_by(&view)
-            .filter(|(_, (at, len))| *at >= range.0 && at.saturating_add((*len).max(1)) <= range.1)
-            .map(|((copy, at, len), _)| (copy.shared(), at, len));
         let framed = Framed {
+            is_texture: super::host::is_texture_view(&view),
             view,
             slot,
             index: heap.base + slot,
@@ -2216,7 +2397,7 @@ pub(crate) fn sweep() {
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(shared) = shared.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
                 .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
@@ -2481,7 +2662,7 @@ pub(crate) fn line(frames: f64) {
         let mut views: Vec<(bool, bool, Option<u64>, [bool; 3])> = Vec::new();
         let mut in_pieces = 0u32;
         for shared in &SHARED {
-            if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(shared) = shared.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 views.extend(shared.values().map(|k| {
                     let texture = super::host::is_texture_view(&k.view);
                     let unordered = matches!(k.view, View::Placed(true, ..));
@@ -2513,7 +2694,7 @@ pub(crate) fn line(frames: f64) {
     let ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let ranged_placed = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let placed: usize =
-        SHARED.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
+        SHARED.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
         (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
     });
@@ -2622,6 +2803,7 @@ mod tests {
             met: AtomicBool::new(false),
             resolved: None,
             texture: None,
+            is_texture: false,
             used: AtomicU64::new(0),
         })
     }
@@ -2858,5 +3040,136 @@ mod tests {
              old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
              new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
         );
+    }
+
+    /// A view kept by address is found, read-locked, while it answers, and
+    /// noted used; once a change met it, the write-locked look ends it, out
+    /// of its map, as before the read-locked look.
+    #[test]
+    fn a_view_kept_by_address_is_found_read_locked_until_a_change_meets_it() {
+        // Record words of no placed view (its kind is not `PLACED`): no set
+        // of per-frame views is looked at.
+        let (i, generation) = (0x5eed_u32, 7_u32);
+        let key = u64::from(generation) << 32 | u64::from(i);
+        let kept = fake_kept(key, None);
+        shard(key).write().unwrap().get_or_insert_with(Map::default).insert(key, kept.clone());
+        for _ in 0..2 {
+            let Got::Staged(taken) = take_placed(i, generation, false) else {
+                panic!("an answering view kept by address is found");
+            };
+            assert_eq!(taken.index(), 0);
+            assert!(!taken.is_texture());
+        }
+        assert_eq!(kept.used.load(Relaxed), now(), "its use is noted");
+        kept.met.store(true, Release);
+        assert!(matches!(take_placed(i, generation, false), Got::Gone));
+        assert!(
+            shard(key).read().unwrap().as_ref().is_some_and(|m| !m.contains_key(&key)),
+            "a met view leaves its map"
+        );
+    }
+
+    /// Readers of one shard find their views at once: a read-locked look
+    /// does not wait for another's.
+    #[test]
+    fn read_locked_looks_of_one_shard_do_not_wait_for_each_other() {
+        let (i, generation) = (0x5eee_u32, 7_u32);
+        let key = u64::from(generation) << 32 | u64::from(i);
+        shard(key).write().unwrap().get_or_insert_with(Map::default).insert(key, fake_kept(key, None));
+        // One thread holds the shard read-locked while another looks (a
+        // look that waited would time out here instead of hanging).
+        let held = shard(key).read().unwrap();
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tell.send(matches!(take_placed(i, generation, false), Got::Staged(_)));
+        });
+        let found = told.recv_timeout(std::time::Duration::from_secs(10));
+        drop(held);
+        assert_eq!(found, Ok(true), "the look waited for the held read lock, or found nothing");
+    }
+
+    /// vodka's (c446437e): no false negative at the bounds, across blocks,
+    /// and once a wide view turns the bloom filter off.
+    #[test]
+    fn range_filter_never_has_false_negatives_across_edges_and_wide_ranges() {
+        let filter = RangeFilter::new();
+        assert!(!filter.may_meet(0, u64::MAX));
+        // Single-block and multi-block views (up to BLOOM_MAX_BLOCKS = 8).
+        let recorded = [
+            (0x10_0000u64, 0x10_0400u64),
+            (0x20_F000, 0x22_1000), // spans 3 blocks
+            (0x50_0000, 0x57_FFFF), // spans 8 blocks (max bloom)
+        ];
+        for &(a, b) in &recorded {
+            filter.record(a, b);
+        }
+        assert!(!filter.wide.load(Relaxed));
+        // Exact non-overlapping boundaries below min / above max reject.
+        assert!(!filter.may_meet(0x0F_0000, 0x10_0000));
+        assert!(!filter.may_meet(0x57_FFFF, 0x60_0000));
+        // Every recorded range and sub-range/overlap matches.
+        for &(a, b) in &recorded {
+            assert!(filter.may_meet(a, b));
+            assert!(filter.may_meet(a.saturating_sub(16), a + 1));
+            assert!(filter.may_meet(b - 1, b + 16));
+            assert!(filter.may_meet((a + b) / 2, (a + b) / 2 + 1));
+        }
+        // A very wide query (> QUERY_MAX_BLOCKS) inside [min, max) matches.
+        assert!(filter.may_meet(0x10_0000, 0x58_0000));
+        // A disjoint hole in the middle whose blocks hash to unset bits is
+        // rejected.
+        let rejected = (0x30u64..0x4Fu64).filter(|&blk| !filter.may_meet(blk << 16, (blk + 1) << 16)).count();
+        assert!(rejected > 20, "expected the bloom filter to reject most disjoint interior blocks, rejected {rejected}");
+        // A view over more than 8 blocks turns `wide` on, still with no
+        // false negative.
+        filter.record(0x80_0000, 0x90_0000);
+        assert!(filter.wide.load(Relaxed));
+        assert!(filter.may_meet(0x85_0000, 0x85_0100));
+        assert!(!filter.may_meet(0x90_0000, 0xA0_0000));
+    }
+
+    /// The filter never passes a set by for a change the linear scan of its
+    /// views finds meeting one, over random sets of views and changes of
+    /// every size (within a block, across blocks, wider than the bloom
+    /// filter or the query limit, empty views), and it does pass sets by.
+    #[test]
+    fn range_filter_never_rejects_a_change_the_scan_finds() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut passed_by = 0;
+        for _ in 0..2_000 {
+            let filter = RangeFilter::new();
+            let mut views = Vec::new();
+            for _ in 0..1 + next(24) {
+                let start = next(64 << 16);
+                let len = match next(4) {
+                    0 => next(0x100),
+                    1 => next(4 << 16),
+                    2 => next(12 << 16),
+                    _ => 1,
+                };
+                filter.record(start, start + len);
+                views.push((start, start + len));
+            }
+            for _ in 0..64 {
+                let start = next(80 << 16);
+                let len = 1 + match next(3) {
+                    0 => next(0x400),
+                    1 => next(8 << 16),
+                    _ => next(96 << 16),
+                };
+                let end = start + len;
+                let met = views.iter().any(|&(from, to)| from < end && start < to);
+                let may = filter.may_meet(start, end);
+                assert!(may || !met, "change {start:#x}..{end:#x} meets one of {views:x?} but the filter rejects it");
+                passed_by += usize::from(!may);
+            }
+        }
+        assert!(passed_by > 0, "the filter never passes a set by");
     }
 }

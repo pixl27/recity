@@ -138,3 +138,41 @@ fn without_a_geometry_stage_a_refusal_is_not_retried() {
     let (made, ..) = run(false, &[Outcome::PassedOver]);
     assert!(matches!(made, Fallback::PassedOver), "{made:?}");
 }
+
+/// Each slot's range of `input_layout`'s inputs holds what a draw of
+/// rectangles took before: the slot's per-vertex inputs, in layout order,
+/// over random layouts (inputs out of slot order, per-instance ones among
+/// them, slots with none).
+#[test]
+fn input_ranges_give_each_slots_per_vertex_inputs_in_layout_order() {
+    let mut seed = 0x853c_49e6_748f_ea9bu64;
+    let mut next = |below: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below) as u32
+    };
+    for _ in 0..2_000 {
+        let layout: Vec<super::Input> = (0..next(33))
+            .map(|_| super::Input {
+                slot: next(32),
+                offset: next(64),
+                format: next(100),
+                per_instance: next(4) == 0,
+            })
+            .collect();
+        let (inputs, ranges) = super::input_layout(layout.clone());
+        for slot in 0..32u32 {
+            let before: Vec<(u32, u32)> = layout
+                .iter()
+                .filter(|e| e.slot == slot && !e.per_instance)
+                .map(|e| (e.offset, e.format))
+                .collect();
+            let (start, end) = ranges[slot as usize];
+            let now: Vec<(u32, u32)> =
+                inputs[usize::from(start)..usize::from(end)].iter().map(|e| (e.offset, e.format)).collect();
+            assert_eq!(now, before, "slot {slot} of {layout:?}");
+        }
+        assert_eq!(inputs.is_empty(), !layout.iter().any(|e| !e.per_instance));
+    }
+}

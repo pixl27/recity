@@ -2200,6 +2200,7 @@ impl Shadow {
     }
 
     /// The copy's own number (see the field).
+    #[allow(dead_code)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
