@@ -7317,14 +7317,18 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // Joined in place: `kept` ranges at the front, no second vector.
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if kept != 0 && from <= ranges[kept - 1].1 {
+            ranges[kept - 1].1 = ranges[kept - 1].1.max(to);
+        } else {
+            ranges[kept] = (from, to);
+            kept += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(kept);
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -7334,14 +7338,17 @@ fn join_copy_ranges(
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    let mut kept = 0;
+    for i in 0..ranges.len() {
+        let (owner, from, to) = ranges[i];
+        if kept != 0 && ranges[kept - 1].0 == owner && from <= ranges[kept - 1].2 {
+            ranges[kept - 1].2 = ranges[kept - 1].2.max(to);
+        } else {
+            ranges[kept] = (owner, from, to);
+            kept += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(kept);
 }
 
 /// Whether anything is in the air.
@@ -8640,7 +8647,7 @@ impl Host {
         // SAFETY: an open list of ours; closed also where nothing was
         // recorded, as a list kept is.
         let closed = unsafe { list.Close() }.is_ok();
-        let out = if recorded && closed { list.cast().ok() } else { None };
+        let out = if recorded && closed { Some(ID3D12CommandList::clone(&list)) } else { None };
         keep_small(number, (lease, list), Vec::new());
         out
     }
@@ -10806,6 +10813,10 @@ impl Host {
     /// lock of [`Host::waited`], so that whatever any thread sends to the
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
+        // Value 0 is every fence's start: met already, no lock or query.
+        if value == 0 {
+            return false;
+        }
         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain query.
         if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
@@ -10986,9 +10997,12 @@ impl Host {
         let mut marks = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            // A group of no lists (its list was not sent) calls nothing.
+            if start != end {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            }
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -11048,9 +11062,9 @@ impl Host {
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-            let latest = live.last()?.0;
-            Some((latest, live.iter().any(|(_, t)| t.is_none_or(&touches))))
+            let live = |fence: u64| fence > waited;
+            let latest = flights.iter().rev().find(|f| live(f.0))?.0;
+            Some((latest, flights.iter().any(|(fence, t)| live(*fence) && t.is_none_or(&touches))))
         });
         if let Some(Some((latest, named))) = decided {
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
@@ -11421,7 +11435,7 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[Some(ID3D12CommandList::clone(&list.list))])
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
@@ -11607,8 +11621,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
-        let mut firsts = Vec::with_capacity(runs.len());
+        // Where each run's lists start in `lists`: only read by the timing
+        // run of a diagnostics build, which sends each run on its own.
+        #[cfg(feature = "diagnostics")]
+        let mut firsts = (!late && timing_on()).then(|| Vec::with_capacity(runs.len()));
         // Reuse the submitting thread's `Batch` capacity across submissions.
         thread_local! {
             static BATCH_POOL: std::cell::RefCell<Batch> = std::cell::RefCell::new(Batch::default());
@@ -11704,37 +11720,42 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
-        let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        // The CPU fills that wait for flights ([`fill_late`]), by run, read
+        // from the plan once instead of a scan of the whole plan per run.
+        let fill_waits: FastMap<usize, Vec<(usize, usize)>> = PLANNED.with(|p| {
+            let mut waits = FastMap::<usize, Vec<(usize, usize)>>::default();
+            for planned in p.borrow().values() {
+                if let &Planned::Wait(list, a, b) = planned {
+                    waits.entry(list).or_default().push((a, b));
+                }
+            }
+            waits
+        });
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
-            if any_waits {
-                let waits: Vec<(usize, usize)> = PLANNED.with(|p| {
-                    p.borrow().values().filter_map(|v| match v {
-                        &Planned::Wait(l, a, b) if l == i => Some((a, b)),
-                        _ => None,
-                    }).collect()
-                });
-                if !waits.is_empty() {
-                    let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
-                    if met(&line()) {
-                        let waiting = std::time::Instant::now();
-                        {
-                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                            relay_wait(WHY_READ, |line| !met(line));
-                        }
-                        let waited = waiting.elapsed();
-                        FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
-                        FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-                        settled += waited;
+            if let Some(waits) = fill_waits.get(&i) {
+                let met = |line: &Line| waits.iter().any(|&(a, b)| touches(&line.written, a, b));
+                if met(&line()) {
+                    let waiting = std::time::Instant::now();
+                    {
+                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                        relay_wait(WHY_READ, |line| !met(line));
                     }
+                    let waited = waiting.elapsed();
+                    FILL_LATE[1].fetch_add(1, Ordering::Relaxed);
+                    FILL_LATE[2].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                    settled += waited;
                 }
             }
             let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
-            firsts.push(lists.len());
+            #[cfg(feature = "diagnostics")]
+            if let Some(firsts) = &mut firsts {
+                firsts.push(lists.len());
+            }
             let repeat = list.repeat();
             if repeat.again
                 && repeat.syncs
@@ -11770,7 +11791,8 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                // The base interface by AddRef: no QueryInterface per list.
+                lists.push(Some(ID3D12CommandList::clone(&list.list)));
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -12013,7 +12035,7 @@ impl Host {
         }
         // Diagnostics: each list on its own, timed (`LARP_GPU_TIMING`).
         #[cfg(feature = "diagnostics")]
-        let groups: Vec<&[Option<ID3D12CommandList>]> = if timing_on() {
+        let groups: Vec<&[Option<ID3D12CommandList>]> = if let Some(firsts) = &firsts {
             firsts
                 .iter()
                 .zip(firsts.iter().skip(1).chain([&lists.len()]))
@@ -12114,7 +12136,6 @@ impl Host {
             }
             let _ = (i, started);
         }
-        let _ = &firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
@@ -13024,7 +13045,7 @@ impl HostList {
         self.closed_side(LEASE_PRELUDE);
         // The copies are held by the list's steps until it is reset.
         drop(fills);
-        list.cast().ok()
+        Some(ID3D12CommandList::clone(&list))
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -13504,7 +13525,7 @@ impl HostList {
             fail(format_args!("a host list of texture copies back did not record ({e})"));
         }
         self.closed_side(LEASE_BEHIND);
-        list.cast().ok()
+        Some(ID3D12CommandList::clone(&list))
     }
 
     /// For `crate::copyback`: copies into textures' readback buffers
