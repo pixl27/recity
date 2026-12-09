@@ -3586,19 +3586,16 @@ impl Upload {
 
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
-    pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
+    pub(crate) fn copies(
+        &self,
+    ) -> Option<(&ID3D12Resource, impl Iterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> + '_)> {
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
-        let copies = f
-            .parts
-            .iter()
-            .zip(&f.subresources)
-            .map(|(p, &sub)| {
-                let mut footprint = p.footprint;
-                footprint.Offset += offset;
-                (sub, footprint)
-            })
-            .collect();
+        let copies = f.parts.iter().zip(&f.subresources).map(move |(p, &sub)| {
+            let mut footprint = p.footprint;
+            footprint.Offset += offset;
+            (sub, footprint)
+        });
         Some((buffer, copies))
     }
 }
@@ -3633,27 +3630,29 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
+    // One lock of the queue per round: it either takes everything (every
+    // upload read) or hands back those still unread, read outside the lock
+    // before the next round looks again.
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
-        }
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
+            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
+            let unread: Vec<Arc<Late>> = q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect();
+            if !unread.is_empty() {
+                return Err(unread);
             }
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
+                return Ok(None);
             }
             q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            Ok(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
         });
         match taken {
-            Some(taken) => break taken?,
-            None => continue,
+            Ok(taken) => break taken?,
+            Err(unread) => {
+                for late in &unread {
+                    read_late(late, true);
+                }
+            }
         }
     };
     add(DRAINS, 1);
