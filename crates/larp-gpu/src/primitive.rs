@@ -21,7 +21,12 @@
 /// Expands `rects` rectangles of `stride`-byte vertices from `src` into six
 /// vertices each in `dst`: `(v0, v1, v2)` and `(v0, v2, v3)`, so both
 /// triangles turn the same way. `elements` are (byte offset, format).
-pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: &[(u32, u32)]) {
+pub(crate) fn expand_rects(
+    src: &[u8],
+    dst: &mut [u8],
+    stride: usize,
+    elements: impl Iterator<Item = (u32, u32)> + Clone,
+) {
     for (rect, out) in src
         .chunks_exact(3 * stride)
         .zip(dst.chunks_exact_mut(6 * stride))
@@ -32,7 +37,7 @@ pub(crate) fn expand_rects(src: &[u8], dst: &mut [u8], stride: usize, elements: 
         }
         let fourth = &mut out[5 * stride..];
         fourth.copy_from_slice(v(0));
-        for &(offset, format) in elements {
+        for (offset, format) in elements.clone() {
             let at = offset as usize;
             let Some((n, kind)) = components(format) else {
                 continue;

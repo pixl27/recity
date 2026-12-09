@@ -371,6 +371,26 @@ pub(crate) struct Input {
     pub(crate) per_instance: bool,
 }
 
+/// The per-vertex inputs of `inputs` by slot, in layout order within each
+/// (a stable sort), and each slot's range of them: what a draw of
+/// rectangles expands ([`HostPipeline::input_ranges`]). (u16 ends, where
+/// vodka has u8: a layout the host took has at most 32 elements, but
+/// nothing here depends on that.)
+fn input_layout(mut inputs: Vec<Input>) -> (Arc<[Input]>, [(u16, u16); 32]) {
+    inputs.retain(|input| !input.per_instance);
+    inputs.sort_by_key(|input| input.slot);
+    let mut ranges = [(0, 0); 32];
+    let mut cursor = 0;
+    for (slot, range) in ranges.iter_mut().enumerate() {
+        let start = cursor;
+        while cursor < inputs.len() && inputs[cursor].slot == slot as u32 {
+            cursor += 1;
+        }
+        *range = (start as u16, cursor as u16);
+    }
+    (inputs.into(), ranges)
+}
+
 /// The console's own primitive topology types.
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
@@ -563,7 +583,11 @@ pub(crate) struct HostPipeline {
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
-    pub(crate) inputs: Vec<Input>,
+    /// Its per-vertex inputs, by slot ([`input_layout`]); not its D3D12
+    /// input layout, which is made from the description.
+    pub(crate) inputs: Arc<[Input]>,
+    /// The range of [`HostPipeline::inputs`] of each vertex buffer slot.
+    pub(crate) input_ranges: [(u16, u16); 32],
     /// Has the geometry stage that completes the console's rectangles
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
@@ -904,7 +928,8 @@ impl HostPipeline {
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                inputs: Arc::from([]),
+                input_ranges: [(0, 0); 32],
                 rects: false,
                 state: String::new(),
                 samples: 1,
@@ -962,7 +987,8 @@ impl HostPipeline {
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                inputs: Arc::from([]),
+                input_ranges: [(0, 0); 32],
                 rects: false,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
@@ -1082,6 +1108,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let (inputs, input_ranges) = input_layout(g.elements());
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1090,7 +1117,8 @@ impl HostPipeline {
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
-            inputs: g.elements(),
+            inputs,
+            input_ranges,
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
