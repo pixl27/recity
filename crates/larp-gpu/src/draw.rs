@@ -1870,10 +1870,11 @@ struct Picks<T = crate::shadow::Shadow> {
     /// Every span of `spans` as (copy, lowest beginning, highest end), as
     /// the last pass that changed one left them ([`Picks::published_spans`]):
     /// made again only when a copy came or went or a span's ends moved
-    /// (`spans_dirty`), not by cloning ~6,000 copies' `Arc`s and reading
-    /// ~12,000 maps' ends at every pass.
-    published: std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>,
-    spans_dirty: bool,
+    /// not by cloning ~6,000 copies' `Arc`s and reading ~12,000 maps' ends
+    /// at every pass. None once one did: the list goes at once, so it keeps
+    /// no copy that went alive (#4726); a pass reading the old list holds
+    /// its own reference.
+    published: Option<std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>>,
 }
 
 impl<T> Default for Picks<T> {
@@ -1892,8 +1893,7 @@ impl<T> Default for Picks<T> {
             seen_watches: Default::default(),
             spans: Default::default(),
             views: 0,
-            published: std::sync::Arc::from([]),
-            spans_dirty: false,
+            published: None,
         }
     }
 }
@@ -1964,15 +1964,15 @@ impl<T> Picks<T> {
                 }
                 if span.from.is_empty() {
                     self.spans.remove(&key);
-                    self.spans_dirty = true;
+                    self.published = None;
                 } else {
                     if gone[0] && *from == span.min_from {
                         span.min_from = *span.from.keys().next().expect("not empty");
-                        self.spans_dirty = true;
+                        self.published = None;
                     }
                     if gone[1] && *to == span.max_to {
                         span.max_to = *span.to.keys().next_back().expect("as many ends as beginnings");
-                        self.spans_dirty = true;
+                        self.published = None;
                     }
                 }
                 self.views -= 1;
@@ -2064,11 +2064,11 @@ impl<T> Picks<T> {
                     *span.to.entry(*to).or_default() += 1;
                     if *from < span.min_from {
                         span.min_from = *from;
-                        self.spans_dirty = true;
+                        self.published = None;
                     }
                     if *to > span.max_to {
                         span.max_to = *to;
-                        self.spans_dirty = true;
+                        self.published = None;
                     }
                 }
                 std::collections::hash_map::Entry::Vacant(v) => {
@@ -2079,7 +2079,7 @@ impl<T> Picks<T> {
                         min_from: *from,
                         max_to: *to,
                     });
-                    self.spans_dirty = true;
+                    self.published = None;
                 }
             }
             self.views += 1;
@@ -2110,11 +2110,9 @@ impl<T> Picks<T> {
     /// Every span as (copy, lowest beginning, highest end): the list kept
     /// since a copy last came or went or a span's ends last moved.
     fn published_spans(&mut self) -> std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]> {
-        if self.spans_dirty {
-            self.published = self.spans.values().map(|span| (span.shadow.clone(), span.min_from, span.max_to)).collect();
-            self.spans_dirty = false;
-        }
-        self.published.clone()
+        self.published
+            .get_or_insert_with(|| self.spans.values().map(|span| (span.shadow.clone(), span.min_from, span.max_to)).collect())
+            .clone()
     }
 
     /// What a look at a slot no event named found changed, as an index of
@@ -2243,6 +2241,21 @@ mod picks_tests {
         assert!(published(&mut picks).is_empty());
         assert_eq!(picks.views, 0);
         assert!(picks.by_entry.is_empty() && picks.by_watch.is_empty() && picks.slots.is_empty());
+    }
+
+    #[test]
+    fn invalidating_spans_releases_the_cache_reference_but_preserves_active_readers() {
+        // #4726: the kept list no longer holds a copy whose last view went.
+        let mut picks = Picks::<u32>::default();
+        let copy = Arc::new(1);
+        let weak = Arc::downgrade(&copy);
+        picks.update(0, Some(Picked { copy: Some((copy, 10, 20)), watch: (10, 20), entry: None }));
+
+        let reader = picks.published_spans();
+        picks.update(0, None);
+        assert_eq!(*reader[0].0, 1);
+        drop(reader);
+        assert_eq!(weak.strong_count(), 0, "the invalidated cache still owns the removed copy");
     }
 
     #[test]
