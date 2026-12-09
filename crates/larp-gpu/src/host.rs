@@ -11967,6 +11967,17 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        // The fed heap's copies queued so far go to the copy queue now, so
+        // the copy engine works while the CPU still prepares. The late send
+        // (`small_and_heap_send`, or `heapfeed::send` below) still takes what
+        // is queued while preparing, and `signal_copies` (behind it) signals
+        // the copy fence once for both: `copy_send_refs` only marks the copies
+        // unsignalled. The queue order of the two sends is the order they were
+        // queued in.
+        if crate::heapfeed::queued() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            crate::heapfeed::send(self, this_submission);
+        }
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
