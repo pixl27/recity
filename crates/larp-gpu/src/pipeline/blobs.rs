@@ -40,11 +40,11 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -91,10 +91,149 @@ enum Scope<'a> {
     Wine { pix: bool, vkd3d: Option<&'a str> },
 }
 
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_u8(s: &str) -> Option<u8> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 2 {
+        return None;
+    }
+    Some((hex_nibble(bytes[0])? << 4) | hex_nibble(bytes[1])?)
+}
+
+fn parse_hex_key(hex: &str) -> Option<[u8; 16]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        *dst = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+fn parse_bucket_entry_key(bucket: u8, rest: &str) -> Option<[u8; 16]> {
+    let bytes = rest.as_bytes();
+    if bytes.len() != 30 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    out[0] = bucket;
+    for (dst, pair) in out[1..].iter_mut().zip(bytes.chunks_exact(2)) {
+        *dst = (hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?;
+    }
+    Some(out)
+}
+
+/// Parallel-scanned 256-bucket **header/length-valid candidate index** of
+/// on-disk pipeline blob keys.
+///
+/// Startup scanning ([`DiskIndex::scan`]) inspects only each file's 32-byte
+/// [`HEADER`] (`TAG` magic + declared payload length matching `file_len - HEADER`),
+/// deliberately trading startup BLAKE3 hashing of every cached blob for fast
+/// 32-byte header checks.
+///
+/// Because payload bytes are not hashed during startup scan, a file whose header
+/// and length are intact but whose payload is corrupted is treated as
+/// candidate-present during warm-up skips ([`pass_over_if_on_disk`]). Actual
+/// payload integrity (`header[16..HEADER]`) is verified lazily when [`read`]
+/// loads the blob; on [`Found::Damaged`] or host refusal, [`pipeline_in`] evicts
+/// the key from `DiskIndex`, compiles without a cached blob as a fallback, and
+/// queues the repaired entry (re-inserting the key via [`write_indexed`]).
+struct DiskIndex([RwLock<HashSet<[u8; 16]>>; 256]);
+
+impl DiskIndex {
+    fn scan(dir: &Path) -> Self {
+        let index = Self(std::array::from_fn(|_| RwLock::new(HashSet::new())));
+        let Ok(entries) = std::fs::read_dir(dir) else { return index };
+        let buckets: Vec<(u8, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                if !e.file_type().ok()?.is_dir() {
+                    return None;
+                }
+                let name = e.file_name();
+                let b = parse_hex_u8(name.to_str()?)?;
+                Some((b, e.path()))
+            })
+            .collect();
+        if buckets.is_empty() {
+            return index;
+        }
+        // Ordering: `next` only hands each bucket to one worker (Relaxed
+        // fetch_add); the keys go in under the buckets' locks, and the
+        // scope's end joins every worker before the index is returned.
+        let next = AtomicUsize::new(0);
+        let workers = buckets.len().clamp(1, 8);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some(idx) = {
+                        let i = next.fetch_add(1, Relaxed);
+                        (i < buckets.len()).then_some(i)
+                    } {
+                        let (bucket, ref subdir) = buckets[idx];
+                        let Ok(files) = std::fs::read_dir(subdir) else { continue };
+                        let mut keys = Vec::new();
+                        for entry in files.flatten() {
+                            let fname = entry.file_name();
+                            let Some(s) = fname.to_str() else { continue };
+                            if let Some(key) = parse_bucket_entry_key(bucket, s)
+                                && entry.metadata().is_ok_and(|m| {
+                                    m.is_file() && valid_blob_header(&entry.path(), m.len())
+                                })
+                            {
+                                keys.push(key);
+                            }
+                        }
+                        if !keys.is_empty() {
+                            index.0[usize::from(bucket)]
+                                .write()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .extend(keys);
+                        }
+                    }
+                });
+            }
+        });
+        index
+    }
+
+    fn contains(&self, key: &[u8; 16]) -> bool {
+        self.0[usize::from(key[0])]
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    }
+
+    fn insert(&self, key: [u8; 16]) {
+        self.0[usize::from(key[0])]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key);
+    }
+
+    fn remove(&self, key: &[u8; 16]) {
+        self.0[usize::from(key[0])]
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+}
+
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    index: Option<Arc<DiskIndex>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -161,8 +300,20 @@ fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &
     }
 }
 
+/// Whether [`Store::new`] builds and scans a startup [`DiskIndex`]: enabled on
+/// native Windows when a scoped directory is used, and disabled under
+/// Wine/Proton (`on_wine`) so Wine keeps `index: None` without scanning.
+fn disk_index_enabled(on_wine: bool, scope: &Scope<'_>) -> bool {
+    !on_wine && matches!(scope, Scope::NativeWindows(Some(_)))
+}
+
 impl Store {
     fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
+        let enable_index = disk_index_enabled(crate::host::on_wine(), &scope);
+        Self::open_with_index(root, scope, retained_cap, enable_index)
+    }
+
+    fn open_with_index(root: &Path, scope: Scope<'_>, retained_cap: u64, enable_index: bool) -> Self {
         let entries = match scope {
             Scope::NativeWindows(Some(identity)) => {
                 let adapter = blake3::Hash::from_bytes(identity.adapter);
@@ -174,15 +325,27 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        let index = if enable_index {
+            entries.as_deref().map(|dir| Arc::new(DiskIndex::scan(dir)))
+        } else {
+            None
+        };
+        Self { entries, index, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
+    /// Returns whether `name` is queued in memory or candidate-present on disk
+    /// (header/length-valid in [`DiskIndex`], without verifying payload BLAKE3
+    /// integrity until [`read`]).
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
+        if let (Some(index), Some(key)) = (&self.index, parse_hex_key(name)) {
+            return index.contains(&key);
+        }
         self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+            let path = path_of(dir, name);
+            std::fs::metadata(&path).is_ok_and(|m| m.is_file() && valid_blob_header(&path, m.len()))
         })
     }
 }
@@ -456,6 +619,32 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+/// Checks that `header` begins with [`TAG`] and declares a non-empty payload
+/// matching `file_len - HEADER`.
+fn header_matches_len(header: &[u8], file_len: u64) -> bool {
+    let Some(payload_len) = file_len.checked_sub(HEADER as u64) else {
+        return false;
+    };
+    payload_len > 0
+        && header.len() >= HEADER
+        && &header[..8] == TAG
+        && u64::from_le_bytes(header[8..16].try_into().unwrap_or_default()) == payload_len
+}
+
+/// Reads the 32-byte header of `path` and validates [`TAG`] and the declared
+/// payload length against `file_len` without hashing the payload bytes.
+fn valid_blob_header(path: &Path, file_len: u64) -> bool {
+    use std::io::Read;
+    if file_len <= HEADER as u64 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; HEADER];
+    file.read_exact(&mut hdr).is_ok() && header_matches_len(&hdr, file_len)
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
@@ -498,6 +687,15 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     let made = make();
     let (_, passed) = WARMING.replace((false, false));
     (made, passed)
+}
+
+fn pass_over_in(store: Option<&Store>, name: &str) -> bool {
+    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
+        LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+        WARMING.set((true, true));
+        return true;
+    }
+    false
 }
 
 /// Whether [`pipeline`] passed over the creation it was last asked for on
@@ -559,9 +757,7 @@ fn read(store: &Store, name: &str) -> Found {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
-            let whole = bytes.len() > HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
+            let whole = header_matches_len(&bytes, bytes.len() as u64)
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
             if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
         }
@@ -694,8 +890,7 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
+    if kind != "compute" && pass_over_in(store, name) {
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -724,6 +919,9 @@ fn pipeline_in<T>(
                     return Ok(pso);
                 }
                 Err(e) => {
+                    if let (Some(index), Some(key)) = (store.and_then(|s| s.index.as_ref()), parse_hex_key(name)) {
+                        index.remove(&key);
+                    }
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
                         let first = refused.is_empty();
@@ -747,6 +945,9 @@ fn pipeline_in<T>(
             ("no blob".to_owned(), false)
         }
         Found::Damaged => {
+            if let (Some(index), Some(key)) = (store.and_then(|s| s.index.as_ref()), parse_hex_key(name)) {
+                index.remove(&key);
+            }
             COUNTS.damaged.fetch_add(1, Relaxed);
             ("its blob damaged".to_owned(), true)
         }
@@ -803,7 +1004,14 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        index: Option<Arc<DiskIndex>>,
+        pending: Arc<Pending>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -821,6 +1029,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
+        index: store.index.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob,
@@ -865,8 +1074,12 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
+                    Job::Entry { dir, index, pending, name, blob, replace } => {
+                        // Ordering: the key goes into the index (its bucket's
+                        // write lock) before `forget` takes it off `pending`
+                        // (the pending mutex), so `Store::on_disk`, which
+                        // looks at `pending` first, sees one or the other.
+                        write_indexed(&dir, index.as_deref(), &name, &blob, replace);
                         forget(&pending, &name, &blob);
                     }
                     Job::Created => {
@@ -889,9 +1102,15 @@ fn send(job: Job) -> bool {
         .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
 }
 
-/// Writes the entry named `name` (the writer's thread): to a temporary
-/// name beside it, renamed over it when whole.
+/// Writes the entry named `name` without updating a [`DiskIndex`] (for tests).
+#[cfg(test)]
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+    write_indexed(dir, None, name, blob, replace);
+}
+
+/// Writes the entry named `name` (the writer's thread): to a temporary
+/// name beside it, renamed over it when whole, updating `index` on success.
+fn write_indexed(dir: &Path, index: Option<&DiskIndex>, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     if !replace && path.is_file() {
@@ -912,6 +1131,9 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     COUNTS.write.add(began.elapsed());
     match written {
         Ok(()) => {
+            if let (Some(index), Some(key)) = (index, parse_hex_key(name)) {
+                index.insert(key);
+            }
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
         }

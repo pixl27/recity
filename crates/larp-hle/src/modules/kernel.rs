@@ -238,7 +238,33 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
+    // Compiled host pipelines kept for the next run (#2514), as the end of a
+    // suspended title does (`lifecycle::end`).
+    larp_gpu::pipeline::save_pipeline_cache();
     host::exit(code)
+}
+
+/// Saves the compiled pipelines when the console window closes or gets
+/// Ctrl+C / Ctrl+Break, before Windows' default handler ends the process
+/// (#2514): a hard close otherwise loses every pipeline made since the start.
+pub fn save_pipelines_on_console_close() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        // (declared as `gameinput`'s pad handler declares it)
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+
+    unsafe extern "system" fn on_console_event(event: u32) -> i32 {
+        // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1) or CTRL_CLOSE_EVENT (2).
+        if event <= 2 {
+            larp_gpu::pipeline::save_pipeline_cache();
+        }
+        // Not handled: the next handler (Windows' default) ends the process.
+        0
+    }
+
+    // SAFETY: the handler has the Win32 callback ABI and static lifetime.
+    unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) };
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].

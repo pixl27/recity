@@ -184,6 +184,16 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
+    with_host_or_pending(handle, |host, index| {
+        host.mirror_by(index, handle, by);
+    });
+}
+
+/// `f` on `handle`'s host heap and slot if the heap is shader-visible and
+/// its host heap is made; with the host heap not made yet, the slot waits
+/// in `pending` and is made from its record when the heap is (MiniXS
+/// #469/#471, vodka 840466e2).
+fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
@@ -192,7 +202,7 @@ fn mirror(handle: u64, by: host::By) {
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            host.mirror_by(index, handle, by);
+            f(host, index);
         }
         return;
     }
@@ -202,7 +212,7 @@ fn mirror(handle: u64, by: host::By) {
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                host.mirror_by(index, handle, by);
+                f(host, index);
             }
         }
     }
@@ -271,12 +281,9 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// since; a submission's drain: a slot that shows a loaded handle whose
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
-    let Some((heap, index)) = shader_slot(handle) else {
-        return;
-    };
-    if let Some(Some(host)) = heap.host.get() {
-        host.remake(index, handle, by);
-    }
+    // A slot remade before its host heap is made is made with the heap,
+    // not dropped ([`with_host_or_pending`]).
+    with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
 }
 
 /// The title address of the top level that the structure view at `handle`

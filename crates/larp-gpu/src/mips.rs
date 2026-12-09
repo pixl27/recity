@@ -227,8 +227,8 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1082,6 +1082,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() {
+                made_ahead(&hosted);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1125,6 +1128,100 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// Has `hosted`'s host texture made ahead of the drain that records its
+/// upload (`Host::mips_send`), on one dedicated thread (`Ahead`).
+fn made_ahead(hosted: &Arc<Hosted>) {
+    if hosted.made().is_some() || hosted.unmade() || !hosted.give_early() {
+        return;
+    }
+    static MAKER: OnceLock<Option<Ahead<Arc<Hosted>>>> = OnceLock::new();
+    let maker = MAKER.get_or_init(|| Ahead::start("larp-mips-textures", EARLY_MOST as usize, make_early));
+    let given = maker.as_ref().map_or(Given::Stopped, |maker| maker.give(hosted.clone()));
+    if given != Given::Queued {
+        add(if given == Given::Full { EARLY_FULL } else { EARLY_NO_THREAD }, 1);
+        hosted.not_given_early();
+    }
+}
+
+fn make_early(hosted: Arc<Hosted>) {
+    use crate::texevents::MadeEarly;
+    if Arc::strong_count(&hosted) <= 1 {
+        add(EARLY_UNHELD, 1);
+        hosted.early_dealt_with();
+        return;
+    }
+    if crate::texevents::early_undrained().0 >= EARLY_MOST {
+        add(EARLY_HELD_BACK, 1);
+        hosted.not_given_early();
+        return;
+    }
+    let made = hosted.make_early();
+    add(
+        match made {
+            MadeEarly::Made => EARLY_MADE,
+            MadeEarly::NotMade => EARLY_NOT_MADE,
+            MadeEarly::Already => EARLY_ALREADY,
+        },
+        1,
+    );
+    hosted.early_dealt_with();
+}
+
+const EARLY_MOST: u64 = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Given {
+    Queued,
+    Full,
+    Stopped,
+}
+
+struct Ahead<T> {
+    to: std::sync::mpsc::SyncSender<T>,
+    name: &'static str,
+    stop_said: std::sync::atomic::AtomicBool,
+}
+
+impl<T: Send + 'static> Ahead<T> {
+    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
+        let (to, from) = std::sync::mpsc::sync_channel::<T>(most);
+        let run = move || {
+            larp_tracy::thread_name(name);
+            let mut panics = 0u64;
+            while let Ok(thing) = from.recv() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
+                    panics += 1;
+                    if panics == 1 {
+                        tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
+                    }
+                    add(EARLY_PANICKED, 1);
+                }
+            }
+        };
+        match std::thread::Builder::new().name(name.into()).spawn(run) {
+            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
+            Err(e) => {
+                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
+                None
+            }
+        }
+    }
+
+    fn give(&self, thing: T) -> Given {
+        match self.to.try_send(thing) {
+            Ok(()) => Given::Queued,
+            Err(std::sync::mpsc::TrySendError::Full(_)) => Given::Full,
+            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                if !self.stop_said.swap(true, Relaxed) {
+                    let name = self.name;
+                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
+                }
+                Given::Stopped
+            }
+        }
+    }
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1900,6 +1997,27 @@ struct Loading {
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
     sent: bool,
+    /// A loaded level reader waits here until the worker publishes its upload.
+    landing: Option<Arc<Landing>>,
+}
+
+/// Completion of a queued detile. Readers wait without the handles' lock.
+#[derive(Default)]
+struct Landing {
+    done: Mutex<bool>,
+    woke: Condvar,
+}
+
+impl Landing {
+    fn finish(&self) {
+        *self.done.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.woke.notify_all();
+    }
+
+    fn wait(&self) {
+        let done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.woke.wait_while(done, |done| !*done).unwrap_or_else(|e| e.into_inner()));
+    }
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -1920,15 +2038,14 @@ thread_local! {
     static NOTES: std::cell::RefCell<Vec<(u64, usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// A handle for loaded texture `l`, its texture complete at once: the bytes
-/// at `l.memory` are detiled here, on the calling thread, into upload
-/// memory by the full layout of `l.desc` (the levels and places the texture
-/// events take for the description, `crate::texevents::handle_shape`), and
-/// their upload is queued for the next submission's drain; the handle shows
-/// that texture from now on, and its level set never changes. The texture
-/// rests in the shader-read and copy-source states
-/// (`crate::texevents::Hosted::for_loaded`). Its range is noted for this
-/// thread's place ([`placed_pages`]). Never 0.
+/// Gives a loaded texture a handle at its place. Its full level set shows at
+/// once. Its bytes are detiled here, on the placing thread, into upload
+/// memory and the upload queued with the handle's entry for the next drain;
+/// with [`deferred_detile`] a worker detiles a snapshot instead and queues
+/// the upload for a later drain (the title's source pages may be given up
+/// at the end of the place, so the worker owns the snapshot; if it cannot
+/// be staged, detiling runs here). The texture rests in shader-read and
+/// copy-source states. Never returns 0.
 pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let _zone = larp_tracy::zone!("mips: a loaded texture handed out");
     add(LOADED_HANDED, 1);
@@ -1967,62 +2084,219 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            row_prefix,
+            unsent: None,
+            sent: false,
+            landing: None,
+        })),
     };
-    let mut ops = Vec::new();
-    match (&shape, &hosted) {
-        (Some(shape), Some(hosted)) if !bytes.is_empty() => {
-            let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
-            let layout = shape.layout();
-            let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-            let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-            if d.misplaced || missing > 0 {
-                premise(PLACE, || {
-                    format!(
-                        "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                         where the layout puts them (size {:#x}): not uploaded",
-                        l.size, layout.size
-                    )
-                });
+    let mut job = None;
+    let mut upload = None;
+    let has_bytes = !bytes.is_empty();
+    if let (Some(shape), Some(hosted)) = (&shape, &hosted)
+        && has_bytes
+    {
+        let loading = record.loaded.as_mut().expect("new loaded record");
+        record.shown = Some((0, shape.clone(), hosted.clone()));
+        let snapshot = if deferred_detile() { Snapshot::reserve(bytes) } else { None };
+        if let Some(snapshot) = snapshot {
+            let landing = Arc::new(Landing::default());
+            loading.landing = Some(landing.clone());
+            job = Some(LoadedDetile { texture, shape: shape.clone(), hosted: hosted.clone(), snapshot, landing });
+        } else {
+            if deferred_detile() {
+                add(FALLBACK, 1);
             }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                && let Some(loading) = record.loaded.as_mut()
-            {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
-            }
-            ops.extend(d.upload);
-            ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
-            record.shown = Some((0, shape.clone(), hosted.clone()));
+            (upload, loading.unsent) = loaded_detile(texture, shape, hosted, bytes);
+            loading.sent = upload.is_none();
         }
-        _ => premise(PLACE, || {
+    } else {
+        premise(PLACE, || {
             format!(
                 "the layout library knows no console layout of loaded texture {texture:#x}'s description, or it has \
                  no bytes: it is not uploaded"
             )
-        }),
+        });
     }
     let handle = with_mips(|m| {
         let handle = insert(m, record);
-        if handle == HANDLE {
-            return handle;
-        }
-        // The entry and the ops under the queue's lock, as at a change's
-        // completion: a drain takes both or neither.
-        if let (Some(shape), Some(hosted)) = (&shape, &hosted)
-            && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
+        if handle != HANDLE
+            && has_bytes
+            && let (Some(shape), Some(hosted)) = (shape, hosted)
         {
-            *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-            crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            if job.is_some() {
+                crate::texevents::handle_shows(handle, key, 0, shape, hosted);
+            } else {
+                // The entry and the inline detile's ops publish together.
+                let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+                crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
+                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
+            }
         }
         handle
     });
     if handle != HANDLE {
+        if let Some(job) = job {
+            match send_loaded_detile(handle, job) {
+                Ok(()) => add(DEFERRED, 1),
+                Err(job) => {
+                    add(FALLBACK, 1);
+                    run_loaded_detile(handle, job);
+                }
+            }
+        }
         NOTES.with(|n| n.borrow_mut().push((handle, l.memory, l.size as usize)));
     }
     handle
+}
+
+/// `LARP_DEFERRED_DETILE` (off; `1` or `on` turns it on): a loaded texture
+/// is detiled from a snapshot on a worker thread (vodka efcd2aed) instead
+/// of on the placing thread. Off here because the handle shows the texture
+/// at once while the worker queues its upload only when done, and no drain
+/// waits for that: a list sent meanwhile can sample the texture before its
+/// bytes are on the card (up published the entry and its upload together,
+/// "a drain takes both or neither").
+fn deferred_detile() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_DEFERRED_DETILE").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        });
+        tracing::info!(on, "mips: loaded textures detiled on a worker thread (LARP_DEFERRED_DETILE)");
+        on
+    })
+}
+
+/// Staged snapshots may use at most an eighth of the measured free RAM
+/// or commit headroom, whichever is lower, up to 256 MiB.
+const STAGED_MAX: u64 = 256 << 20;
+static STAGED: AtomicUsize = AtomicUsize::new(0);
+
+fn staged_cap() -> usize {
+    crate::host::available_physical_ram()
+        .into_iter()
+        .chain(crate::host::available_commit_headroom())
+        .min()
+        .map_or(0, |free| (free / 8).min(STAGED_MAX) as usize)
+}
+
+struct Snapshot(Vec<u8>);
+
+impl Snapshot {
+    fn reserve(bytes: &[u8]) -> Option<Self> {
+        let cap = staged_cap();
+        STAGED
+            .fetch_update(Relaxed, Relaxed, |used| used.checked_add(bytes.len()).filter(|&next| next <= cap))
+            .ok()?;
+        let mut snapshot = Vec::new();
+        if snapshot.try_reserve_exact(bytes.len()).is_err() {
+            STAGED.fetch_sub(bytes.len(), Relaxed);
+            return None;
+        }
+        snapshot.extend_from_slice(bytes);
+        Some(Self(snapshot))
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let len = self.0.len();
+        drop(std::mem::take(&mut self.0));
+        STAGED.fetch_sub(len, Relaxed);
+    }
+}
+
+struct LoadedDetile {
+    texture: usize,
+    shape: Arc<Shape>,
+    hosted: Arc<Hosted>,
+    snapshot: Snapshot,
+    landing: Arc<Landing>,
+}
+
+fn send_loaded_detile(handle: u64, job: LoadedDetile) -> Result<(), LoadedDetile> {
+    static WORKER: OnceLock<Option<mpsc::Sender<(u64, LoadedDetile)>>> = OnceLock::new();
+    let sender = WORKER.get_or_init(|| {
+        let (send, receive) = mpsc::channel();
+        match std::thread::Builder::new().name("larp-detile".into()).spawn(move || {
+            if std::panic::catch_unwind(crate::host::frame_thread).is_err() {
+                tracing::warn!("mips: detile worker frame-thread setup panicked");
+            }
+            for (handle, job) in receive {
+                run_loaded_detile(handle, job);
+            }
+        }) {
+            Ok(_) => Some(send),
+            Err(error) => {
+                tracing::warn!(%error, "mips: loaded texture detiling falls back to the placing thread");
+                None
+            }
+        }
+    });
+    match sender {
+        Some(sender) => sender.send((handle, job)).map_err(|mpsc::SendError((_, job))| job),
+        None => Err(job),
+    }
+}
+
+fn run_loaded_detile(handle: u64, job: LoadedDetile) {
+    let finished = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if with_mips(|m| record(m, handle).is_ok()) {
+            let (upload, unsent) = loaded_detile(job.texture, &job.shape, &job.hosted, &job.snapshot.0);
+            publish_loaded_detile(handle, &job.hosted, upload, unsent);
+        }
+    }));
+    if finished.is_err() {
+        tracing::warn!(handle, "mips: loaded texture detiling panicked");
+        publish_loaded_detile(handle, &job.hosted, None, None);
+    }
+    job.landing.finish();
+}
+
+fn publish_loaded_detile(handle: u64, hosted: &Arc<Hosted>, upload: Option<Op>, unsent: Option<Unsent>) {
+    with_mips(|m| {
+        if let Ok(r) = record(m, handle)
+            && let Some(loading) = r.loaded.as_mut()
+            && loading.landing.is_some()
+        {
+            // Without an upload, a woken level reader goes straight to the
+            // card, even if the drain has yet to send Shows.
+            loading.sent = upload.is_none();
+            loading.unsent = unsent;
+            loading.landing = None;
+            queue(upload.into_iter().chain([Op::Shows { handle, hosted: hosted.clone() }]));
+        }
+    });
+}
+
+fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes: &[u8]) -> (Option<Op>, Option<Unsent>) {
+    let layout = shape.layout();
+    let mips = layout.desc.mips;
+    let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+    let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+    let missing = ((mips * slices) as usize).saturating_sub(d.done.len());
+    if d.misplaced || missing > 0 {
+        premise(PLACE, || {
+            format!(
+                "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
+                 where the layout puts them (size {:#x}): not uploaded",
+                bytes.len(), layout.size
+            )
+        });
+    }
+    let unsent = if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
+        made_ahead(hosted);
+        Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() })
+    } else {
+        None
+    };
+    (d.upload, unsent)
 }
 
 /// Whether `handle` is a loaded handle that lives.
@@ -2268,9 +2542,9 @@ pub(crate) fn sent(handle: u64) {
 
 /// A reader's plain image of title level `level` of loaded handle
 /// `handle`'s texture: tight rows (of blocks), slices in order. From its
-/// upload memory while the drain has not sent its upload; else copied on
-/// the card into a read-back buffer by a list of the layer's own on the
-/// graphics queue, behind the upload, with a fence of its own, which this
+/// upload memory after any deferred detile finishes and while the drain
+/// has not sent its upload; else copied into a read-back buffer by the
+/// layer's own list on the graphics queue, behind the upload, which this
 /// thread waits for (`Host::read_now`). The texture is in its resting
 /// state, which a copy reads, as no list moves a texture with no object.
 /// None, with the premise said: not a live loaded handle, a texture with a
@@ -2280,8 +2554,9 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     enum Got {
         Image(CpuImage),
         Card(Arc<Hosted>, Plan),
+        Wait(Arc<Landing>),
     }
-    let got = with_mips(|m| {
+    let look = || with_mips(|m| {
         let r = match record(m, handle) {
             Ok(r) => r,
             Err(kind) => {
@@ -2304,6 +2579,9 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
             return None;
         };
+        if let Some(landing) = &l.landing {
+            return Some(Got::Wait(landing.clone()));
+        }
         let Some(plan) = plan(&shape, &hosted, level) else {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
             return None;
@@ -2333,10 +2611,17 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 None
             }
         }
-    })?;
-    let (hosted, plan) = match got {
-        Got::Image(image) => return Some(image),
-        Got::Card(hosted, plan) => (hosted, plan),
+    });
+    let (hosted, plan) = loop {
+        match look()? {
+            Got::Image(image) => return Some(image),
+            Got::Card(hosted, plan) => break (hosted, plan),
+            Got::Wait(landing) => {
+                let began = std::time::Instant::now();
+                landing.wait();
+                add(LANDING_US, began.elapsed().as_micros() as u64);
+            }
+        }
     };
     let began = std::time::Instant::now();
     let read = crate::host::host()
@@ -2678,7 +2963,18 @@ const NOT_INDEXED: usize = 40;
 const CHECK_COMPARED: usize = 41;
 const CHECK_DIFFERENT: usize = 42;
 const CHECK_UNCOMPARED: usize = 43;
-const COUNTS: usize = 44;
+const EARLY_MADE: usize = 44;
+const EARLY_NOT_MADE: usize = 45;
+const EARLY_ALREADY: usize = 46;
+const EARLY_UNHELD: usize = 47;
+const EARLY_HELD_BACK: usize = 48;
+const EARLY_FULL: usize = 49;
+const EARLY_NO_THREAD: usize = 50;
+const EARLY_PANICKED: usize = 51;
+const DEFERRED: usize = 52;
+const FALLBACK: usize = 53;
+const LANDING_US: usize = 54;
+const COUNTS: usize = 55;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -2732,11 +3028,15 @@ pub(crate) fn line(frames: f64) {
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
-                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled at the place {:.2} MB; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
+                "loaded handles per frame: handed out {:.2}, released {:.2} ({:.2} named by nothing when made); detiled {:.2} MB ({:.2} queued, {:.2} inline, {:.3} ms waiting); {:.2} MB staged; resource objects made at a handle {:.2}; level images from upload memory {:.2}, read back from the card {:.2} (waited {:.3} ms each); pages given up {:.3} MB (discarded {:.3}, reset {:.3}); texture bytes on shared pages {:.3} MB; textures outside the arena {:.2} ({:.3} MB); noted textures not taken (released, or outside the place's chunks) {:.2}",
                 c[LOADED_HANDED],
                 c[LOADED_RELEASED],
                 c[UNNAMED],
                 mb(LOADED_BYTES),
+                c[DEFERRED],
+                c[FALLBACK],
+                c[LANDING_US] / 1e3,
+                STAGED.load(Relaxed) as f64 / 1e6,
                 c[OBJECTS_MADE],
                 c[IMAGES_UPLOAD],
                 c[IMAGES_CARD],
@@ -2748,6 +3048,20 @@ pub(crate) fn line(frames: f64) {
                 c[OUTSIDE_ARENA],
                 mb(OUTSIDE_BYTES),
                 c[NOTES_UNUSED],
+            );
+        }
+        if (EARLY_MADE..=EARLY_PANICKED).any(|i| c[i] > 0.0) {
+            let (undrained, most) = crate::texevents::early_undrained();
+            tracing::debug!(
+                "mip handles' textures made early per frame: made {:.2}, no memory {:.2}, already {:.2}, unheld {:.2}; held back {:.2}, full {:.2}, no thread {:.2}, panics {:.2}; undrained {undrained}, most {most}",
+                c[EARLY_MADE],
+                c[EARLY_NOT_MADE],
+                c[EARLY_ALREADY],
+                c[EARLY_UNHELD],
+                c[EARLY_HELD_BACK],
+                c[EARLY_FULL],
+                c[EARLY_NO_THREAD],
+                c[EARLY_PANICKED],
             );
         }
         let (kept, kept_bytes, stored) = with_mips(|m| (m.store.kept.len(), m.store.kept_bytes, m.store.by_name.len()));
@@ -2805,5 +3119,59 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod deferred_tests {
+    use super::{Landing, STAGED, STAGED_MAX, Snapshot, staged_cap};
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    // The only test that touches `STAGED` (snapshots are reserved only with
+    // `LARP_DEFERRED_DETILE` on, never set in tests), so its counts hold.
+    #[test]
+    fn a_snapshot_counts_its_bytes_staged_until_dropped_and_is_refused_past_the_cap() {
+        assert!(staged_cap() >= 64, "this machine reports free RAM and commit headroom");
+        let before = STAGED.load(Relaxed);
+        let bytes: Vec<u8> = (0..64u8).collect();
+        let first = Snapshot::reserve(&bytes).expect("room for 64 bytes");
+        assert_eq!(first.0, bytes, "a copy of the bytes");
+        let second = Snapshot::reserve(&bytes[..10]).expect("room for 10 more");
+        assert_eq!(STAGED.load(Relaxed), before + 74);
+        drop(first);
+        assert_eq!(STAGED.load(Relaxed), before + 10);
+        drop(second);
+        assert_eq!(STAGED.load(Relaxed), before);
+
+        // Full: refused, and nothing counted.
+        let full = STAGED_MAX as usize;
+        STAGED.store(full, Relaxed);
+        assert!(Snapshot::reserve(&[1]).is_none());
+        assert_eq!(STAGED.load(Relaxed), full);
+        // No overflow at the top of the count either.
+        STAGED.store(usize::MAX, Relaxed);
+        assert!(Snapshot::reserve(&[1]).is_none());
+        assert_eq!(STAGED.load(Relaxed), usize::MAX);
+        STAGED.store(before, Relaxed);
+    }
+
+    #[test]
+    fn landing_wakes_its_waiters_and_later_waits_return() {
+        let landing = Arc::new(Landing::default());
+        let waiters: Vec<_> = (0..3)
+            .map(|_| {
+                let landing = landing.clone();
+                std::thread::spawn(move || landing.wait())
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(waiters.iter().all(|w| !w.is_finished()), "a waiter returned before the landing");
+        landing.finish();
+        for waiter in waiters {
+            waiter.join().expect("waiter");
+        }
+        // Landed: a wait returns at once.
+        landing.wait();
     }
 }

@@ -50,7 +50,22 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use smallvec::SmallVec;
+
 use crate::finals::{Class, Ended};
+
+// Avoid heap allocation for up to 16 placement chunks; larger batches spill.
+type PlacementChunks = SmallVec<[(usize, usize); 16]>;
+
+fn placement_chunks(chunks: &[(usize, usize)]) -> PlacementChunks {
+    let mut filtered = PlacementChunks::new();
+    for &(title, size) in chunks {
+        if title != 0 && size != 0 {
+            filtered.push((title, size));
+        }
+    }
+    filtered
+}
 
 /// The pager's windows, as the title's globals hold them at a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +147,7 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     note_windows(windows);
     #[cfg(feature = "diagnostics")]
     TOLD[0].fetch_add(1, Relaxed);
-    let chunks: Vec<(usize, usize)> = chunks.iter().copied().filter(|&(title, size)| title != 0 && size != 0).collect();
+    let chunks = placement_chunks(chunks);
     // In window A, where the title's memory is.
     let given = crate::mips::placed_pages(&chunks);
     crate::mips::placed_arena_textures(&chunks);
@@ -291,5 +306,32 @@ pub(crate) fn report(frames: f64) {
             ever(Class::Streamed, EVER_CHANGED),
             ever(Class::Streamed, EVER_UNREADABLE),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placement_chunks;
+
+    #[test]
+    fn placement_chunks_filter_zero_ranges_without_spilling() {
+        let mut input = vec![(0, 4096); 64];
+        input[5] = (1, 4096);
+        input[50] = (3, 8192);
+        let chunks = placement_chunks(&input);
+
+        assert_eq!(chunks.as_slice(), &[(1, 4096), (3, 8192)]);
+        assert!(!chunks.spilled());
+    }
+
+    #[test]
+    fn placement_chunks_spill_for_large_maps_without_losing_order() {
+        let input: Vec<_> = (1..=17).map(|title| (title, 4096)).collect();
+        let chunks = placement_chunks(&input);
+
+        assert!(chunks.spilled());
+        assert_eq!(chunks.len(), input.len());
+        assert_eq!(chunks.first(), Some(&(1, 4096)));
+        assert_eq!(chunks.last(), Some(&(17, 4096)));
     }
 }

@@ -627,6 +627,13 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    // Made and asked for before: nothing to note, start or wait for (the
+    // first ask, made or not, takes the path below and notes it).
+    if let Some(made) = p.made.get()
+        && p.asked.load(Ordering::Relaxed) != u64::MAX
+    {
+        return made.as_ref();
+    }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
@@ -642,6 +649,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if p.shaders.iter().any(|shader| shader.cull) {
+            // The title's culling chain: never dropped, whatever the wait
+            // budget or the quad variant rules below say ([`crate::cullfirst`]).
+            wait_for(p, frame);
+            return p.made.get()?.as_ref();
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -2667,6 +2680,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Default::default(),
             builder_spilled: OnceLock::new(),
             translated: OnceLock::new(),
