@@ -1566,6 +1566,46 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
+/// A view slot's record decoded from its 32 bytes read once
+/// ([`record_words`]): a record [`staged_record`] would give, or a constant
+/// buffer view named whole ([`constant_words`]). A table build reads each
+/// entry's record once and decodes it here, rather than reading the slot
+/// again for each question (`crate::draw`'s `stand` and `list_entry`).
+#[derive(Clone, Copy)]
+pub(crate) enum DecodedRecord {
+    Staged(Record),
+    Constant(u64, u32),
+}
+
+/// The 32 bytes of the view slot at `handle`, never parts of two writes
+/// ([`read_record`]), as the four words a table's list keeps by entry.
+pub(crate) fn record_words(handle: u64) -> [u64; 4] {
+    let words = read_record::<8>(handle);
+    std::array::from_fn(|k| u64::from(words[2 * k]) | u64::from(words[2 * k + 1]) << 32)
+}
+
+/// The record `words` ([`record_words`]) hold, decoded with no read of the
+/// slot: none for no record of ours (the tag is not [`VIEW_TAG`]).
+pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
+    let [tag, i, generation, a, b, c, d, e]: [u32; 8] = std::array::from_fn(|k| (words[k / 2] >> (32 * (k % 2))) as u32);
+    if tag != VIEW_TAG {
+        return None;
+    }
+    if generation >> KIND_SHIFT == CONSTANT {
+        let View::Constant(address, size) = constant_of(i, generation) else {
+            unreachable!("constant_of makes constant views")
+        };
+        return Some(DecodedRecord::Constant(address, size));
+    }
+    Some(DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] }))
+}
+
+/// The view a record that is no constant view names (as [`view`] gives it
+/// for the slot that holds the record), with no read of the slot.
+pub(crate) fn view_of_record(r: &Record) -> Option<View> {
+    view_at(r.i, r.generation)
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
@@ -1932,6 +1972,45 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+
+    /// A record's 32 bytes as `record_words` gives them (little-endian
+    /// pairs of words).
+    fn as_words(words: [u32; 8]) -> [u64; 4] {
+        std::array::from_fn(|k| u64::from(words[2 * k]) | u64::from(words[2 * k + 1]) << 32)
+    }
+
+    #[test]
+    fn records_decode_from_their_words_as_from_their_slot() {
+        use super::{CONSTANT_ADDRESS_BITS, DecodedRecord, KIND_SHIFT, VIEW_TAG, constant_words};
+        // A constant view named whole: its address and size back, small and
+        // in units of 256 bytes.
+        for (address, size) in [(0x1234_5678_9a00u64, 256u32), ((1 << CONSTANT_ADDRESS_BITS) - 256, 64 << 10)] {
+            let [i, generation] = constant_words(address, size).expect("fits a record");
+            let words = as_words([VIEW_TAG, i, generation, 0, 0, 0, 0, 0]);
+            match super::record_from_words(words) {
+                Some(DecodedRecord::Constant(a, s)) => assert_eq!((a, s), (address, size)),
+                _ => panic!("a constant record decodes as a constant view"),
+            }
+        }
+        // A table entry's record: index, generation and the carried words.
+        let words = as_words([VIEW_TAG, 7, 3, 10, 11, 12, 13, 14]);
+        match super::record_from_words(words) {
+            Some(DecodedRecord::Staged(r)) => {
+                assert_eq!((r.i, r.generation, r.carried), (7, 3, [10, 11, 12, 13, 14]));
+            }
+            _ => panic!("an entry's record decodes as staged"),
+        }
+        // A placed view's record is staged too (only constants are not).
+        let placed = 2 << KIND_SHIFT | 5;
+        assert!(matches!(
+            super::record_from_words(as_words([VIEW_TAG, 1, placed, 0, 0, 0, 0, 0])),
+            Some(DecodedRecord::Staged(r)) if r.generation == placed
+        ));
+        // No record of ours: the slot never written, or the title's free
+        // list link over the tag.
+        assert!(super::record_from_words([0; 4]).is_none());
+        assert!(super::record_from_words(as_words([0xdead_beef, 7, 3, 0, 0, 0, 0, 0])).is_none());
+    }
 
     #[test]
     fn fill_line_is_due_once_per_interval() {
