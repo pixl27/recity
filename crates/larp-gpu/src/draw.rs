@@ -5453,7 +5453,25 @@ impl State {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                 continue;
             };
-            if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
+            let Some(heap) = self.heap_of(table).filter(|h| h.samplers()) else {
+                continue;
+            };
+            // A slot that holds the record's sampler already: nothing to
+            // make (`HostHeap::sampler_shows`), and a sampler has nothing
+            // to make readable. (Diagnostics builds take every entry
+            // through `table_entry`, for its notes.)
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                if let (Some(host), Some(index)) = (heap.host(), heap.index(handle))
+                    && host.sampler_shows(index, handle)
+                {
+                    continue;
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            let _ = heap;
+            if !self.past_host(u, compute) {
                 self.table_entry(list, u, compute);
             }
         }

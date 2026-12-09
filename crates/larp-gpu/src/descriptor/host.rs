@@ -85,6 +85,11 @@ pub(crate) struct HostHeap {
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
+    /// Sampler heaps: by title slot, the key of `made` once the sampler of
+    /// that record is in the host slot, published after its making, and 0
+    /// from before any making that may change the slot
+    /// ([`HostHeap::sampler_shows`]). Empty for view heaps.
+    sampler_made: Box<[std::sync::atomic::AtomicU64]>,
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -540,6 +545,9 @@ impl HostHeap {
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
             stripes,
             made: (0..count as usize)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect(),
+            sampler_made: (0..if sampler { count as usize } else { 0 })
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
             null_kind: (0..count as usize)
@@ -1249,6 +1257,7 @@ impl HostHeap {
         let Some(slot) = self.made.get(index as usize) else {
             return;
         };
+        self.sampler_unmade(index);
         let key = slot.swap(0, std::sync::atomic::Ordering::Relaxed);
         if key == 0 {
             return;
@@ -1424,6 +1433,7 @@ impl HostHeap {
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
+            self.sampler_unmade(index);
             self.null_sampler(index);
         } else {
             null_view(self.cpu(index));
@@ -1804,6 +1814,7 @@ impl HostHeap {
                         });
                     }
                 }
+                self.sampler_unmade(index);
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
@@ -1846,6 +1857,7 @@ impl HostHeap {
                         // texture now; the making that ends the hold makes
                         // it ([`REMADE_AWAY`]).
                         if again && prev_made == key {
+                            self.sampler_unmade(index);
                             self.made[index as usize].store(REMADE_AWAY, std::sync::atomic::Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             super::RECORDS[super::REMADE_KEPT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1906,6 +1918,7 @@ impl HostHeap {
                 }
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
+            self.sampler_unmade(index);
             self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
@@ -1941,6 +1954,7 @@ impl HostHeap {
                     // the same words, makes it. (Or the texture could not
                     // be shown.) It shows nothing of the registry.
                     (None, _) => {
+                        self.sampler_unmade(index);
                         self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
                         crate::texevents::unshown(handle);
                     }
@@ -1988,8 +2002,50 @@ impl HostHeap {
             if !skip_keep_none {
                 self.keep(index, kept.flatten());
             }
+            // The sampler made: shown to binds that skip the lock from here
+            // (Release: with their Acquire, a bind that finds the key finds
+            // the slot's descriptor written).
+            if let Some(slot) = self.sampler_made.get(index as usize)
+                && matches!(view, View::Sampler(_) | View::ConsoleSampler(_))
+            {
+                let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+                slot.store(made, std::sync::atomic::Ordering::Release);
+            }
         }
         Some(view)
+    }
+
+    /// Whether sampler slot `index` holds the sampler of the record at
+    /// `handle` already, so that [`HostHeap::mirror`] for a draw would
+    /// change nothing (it finds `made` equal to the record's key and
+    /// returns): told without the stripe's lock or the views' table.
+    ///
+    /// Memory order: `sampler_made` is written under the stripe's lock
+    /// only, set to 0 (Relaxed) before any write of `made` or of the slot's
+    /// descriptor, and set to the slot's `made` key (Release) after its
+    /// sampler is made; the load here is Acquire. So a key found equal is
+    /// `made`'s, and the descriptor written for it happened before this
+    /// bind records the draw. A making that runs at the same time is the
+    /// race a bind under the lock has too (it would find the key before or
+    /// after the making); a sampler's entry in the views' table is never
+    /// freed, so the key still names the same sampler. False for a view
+    /// heap or a slot past the title's. (Not asked in diagnostics builds,
+    /// whose binds take every sampler entry under the lock for their notes.)
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn sampler_shows(&self, index: u32, handle: u64) -> bool {
+        let Some(slot) = self.sampler_made.get(index as usize) else {
+            return false;
+        };
+        let [tag, i, generation] = super::read_record::<3>(handle);
+        let key = u64::from(generation) << 32 | u64::from(i);
+        tag == VIEW_TAG && key != 0 && slot.load(std::sync::atomic::Ordering::Acquire) == key
+    }
+
+    /// Sampler slot `index` may change from here ([`HostHeap::sampler_shows`]).
+    fn sampler_unmade(&self, index: u32) {
+        if let Some(slot) = self.sampler_made.get(index as usize) {
+            slot.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
