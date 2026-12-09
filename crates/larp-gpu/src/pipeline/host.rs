@@ -585,6 +585,12 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// For a compute pipeline whose program takes the number of its first
+    /// thread group (`larp_shader::emit::USER_GROUP_BASE`): the root
+    /// parameter of its user data and the dword in it, found once here
+    /// rather than at every dispatch. Not part of the pipeline's
+    /// description.
+    pub(crate) group_base: Option<(u32, u32)>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -884,6 +890,12 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let group_base = bound.first().and_then(|stage| {
+                let (param, _) = stage.user_data?;
+                let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+                let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+                Some((param, word.index))
+            });
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -899,6 +911,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                group_base,
             });
         }
         let Some(g) = g else {
@@ -956,6 +969,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                group_base: None,
             });
         }
 
@@ -1082,6 +1096,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            group_base: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
