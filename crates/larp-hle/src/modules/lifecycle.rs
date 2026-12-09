@@ -282,6 +282,11 @@ fn hook(hwnd: HWND) {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(hwnd as usize, replaced);
         }
+        // Without a class cursor, Windows keeps the last one (e.g. the launch wait cursor).
+        if wm::GetClassLongPtrW(hwnd, wm::GCLP_HCURSOR) == 0 {
+            let arrow = wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW);
+            wm::SetClassLongPtrW(hwnd, wm::GCLP_HCURSOR, arrow as isize);
+        }
     }
     super::theme::apply(hwnd);
     detach_ime(hwnd);
@@ -342,8 +347,9 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
-    if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+    let handled = super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam);
+    if let Some(result) = mouse_message_result(message, handled) {
+        return result;
     }
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
@@ -372,6 +378,10 @@ static ENDING: AtomicBool = AtomicBool::new(false);
 /// Whether final shutdown has started, including the title's suspend callbacks.
 pub fn title_ending() -> bool {
     ENDING.load(Ordering::Acquire)
+}
+
+fn mouse_message_result(message: u32, handled: bool) -> Option<LRESULT> {
+    handled.then(|| LRESULT::from(message == wm::WM_SETCURSOR))
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -600,5 +610,105 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+
+    #[test]
+    fn handled_setcursor_returns_true() {
+        assert_eq!(mouse_message_result(wm::WM_SETCURSOR, true), Some(1));
+        assert_eq!(mouse_message_result(wm::WM_INPUT, true), Some(0));
+        assert_eq!(mouse_message_result(wm::WM_SETCURSOR, false), None);
+    }
+
+    extern "system" fn cursor_title_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == wm::WM_SETCURSOR && (lparam >> 16) as u16 == wm::WM_LBUTTONDOWN as u16 {
+            // SAFETY: setting a shared system cursor.
+            unsafe { wm::SetCursor(system_cursor(wm::IDC_CROSS)) };
+            return 1;
+        }
+        // SAFETY: forwarding unhandled messages to the ANSI default procedure.
+        unsafe { wm::DefWindowProcA(hwnd, message, wparam, lparam) }
+    }
+
+    fn system_cursor(id: PCWSTR) -> wm::HCURSOR {
+        // SAFETY: loading a shared system cursor.
+        let cursor = unsafe { wm::LoadCursorW(std::ptr::null_mut(), id) };
+        assert!(!cursor.is_null());
+        cursor
+    }
+
+    /// Sends `WM_SETCURSOR` while the wait cursor is shown and returns the cursor it leaves.
+    fn cursor_after(hwnd: HWND, hit: u32, mouse_message: u32) -> wm::HCURSOR {
+        let lparam = ((mouse_message as LPARAM) << 16) | hit as LPARAM;
+        let wait = system_cursor(wm::IDC_WAIT);
+        // SAFETY: a live test window on this thread; the previous cursor is put back.
+        unsafe {
+            let previous = wm::SetCursor(wait);
+            wm::SendMessageW(hwnd, wm::WM_SETCURSOR, hwnd as WPARAM, lparam);
+            wm::SetCursor(previous)
+        }
+    }
+
+    fn create_hooked_window(class: &CString, cursor: wm::HCURSOR) -> HWND {
+        // SAFETY: registering a temporary ANSI window class for this test process.
+        let instance = unsafe { GetModuleHandleA(std::ptr::null()) };
+        let wc = wm::WNDCLASSA {
+            lpfnWndProc: Some(cursor_title_proc),
+            hInstance: instance,
+            hCursor: cursor,
+            lpszClassName: class.as_ptr().cast(),
+            ..Default::default()
+        };
+        assert_ne!(unsafe { wm::RegisterClassA(&wc) }, 0);
+        let hwnd = CreateWindowExA(
+            0,
+            class.as_ptr().cast(),
+            std::ptr::null(),
+            wm::WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            64,
+            64,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            instance,
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        hwnd
+    }
+
+    #[test]
+    fn hooked_window_without_class_cursor_shows_the_arrow() {
+        let (arrow, cross, hand, resize) = (
+            system_cursor(wm::IDC_ARROW),
+            system_cursor(wm::IDC_CROSS),
+            system_cursor(wm::IDC_HAND),
+            system_cursor(wm::IDC_SIZEWE),
+        );
+        let pid = std::process::id();
+        let bare_class = CString::new(format!("larp_cursor_bare_{pid}")).unwrap();
+        let styled_class = CString::new(format!("larp_cursor_styled_{pid}")).unwrap();
+        let bare = create_hooked_window(&bare_class, std::ptr::null_mut());
+        let styled = create_hooked_window(&styled_class, hand);
+
+        assert_eq!(cursor_after(bare, wm::HTCLIENT, wm::WM_MOUSEMOVE), arrow);
+        // The title's own cursor, the frame cursors and its class cursor are kept.
+        assert_eq!(cursor_after(bare, wm::HTCLIENT, wm::WM_LBUTTONDOWN), cross);
+        assert_eq!(cursor_after(bare, wm::HTLEFT, wm::WM_MOUSEMOVE), resize);
+        assert_eq!(cursor_after(styled, wm::HTCLIENT, wm::WM_MOUSEMOVE), hand);
+
+        // SAFETY: destroying our windows, then their test classes.
+        unsafe {
+            let instance = GetModuleHandleA(std::ptr::null());
+            for (hwnd, class) in [(bare, &bare_class), (styled, &styled_class)] {
+                assert_ne!(wm::DestroyWindow(hwnd), 0);
+                wm::UnregisterClassA(class.as_ptr().cast(), instance);
+            }
+        }
     }
 }
