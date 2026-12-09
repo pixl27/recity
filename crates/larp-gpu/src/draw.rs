@@ -943,8 +943,10 @@ const _: () = assert!(crate::tablefill::INDEX <= TableSlot::MAX as u32);
 ///
 /// What undoes that work is an event of the host list, told by the counts
 /// the state keeps: the list's bits of buffer views or of texture views
-/// emptied ([`Seen`]), after which the work of the entries that lasts
-/// until then ([`Lasts::Counts`]) is owed again; a write lock on a buffer
+/// emptied ([`Seen`]), after which the work of the entries of that kind
+/// that lasts until then ([`Lasts::Buffers`], [`Lasts::Textures`]) is owed
+/// again (and not that of the other kind: [`Built::lasts_mask`],
+/// [`Counts::dirty_mask`]); a write lock on a buffer
 /// object opened, after which the work of the entries of buffer objects'
 /// copies is ([`Lasts::Opening`]); and a staged view's slot that may have
 /// moved (`stage::moved`), after which the entries are taken again by the
@@ -991,6 +993,12 @@ struct Built {
     /// How many of `entries` are [`OWED`], and which, a bit by the entry's
     /// slot of the table.
     owed: u32,
+    /// The [`Lasts`] its entries have, a bit by `Lasts as u8` ([`Built::owe`];
+    /// an entry's work done sets its bit too): a count that moved owes no
+    /// entry again unless a bit it undoes is set ([`Counts::dirty_mask`]).
+    /// It may hold more bits than the entries have (an entry's [`Lasts`]
+    /// changed by a work done), never fewer.
+    lasts_mask: u8,
     owing: Vec<u64>,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
@@ -1034,6 +1042,18 @@ struct Counts {
     buffers: u64,
     textures: u64,
     objects: u64,
+}
+
+impl Counts {
+    /// The [`Lasts`] whose work a move from these counts to `now` undoes, a
+    /// bit by `Lasts as u8` (as [`Built::lasts_mask`]): the buffer views'
+    /// bits emptied undo [`Lasts::Buffers`], the texture views'
+    /// [`Lasts::Textures`], a write lock opened [`Lasts::Opening`].
+    fn dirty_mask(self, now: Self) -> u8 {
+        (u8::from(self.buffers != now.buffers) << (Lasts::Buffers as u8))
+            | (u8::from(self.textures != now.textures) << (Lasts::Textures as u8))
+            | (u8::from(self.objects != now.objects) << (Lasts::Opening as u8))
+    }
 }
 
 /// The entries of a table a stage reads: those it names (`TablePlan::named`,
@@ -1086,6 +1106,7 @@ impl Built {
         self.made = false;
         self.prior = false;
         self.owed = 0;
+        self.lasts_mask = 0;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1130,17 +1151,27 @@ const LASTS_SHIFT: u32 = 27;
 
 /// How long the work of making an entry's memory readable stands in its
 /// list ([`Built`], [`Seen`]): until the list's bits of the view's kind are
-/// emptied (a mirrored copy, a texture); until a write
+/// emptied (`Buffers`: a mirrored copy, a view of nothing, the list's
+/// refreshes emptied; `Textures`: a texture, a texture of the list gone to
+/// a use that writes it); until a write
 /// lock on a buffer object opens (a buffer object's copy, whose read under
 /// an open lock the list must note, `crate::bufobj::opened`); while the
 /// list stands (a copy whose card buffer is the layer's, held by the list;
 /// a constant view's place; the null slot).
-#[derive(Clone, Copy, PartialEq, Eq)]
+///
+/// (A texture's work, `HostList::uses` for a read, changes nothing until
+/// the texture's use class does, and every read is one class: so only a
+/// write between, which moves `HostList::texture_writes`, undoes it. A
+/// buffer view's is undone by its refreshes emptied, `refresh_key`, which
+/// a texture's write does not touch. Either undoes only its own kind's
+/// bits in [`Seen`]; a list reset or another live state empties both.)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 enum Lasts {
-    Counts = 0,
+    Buffers = 0,
     Opening = 1,
     List = 2,
+    Textures = 3,
 }
 
 impl Lasts {
@@ -1148,7 +1179,8 @@ impl Lasts {
         match entry >> LASTS_SHIFT & 3 {
             1 => Lasts::Opening,
             2 => Lasts::List,
-            _ => Lasts::Counts,
+            3 => Lasts::Textures,
+            _ => Lasts::Buffers,
         }
     }
 }
@@ -1268,7 +1300,9 @@ enum Steady {
 impl Steady {
     fn lasts(self) -> Lasts {
         match self {
-            Steady::Read | Steady::Any | Steady::Texture => Lasts::Counts,
+            // (A view of nothing has no work to undo: it lasts as a read.)
+            Steady::Read | Steady::Any => Lasts::Buffers,
+            Steady::Texture => Lasts::Textures,
             Steady::Held { .. } => Lasts::List,
             Steady::Object => Lasts::Opening,
         }
@@ -1319,13 +1353,13 @@ impl Seen {
                 self.textures_now(list);
                 self.texture.test(n)
             })
-            .then_some(Lasts::Counts)
+            .then_some(Lasts::Textures)
         } else if kind == ResourceType::Uav {
             if self.owned_write.test(n) {
                 return Some(Lasts::List);
             }
             self.refreshes_now(list);
-            self.write.test(n).then_some(Lasts::Counts)
+            self.write.test(n).then_some(Lasts::Buffers)
         } else {
             if self.owned_read.test(n) {
                 return Some(Lasts::List);
@@ -1334,7 +1368,7 @@ impl Seen {
                 return Some(Lasts::Opening);
             }
             self.refreshes_now(list);
-            self.read.test(n).then_some(Lasts::Counts)
+            self.read.test(n).then_some(Lasts::Buffers)
         }
     }
 
@@ -5856,7 +5890,8 @@ impl State {
             }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
-            let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
+            let buffers_emptied = built.counts.buffers != now.buffers;
+            let textures_emptied = built.counts.textures != now.textures;
             let opened = built.counts.objects != now.objects;
             // Whether a word is another than the list before had there (the
             // draws recorded before read that list where it lies).
@@ -5893,7 +5928,8 @@ impl State {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title, host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
                         built.entries[i] = match Lasts::of(old) {
-                            Lasts::Counts if emptied => old | OWED,
+                            Lasts::Buffers if buffers_emptied => old | OWED,
+                            Lasts::Textures if textures_emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
@@ -6002,22 +6038,29 @@ impl State {
         if built.counts != now {
             // What lasted until a count that moved is owed again: bits
             // emptied, a write lock on a buffer object opened.
-            let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
+            let buffers_emptied = built.counts.buffers != now.buffers;
+            let textures_emptied = built.counts.textures != now.textures;
             let opened = built.counts.objects != now.objects;
-            if emptied {
+            if buffers_emptied || textures_emptied {
                 tablefill::add(N::Emptied, 1);
             }
             if opened {
                 tablefill::add(N::Opened, 1);
             }
-            for e in &mut built.entries {
-                match Lasts::of(*e) {
-                    Lasts::Counts if emptied => *e |= OWED,
-                    Lasts::Opening if opened => *e |= OWED,
-                    _ => {}
+            // (Only a count that undoes some entry's work walks the
+            // entries: `lasts_mask` holds every entry's [`Lasts`]. With none
+            // changed, `owed` and `owing` stand as they are.)
+            if built.lasts_mask & built.counts.dirty_mask(now) != 0 {
+                for e in &mut built.entries {
+                    match Lasts::of(*e) {
+                        Lasts::Buffers if buffers_emptied => *e |= OWED,
+                        Lasts::Textures if textures_emptied => *e |= OWED,
+                        Lasts::Opening if opened => *e |= OWED,
+                        _ => {}
+                    }
                 }
+                built.owe();
             }
-            built.owe();
             built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
@@ -6038,6 +6081,7 @@ impl State {
             worked += 1;
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                built.lasts_mask |= 1 << (lasts as u8);
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
             }
@@ -6334,7 +6378,7 @@ impl State {
                 count_view(Sight::Repeat);
                 count(staged_kind);
                 as_constants();
-                let lasts = ready.unwrap_or(Lasts::Counts);
+                let lasts = ready.unwrap_or(if q.texture { Lasts::Textures } else { Lasts::Buffers });
                 return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
             }
         }
@@ -6399,7 +6443,7 @@ impl State {
                     }
                     count(staged_kind);
                     as_constants();
-                    let lasts = ready.unwrap_or(Lasts::Counts);
+                    let lasts = ready.unwrap_or(if texture { Lasts::Textures } else { Lasts::Buffers });
                     return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
@@ -7575,18 +7619,22 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
-    /// Sets `owed` and `owing` by the entries that are [`OWED`].
+    /// Sets `owed` and `owing` by the entries that are [`OWED`], and
+    /// `lasts_mask` by every entry's [`Lasts`].
     fn owe(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+        let mut mask = 0u8;
         for &e in &self.entries {
+            mask |= 1 << (Lasts::of(e) as u8);
             if e & OWED != 0 {
                 let k = (e & crate::tablefill::INDEX) as usize;
                 self.owing[k / 64] |= 1 << (k % 64);
                 self.owed += 1;
             }
         }
+        self.lasts_mask = mask;
     }
 
     /// Whether the entry at slot `k` of the table is owed.
@@ -7598,7 +7646,7 @@ impl Built {
 /// How long the work of `readable`'s answer stands; with none, it is owed
 /// at every read.
 fn lasts_of(steady: Option<Steady>) -> Lasts {
-    steady.map_or(Lasts::Counts, Steady::lasts)
+    steady.map_or(Lasts::Buffers, Steady::lasts)
 }
 
 /// What a depth view does with its texture: `DEPTH_READ` if the view
@@ -8228,6 +8276,58 @@ mod tests {
         let mut slots = SingleSlots { heap: 4, remaining: 14..16 };
         assert_eq!(slots.take(5), None);
         assert_eq!(slots.take(4), None);
+    }
+
+    /// A list's entries owed again only by a count of their own kind:
+    /// buffer views' bits emptied undo [`Lasts::Buffers`], texture views'
+    /// [`Lasts::Textures`], a write lock opened [`Lasts::Opening`], and
+    /// nothing undoes [`Lasts::List`].
+    #[test]
+    fn lasts_mask_and_dirty_mask_separate_buffers_textures_and_openings() {
+        // Each kind round-trips through an entry's two bits.
+        for lasts in [Lasts::Buffers, Lasts::Opening, Lasts::List, Lasts::Textures] {
+            assert_eq!(Lasts::of(7 | OWED | (lasts as u32) << LASTS_SHIFT), lasts);
+        }
+        assert_eq!(Steady::Texture.lasts(), Lasts::Textures);
+        assert_eq!(Steady::Read.lasts(), Lasts::Buffers);
+        assert_eq!(Steady::Any.lasts(), Lasts::Buffers);
+        assert_eq!(Steady::Object.lasts(), Lasts::Opening);
+        assert_eq!(Steady::Held { writes: true }.lasts(), Lasts::List);
+        assert_eq!(lasts_of(None), Lasts::Buffers);
+
+        let mut built = Built::default();
+        built.words.resize(4, 0);
+        built.entries = vec![
+            (Lasts::Buffers as u32) << LASTS_SHIFT,
+            1 | (Lasts::List as u32) << LASTS_SHIFT,
+            2 | OWED | (Lasts::Opening as u32) << LASTS_SHIFT,
+        ];
+        built.owe();
+        assert_eq!(built.owed, 1);
+        assert!(built.owes(2) && !built.owes(0) && !built.owes(1));
+        // Bits 0 (buffers), 2 (list) and 1 (opening); not 3 (textures).
+        assert_eq!(built.lasts_mask, 0b0111);
+
+        let base = Counts { moved: 1, buffers: 10, textures: 20, objects: 30 };
+        let textures_only = Counts { textures: 21, ..base };
+        let buffers_only = Counts { buffers: 11, ..base };
+        let opened_only = Counts { objects: 31, ..base };
+        assert_eq!(base.dirty_mask(base), 0);
+        assert_eq!(base.dirty_mask(textures_only), 0b1000);
+        assert_eq!(base.dirty_mask(buffers_only), 0b0001);
+        assert_eq!(base.dirty_mask(opened_only), 0b0010);
+        // No texture entry: a texture view's write undoes nothing here.
+        assert_eq!(built.lasts_mask & base.dirty_mask(textures_only), 0);
+        assert_ne!(built.lasts_mask & base.dirty_mask(buffers_only), 0);
+        assert_ne!(built.lasts_mask & base.dirty_mask(opened_only), 0);
+
+        // A texture entry's work done adds its kind; `reuse` forgets all.
+        built.entries.push(3 | (Lasts::Textures as u32) << LASTS_SHIFT);
+        built.owe();
+        assert_eq!(built.lasts_mask, 0b1111);
+        assert_ne!(built.lasts_mask & base.dirty_mask(textures_only), 0);
+        built.reuse();
+        assert_eq!((built.lasts_mask, built.owed), (0, 0));
     }
 
     /// Valid draws keep the exact products the unchecked code computed:
