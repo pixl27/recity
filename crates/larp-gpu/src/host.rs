@@ -16466,6 +16466,7 @@ impl Meter {
         crate::hostmem::second();
         crate::drivercache::second();
         objects_line();
+        crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();

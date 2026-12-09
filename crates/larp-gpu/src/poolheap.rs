@@ -406,6 +406,14 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             return Err(Why::NoHeap);
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
+        // The pool's members are the title's render targets and depth
+        // buffers; with a host copy each they are committed and tagged by
+        // `crate::resource` (`residency::for_texture_flags`), placed here
+        // they take their heap's priority, which is the system's default
+        // unless asked for (`residency::alias_pool`).
+        if crate::residency::alias_pool() {
+            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+        }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         if let Ok(dev1) = host.device.cast::<ID3D12Device1>()
             && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
