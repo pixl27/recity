@@ -11,23 +11,24 @@
 //! FidelityFX (7). Off
 //! by default, as on the console.
 //!
-//! # The pass ([`record`])
+//! # The pass ([`prepare`], [`record`])
 //!
 //! NVIDIA's sources (Image Scaling SDK 1.0.3, MIT: `nis/LICENSE.txt`),
 //! unchanged, `NVSharpen` with the options NVIDIA's `NISOptimizer` gives
 //! sharpening alone on its own cards (DLSS runs on no other), compiled by
 //! `D3DCompile` at the first pass (`crate::host::compile`, cs_5_1; NIS's
 //! HLSL 5 path takes both compilers it may be, Microsoft's and Wine's
-//! vkd3d-shader). NIS reads one texture and writes another; DLSS wrote the
-//! title's output, so the output's first subresource is copied into a
-//! texture of ours (made for its size and format, again when they change)
-//! and NIS writes from that back into the output. The output stands in the
-//! unordered access layout the title hands it in (`crate::dlss` `output`):
-//! it is taken to the copy's layout and back around the copy, and NIS
-//! writes it there. Our texture rests in the common layout, which holds
-//! the shader's read, and is taken to the copy's layout and back around
-//! the copy; those barriers order the copy after the previous pass's read
-//! and before this one's. Root
+//! vkd3d-shader). NIS reads one texture and writes another: where a
+//! strength is asked, DLSS writes a texture of ours (made for the output's
+//! size and format, again when they change, with unordered access) in the
+//! place of the title's output, and NIS writes from it into the output, with
+//! no copy of the picture (vodka 94e8ede5). Our texture rests in the
+//! unordered access layout DLSS writes it in; around NIS's read it is taken
+//! to the shader resource layout and back, which orders the read after
+//! DLSS's write and the next frame's write after the read. The output stands
+//! in the unordered access layout the title hands it in (`crate::dlss`
+//! `output`), and NIS writes it there. Once [`prepare`] has named our
+//! texture, [`record`] cannot fail: the output is always written. Root
 //! signature, pipeline and the shader-visible heap of the two views are
 //! ours; the title's next draw or dispatch sets its own again
 //! (`crate::draw::State::after_foreign`, as after NGX).
@@ -55,7 +56,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
-use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
+use crate::barriers::{ACCESS_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
 
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
@@ -90,12 +91,12 @@ const FIRST: [u32; 6] = [0; 6];
 
 /// Why the pass was given up for the run.
 static GIVEN_UP: OnceLock<String> = OnceLock::new();
-/// The frame of the last DLSS evaluation ([`record`]; 0: none yet) and
+/// The frame of the last DLSS evaluation ([`prepare`]; 0: none yet) and
 /// whether it was HDR.
 static LAST_DLSS: AtomicU64 = AtomicU64::new(0);
 static HDR: AtomicBool = AtomicBool::new(false);
-/// Passes recorded since the last report; copies of the output made since
-/// the start.
+/// Passes recorded since the last report; textures of ours made since the
+/// start.
 static PASSES: AtomicU64 = AtomicU64::new(0);
 static MADE: AtomicU64 = AtomicU64::new(0);
 
@@ -196,7 +197,7 @@ fn source(hdr: bool) -> String {
 
 /// What the pass records with: the heap of its views, the root signature,
 /// a pipeline for each mode (SDR, linear HDR; made at its first pass, None
-/// if it could not be), and our texture.
+/// if it could not be), and our texture, which DLSS writes.
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -205,7 +206,7 @@ struct Pass {
     next: AtomicU32,
     root: ID3D12RootSignature,
     pipelines: [OnceLock<Option<ID3D12PipelineState>>; 2],
-    copy: Mutex<Option<ID3D12Resource>>,
+    target: Mutex<Option<ID3D12Resource>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -287,7 +288,7 @@ impl Pass {
                 next: AtomicU32::new(0),
                 root,
                 pipelines: [OnceLock::new(), OnceLock::new()],
-                copy: Mutex::new(None),
+                target: Mutex::new(None),
             })
         }
     }
@@ -317,10 +318,11 @@ impl Pass {
     }
 
     /// Our texture for an output of `desc`: the one there is if it has the
-    /// output's size and format, else a new one in the common layout.
-    fn copy(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
-        let mut copy = self.copy.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = copy.as_ref() {
+    /// output's size and format, else a new one with unordered access, in
+    /// that layout (where DLSS writes it).
+    fn target(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
+        let mut target = self.target.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = target.as_ref() {
             // SAFETY: a live resource.
             let d = unsafe { c.GetDesc() };
             if (d.Width, d.Height, d.Format) == (desc.Width, desc.Height, desc.Format) {
@@ -339,19 +341,19 @@ impl Pass {
             MipLevels: 1,
             Alignment: 0,
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            Flags: D3D12_RESOURCE_FLAG_NONE,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..*desc
         };
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let mut made: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a texture; the common state is the
-        // common layout.
+        // SAFETY: plain creation of a texture; the unordered access state is
+        // the unordered access layout.
         let result = unsafe {
             device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 &made_desc,
-                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 None,
                 &mut made,
             )
@@ -359,7 +361,10 @@ impl Pass {
         let made = match (result, made) {
             (Ok(()), Some(t)) => t,
             (result, _) => {
-                give_up(format!("a copy of the output ({}x{}, format {}: {result:?})", desc.Width, desc.Height, desc.Format.0));
+                give_up(format!(
+                    "a texture for DLSS's picture ({}x{}, format {}: {result:?})",
+                    desc.Width, desc.Height, desc.Format.0
+                ));
                 return None;
             }
         };
@@ -371,9 +376,9 @@ impl Pass {
             format = desc.Format.0,
             mode = if hdr { "linear HDR" } else { "SDR" },
             strength = strength(),
-            "sharpening: NVIDIA Image Scaling on DLSS's picture; a copy of the output made for its size and format"
+            "sharpening: NVIDIA Image Scaling on DLSS's picture; a texture for DLSS to write made for its size and format"
         );
-        *copy = Some(made.clone());
+        *target = Some(made.clone());
         Some(made)
     }
 }
@@ -392,27 +397,57 @@ fn usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
         && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
 }
 
-/// A DLSS evaluation was recorded into `list` (`crate::dlss` `dispatch`),
+/// What [`prepare`] readied for a DLSS evaluation: our texture, which DLSS
+/// writes in the place of the title's output, and all [`record`] needs, so
+/// that nothing can stop it once DLSS has written there.
+pub(crate) struct Prepared {
+    target: ID3D12Resource,
+    output: ID3D12Resource,
+    desc: D3D12_RESOURCE_DESC,
+    strength: f32,
+    hdr: bool,
+    device: ID3D12Device,
+    pass: &'static Pass,
+    pipeline: &'static ID3D12PipelineState,
+}
+
+impl Prepared {
+    /// The texture DLSS writes ("Output"), in the unordered access layout.
+    pub(crate) fn target(&self) -> &ID3D12Resource {
+        &self.target
+    }
+}
+
+/// A DLSS evaluation is about to be recorded (`crate::dlss` `dispatch`),
 /// writing `output` (the host texture of the title's output) in linear HDR
-/// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, the
-/// pass is recorded behind it (module comment), and the title's state is
-/// set again by its next draw or dispatch.
-pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *mut c_void, hdr: bool) {
+/// (`hdr`, the context's FFX_HDR) or not: where a strength is asked, our
+/// texture for DLSS to write instead (module comment), and [`record`]
+/// sharpens it into `output` once DLSS has run. None where nothing is
+/// sharpened: DLSS then writes `output` itself.
+pub(crate) fn prepare(output: *mut c_void, hdr: bool) -> Option<Prepared> {
     LAST_DLSS.store(crate::frame::current().max(1), Relaxed);
     HDR.store(hdr, Relaxed);
     let strength = strength();
     if strength <= 0.0 || GIVEN_UP.get().is_some() {
-        return;
+        return None;
     }
     // SAFETY: the host texture of the title's output, alive while the
-    // title's resource is, through this call.
-    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return };
-    let Some(host) = crate::host::host() else { return };
-    let Some(pass) = pass(&host.device) else { return };
-    let Some(pipeline) = pass.pipeline(&host.device, hdr) else { return };
+    // title's resource is, through this call; cloned, it stays alive.
+    let output = unsafe { ID3D12Resource::from_raw_borrowed(&output) }?.clone();
+    let host = crate::host::host()?;
+    let pass = pass(&host.device)?;
+    let pipeline = pass.pipeline(&host.device, hdr)?;
     // SAFETY: a live resource.
     let desc = unsafe { output.GetDesc() };
-    let Some(copy) = pass.copy(&host.device, &desc, hdr) else { return };
+    let target = pass.target(&host.device, &desc, hdr)?;
+    Some(Prepared { target, output, desc, strength, hdr, device: host.device.clone(), pass, pipeline })
+}
+
+/// DLSS wrote `prepared`'s texture in `list`: NIS sharpens it into the
+/// title's output, and the title's state is set again by its next draw or
+/// dispatch.
+pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, prepared: Prepared) {
+    let Prepared { target, output, desc, strength, hdr, device, pass, pipeline } = prepared;
     let (width, height) = (desc.Width as u32, desc.Height);
     let constants = config(strength, width, height, hdr);
     let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
@@ -430,37 +465,31 @@ pub(crate) fn record(list: &HostList, state: &mut crate::draw::State, output: *m
         ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
         Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
     };
-    let location = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-    };
-    let [output_there, output_back] = crate::barriers::around(output, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_COPY_SOURCE);
-    let [copy_there, copy_back] = crate::barriers::around(&copy, FIRST, LAYOUT_COMMON, ACCESS_COPY_DEST);
+    // Our texture to the read's layout behind DLSS's write, and back to
+    // DLSS's layout behind the read (before the next frame's write).
+    let [target_read, target_back] = crate::barriers::around(&target, FIRST, LAYOUT_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE);
     crate::cardzones::own(list, "layer: NIS sharpening of DLSS's picture");
     #[cfg(feature = "diagnostics")]
-    list.note_op(|| "NIS sharpening (ours): DLSS's output copied, sharpened back into it".to_owned());
+    list.note_op(|| "NIS sharpening (ours): DLSS's picture, written in our texture, sharpened into the output".to_owned());
     let l = &list.list;
-    // SAFETY: an open list; slots of our heap; the output, live, and our
-    // texture, which the list keeps; our heap, root signature and pipeline,
+    // SAFETY: an open list; slots of our heap; the output and our texture,
+    // live, which the list keeps; our heap, root signature and pipeline,
     // live as long as the process; constants of the root signature's count.
     unsafe {
-        host.device.CreateShaderResourceView(&copy, Some(&read), cpu(0));
-        crate::shows::wrote(cpu(0), Some(&copy), "as NIS's view of its copy of the upscaled picture");
-        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
-        crate::shows::wrote(cpu(1), Some(output), "as NIS's view of the upscaled picture");
-        crate::barriers::record_textures(l, &[output_there, copy_there]);
-        l.CopyTextureRegion(&location(&copy), 0, 0, 0, &location(output), None);
-        crate::barriers::record_textures(l, &[output_back, copy_back]);
+        device.CreateShaderResourceView(&target, Some(&read), cpu(0));
+        crate::shows::wrote(cpu(0), Some(&target), "as NIS's view of DLSS's picture in our texture");
+        device.CreateUnorderedAccessView(&output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        crate::shows::wrote(cpu(1), Some(&output), "as NIS's view of the upscaled picture");
+        crate::barriers::record_textures(l, &[target_read]);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(pipeline);
         l.SetComputeRoot32BitConstants(0, CONSTANTS, (&raw const constants).cast(), 0);
         l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
         l.Dispatch(width.div_ceil(BLOCK), height.div_ceil(BLOCK), 1);
+        crate::barriers::record_textures(l, &[target_back]);
     }
-    list.keep(&copy);
+    list.keep(&target);
     state.after_foreign(list);
     PASSES.fetch_add(1, Relaxed);
 }
@@ -495,8 +524,8 @@ pub(crate) fn report(frames: f64) {
         return;
     }
     tracing::debug!(
-        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} copies of the \
-         output made{}",
+        "  sharpening (NIS on DLSS's picture) per frame: {:.2} passes; strength {:.2}; since the start {} textures for \
+         DLSS to write made{}",
         PASSES.swap(0, Relaxed) as f64 / frames,
         strength(),
         MADE.load(Relaxed),

@@ -1742,6 +1742,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             return;
         };
         crate::cardzones::own(list, "layer: upscaler (DLSS)");
+        // Where the picture is sharpened, DLSS writes a texture of ours and
+        // NIS writes from it into the output, with no copy (`crate::sharpen`).
+        let sharpened = crate::sharpen::prepare(out, ctx.flags & FFX_HDR != 0);
+        let dlss_out = match &sharpened {
+            Some(p) => {
+                // Written by this list's evaluation, whatever comes of it.
+                list.keep(p.target());
+                p.target().as_raw()
+            }
+            None => out,
+        };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {
@@ -1758,7 +1769,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             let reset = feature.history.needs_reset(dispatch, reset);
             map.set_resource(c"Color", color);
-            map.set_resource(c"Output", out);
+            map.set_resource(c"Output", dlss_out);
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
@@ -1786,7 +1797,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
-            crate::sharpen::record(list, state, out, ctx.flags & FFX_HDR != 0);
+            if let Some(prepared) = sharpened {
+                crate::sharpen::record(list, state, prepared);
+            }
             // The frame's depth, motion vectors and camera, for the frame
             // generated at its present.
             crate::dlssfg::dispatched(
