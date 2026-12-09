@@ -4102,8 +4102,24 @@ pub(crate) mod texture_check {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    null_for_with(view, at, |r| crate::resource::buffer_bytes(r as crate::object::This).is_some());
+}
+
+/// [`null_for`] of a view made before on `shown`, the host resource its
+/// slot shows, whose title resource may be gone since (released and
+/// freed): whether it is of a buffer is asked of `shown`, which the caller
+/// holds, not of the title's object.
+pub(super) fn null_for_shown(view: &View, shown: &ID3D12Resource, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    // SAFETY: a live resource (the caller holds it).
+    let buffer = unsafe { shown.GetDesc() }.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    null_for_with(view, at, |_| buffer);
+}
+
+/// [`null_for`], with `is_buffer` saying whether the title resource of a
+/// shader or unordered view is a buffer.
+fn null_for_with(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(usize) -> bool) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let is_buffer = |r: &usize| is_buffer(*r);
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
@@ -5732,6 +5748,26 @@ mod tests {
         assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), uav);
         assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 4, 16, 0, true, 4096, true));
         assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, true));
+    }
+
+    /// The null a kept view's slot gets when the view ends
+    /// (`stage::Kept::drop`), whose title resource may be released and
+    /// freed by then: its kind is asked of the host resource only. The
+    /// title resource here is an address nothing is mapped at (the first
+    /// 64 KiB never are on Windows): `null_for` would read it and fault.
+    #[test]
+    #[ignore = "requires a D3D12 host; run alone"]
+    fn a_null_for_a_view_whose_title_resource_is_gone_reads_only_the_host_resource() {
+        let host = host().expect("a D3D12 host");
+        let heap = HostHeap::new(false, 8).expect("a host view heap");
+        let buffer = host.uav_buffer(crate::hostmem::Pool::Bind, 256).expect("a host buffer");
+        let gone = 0x1000;
+        let views = [View::Shader(gone, None), View::Unordered(gone, 0, None)];
+        for (slot, view) in (0..).zip(&views) {
+            null_for_shown(view, &buffer, heap.cpu(slot));
+        }
+        // SAFETY: the device made above.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
     /// Only a sampler's records are taken for one in a heap of views.
