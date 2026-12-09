@@ -839,8 +839,7 @@ struct Structure {
     /// and its qword), kept through its updates: the size the title is given (only a full build
     /// asks) and sizes a compaction copy's destination from.
     compacted: Option<(Arc<PostBuild>, u32)>,
-    /// An updated structure: where the card writes its newest update's compacted size. None
-    /// since updates ask no compacted size ([`record_jobs`]: made without ALLOW_COMPACTION).
+    /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
 }
 
@@ -3540,16 +3539,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
                 flags &= !0x20;
             }
-            let updating = flags & 0x20 != 0;
-            // An update in place is made without ALLOW_COMPACTION and asks no compacted size
-            // (vodka, against NVIDIA's Xid 109 / card waits that never end on updated and
-            // compacted bottom levels): no post-build information is recorded for it below.
-            // The record keeps what its full build was ([`Structure::compactable`] and the full
-            // build's size, `compacted`), so a compaction copy after updates still compacts.
-            let host_flags = if updating { flags & !ALLOW_COMPACTION } else { flags };
             let instance_descs = instances.map_or(0, |t| t.0);
-            let inputs = host_inputs(job.top, host_flags, job.count, &job.geometries, instance_descs);
+            let inputs = host_inputs(job.top, flags, job.count, &job.geometries, instance_descs);
             let info = job.info;
+            let updating = flags & 0x20 != 0;
             let compactable = flags & ALLOW_COMPACTION != 0;
             // (buffer, address, the structure's range of a slab) it is built into. One the
             // title allocated: at its destination, in its block ([`placed`]), the console's
@@ -3653,8 +3646,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 range
             };
-            // Its compacted size's qword: a full build's only (an update asks none, above).
-            let slot = post.as_ref().filter(|_| compactable && !updating).map(|p| {
+            // Its compacted size's qword.
+            let slot = post.as_ref().filter(|_| compactable).map(|p| {
                 slots += 1;
                 (p.clone(), slots - 1)
             });
@@ -3662,16 +3655,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
             }
-            // (an update keeps the full build's qword of the structure it updates and whether
-            // that one may be compacted; it has no compacted size of its own, so
-            // [`Structure::compacted_size`] is the full build's)
+            // (an update keeps the full build's qword of the structure it updates, and its own
+            // is its newest update's, [`Structure::compacted_size`])
             if updating && m.get(&job.dest).is_some_and(Structure::resized) {
                 C[C_UPDATE_RESIZED].fetch_add(1, Ordering::Relaxed);
             }
-            let standing = updating.then(|| m.get(&job.dest)).flatten();
-            let compactable = standing.map_or(compactable, |s| s.compactable);
             let (compacted, updated) =
-                if updating { (standing.and_then(|s| s.compacted.clone()), None) } else { (slot, None) };
+                if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
             put(
                 m,
                 job.dest,
@@ -4011,15 +4001,15 @@ fn give_sizes(
         l.keep(&post.resource);
     }
     let mut copied = false;
-    for (desc, k, slot) in descs {
+    for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
             continue;
         }
         let (Some(post), Some(slot)) = (post, slot) else {
-            // Built without ALLOW_COMPACTION (an update in place is, whatever the title's
-            // flags: [`record_jobs`]), or the call's post-build buffer could not be made.
-            let why = if desc.Inputs.Flags.0 as u32 & ALLOW_COMPACTION == 0 { C_POST_UNFLAGGED } else { C_POST_NO_BUFFER };
+            // Built without ALLOW_COMPACTION, or the call's post-build buffer could not be
+            // made.
+            let why = if job.flags & ALLOW_COMPACTION == 0 { C_POST_UNFLAGGED } else { C_POST_NO_BUFFER };
             C[why].fetch_add(job.posts.len() as u64, Ordering::Relaxed);
             continue;
         };
