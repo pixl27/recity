@@ -133,16 +133,71 @@ fn map_mouse(value: Option<&str>) -> MapMouse {
     }
 }
 
-static MODE: LazyLock<MapMouse> =
-    LazyLock::new(|| map_mouse(std::env::var("LARP_MAP_MOUSE").ok().as_deref()));
-/// Whether mouse cursor/clicks/drag/wheel drive the world map.
-static ON: LazyLock<bool> =
-    LazyLock::new(|| crate::modules::gameinput::mouse::mnk_enabled() && *MODE != MapMouse::Off);
+/// `LARP_MAP_MOUSE` as written, read once. Empty counts as unset.
+static ENV: LazyLock<Option<String>> = LazyLock::new(|| std::env::var("LARP_MAP_MOUSE").ok());
+
+/// The live F10 override (`set_live_map_mouse`): 0 none, 1 off, 2 wheel, 3 full.
+static LIVE: AtomicU32 = AtomicU32::new(0);
+
+/// The mode `env` names where it is set and non-empty, else following Mouse
+/// & keyboard: `Full` while it is on, `Off` while it is off (so a controller
+/// player does not get the Windows cursor on the map; #4947).
+fn resolve_map_mouse(env: Option<&str>, mnk_enabled: bool) -> MapMouse {
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => map_mouse(Some(v)),
+        None if mnk_enabled => MapMouse::Full,
+        None => MapMouse::Off,
+    }
+}
+
+/// The mode in effect: the live F10 override where chosen, else
+/// [`resolve_map_mouse`] of the environment and Mouse & keyboard's state
+/// now (both can change live, so this is not cached).
+fn mode() -> MapMouse {
+    let live = match LIVE.load(Ordering::Relaxed) {
+        1 => Some(MapMouse::Off),
+        2 => Some(MapMouse::Wheel),
+        3 => Some(MapMouse::Full),
+        _ => None,
+    };
+    let resolved = live.unwrap_or_else(|| {
+        resolve_map_mouse(ENV.as_deref(), crate::modules::gameinput::mouse::mnk_enabled())
+    });
+    if resolved == MapMouse::Off
+        && live.is_none()
+        && ENV.as_deref().map(str::trim).filter(|v| !v.is_empty()).is_none()
+    {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                "map mouse: off while Mouse & keyboard is off (LARP_MAP_MOUSE or the F10 Map mouse cursor setting turns it on)"
+            );
+        });
+    }
+    resolved
+}
+
+/// Sets the map mouse mode live from the F10 `map_mouse` row (`1` full,
+/// `wheel`, `0` off).
+pub(crate) fn set_live_map_mouse(spec: &str) {
+    let tag = match map_mouse(Some(spec)) {
+        MapMouse::Off => 1,
+        MapMouse::Wheel => 2,
+        MapMouse::Full => 3,
+    };
+    LIVE.store(tag, Ordering::Relaxed);
+}
+
+/// Whether mouse cursor/clicks/drag/wheel drive the world map now.
+fn on() -> bool {
+    crate::modules::gameinput::mouse::mnk_enabled() && mode() != MapMouse::Off
+}
+
 /// Whether the `MapInputHandler` / `MapCam` hooks should be installed (mouse
 /// on map, or PlayStation capacitive touchpad map pan/pinch-zoom).
 static HOOKS_ON: LazyLock<bool> = LazyLock::new(|| {
-    *MODE != MapMouse::Off
-        && (*ON || crate::modules::gameinput::playstation_touchpad_map_enabled())
+    mode() != MapMouse::Off
+        && (on() || crate::modules::gameinput::playstation_touchpad_map_enabled())
 });
 /// Virtual pixel scale used only when `RAYCAST_OK` is false for touchpad pan fallback.
 const TOUCHPAD_MAP_PX: f32 = 1280.0;
@@ -150,7 +205,7 @@ const TOUCHPAD_MAP_PX: f32 = 1280.0;
 /// Whether the map takes only the wheel (`LARP_MAP_MOUSE=wheel`): the mouse
 /// is not let go when the map opens.
 pub(crate) fn wheel_only() -> bool {
-    *ON && *MODE == MapMouse::Wheel
+    on() && mode() == MapMouse::Wheel
 }
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
@@ -931,7 +986,7 @@ pub(crate) fn pad_moved() {
 
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
-    if !*ON || BASE.load(Ordering::Relaxed) == 0 {
+    if !on() || BASE.load(Ordering::Relaxed) == 0 {
         return;
     }
     let mut ui = lock(&UI);
@@ -1021,7 +1076,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
         },
         wm::WM_MOUSEWHEEL => {
             let delta = wheel_delta(wparam, *WHEEL_INVERT);
-            let wheel_only = *MODE == MapMouse::Wheel;
+            let wheel_only = mode() == MapMouse::Wheel;
             if !wheel_only {
                 CURSOR_ACTIVE.store(true, Ordering::Relaxed);
             }
@@ -1068,7 +1123,7 @@ pub(crate) fn on_focus_lost() {
 /// The map's share of one poll of the pad: the clicks' pulses.
 pub(crate) fn pad() -> MapPad {
     let mut pad = MapPad::default();
-    if !*ON || BASE.load(Ordering::Relaxed) == 0 {
+    if !on() || BASE.load(Ordering::Relaxed) == 0 {
         return pad;
     }
     let mut ui = lock(&UI);
@@ -1204,6 +1259,31 @@ mod tests {
         assert_eq!(map_mouse(Some(" 0 ")), MapMouse::Off);
         assert_eq!(map_mouse(Some("wheel")), MapMouse::Wheel);
         assert_eq!(map_mouse(Some("Wheel ")), MapMouse::Wheel);
+    }
+
+    #[test]
+    fn map_mouse_follows_mouse_and_keyboard_unless_set() {
+        // Unset (or empty): follows Mouse & keyboard.
+        assert_eq!(resolve_map_mouse(None, true), MapMouse::Full);
+        assert_eq!(resolve_map_mouse(None, false), MapMouse::Off);
+        assert_eq!(resolve_map_mouse(Some(""), false), MapMouse::Off);
+        assert_eq!(resolve_map_mouse(Some("  "), true), MapMouse::Full);
+        // Set: the value wins either way.
+        assert_eq!(resolve_map_mouse(Some("1"), false), MapMouse::Full);
+        assert_eq!(resolve_map_mouse(Some("0"), true), MapMouse::Off);
+        assert_eq!(resolve_map_mouse(Some("wheel"), false), MapMouse::Wheel);
+    }
+
+    #[test]
+    fn the_live_override_tags_each_mode() {
+        let before = LIVE.load(Ordering::Relaxed);
+        set_live_map_mouse("0");
+        assert_eq!(LIVE.load(Ordering::Relaxed), 1);
+        set_live_map_mouse("wheel");
+        assert_eq!(LIVE.load(Ordering::Relaxed), 2);
+        set_live_map_mouse("1");
+        assert_eq!(LIVE.load(Ordering::Relaxed), 3);
+        LIVE.store(before, Ordering::Relaxed);
     }
 
     #[test]

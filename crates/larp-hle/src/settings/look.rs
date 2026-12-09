@@ -97,7 +97,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+map_mouse", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
@@ -792,6 +792,7 @@ fn view(s: &State) -> View {
                     | "graphics_preset"
                     | "ds_trigger_strength"
                     | "ds_lightbar"
+                    | "map_mouse"
                     | "haptics_gain"
             ) || o.key.starts_with("panel_")
                 || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
