@@ -11,9 +11,10 @@
 //! beside it.
 //!
 //! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of the title's frames at the host's present
-//! notes its time ([`frame`]), and four times a second the panel is made anew from counts kept
-//! elsewhere: atomics, the frame line's per-second figures ([`second`]) and the system's memory
-//! queries; no lock of the submission path is taken.
+//! notes its time ([`frame`]), and four times a second a worker of its own (vodka efcd2aed) makes
+//! the panel anew from those times and counts kept elsewhere (atomics, the frame line's
+//! per-second figures ([`second`]) and the system's memory queries), draws it for the output and
+//! uploads it; a present only copies the last one drawn. No lock of the submission path is taken.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -109,6 +110,9 @@ pub fn toggle() {
     if now == Size::Off {
         super::hide_corner();
     }
+    if now != Size::Medium {
+        sampler::clear();
+    }
     super::painted::sized(now);
 }
 
@@ -123,6 +127,9 @@ pub fn set_size(size: Size) {
     TOGGLES.store(t + ahead, Ordering::Release);
     if size == Size::Off {
         super::hide_corner();
+    }
+    if size != Size::Medium {
+        sampler::clear();
     }
     super::painted::sized(size);
 }
@@ -178,6 +185,7 @@ pub(crate) fn second(busy_percent: Option<f64>, copied_mb: f64) {
 }
 
 pub(crate) use sampler::frame;
+pub(super) use sampler::drawn;
 
 /// Frame times (ms) for the 1% low, 0.1% low, and longest frame. Both F9
 /// panels use the mean duration of the slowest fraction of title frames.
@@ -214,10 +222,10 @@ fn frame_lows_match_the_sorted_tail_across_cutoffs_and_ties() {
 
 mod sampler {
     use std::collections::VecDeque;
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
-    use super::super::{Band, Panel, Row, Span, Tone};
+    use super::super::{Band, CornerOutput, Panel, Prepared, Row, Span, Tone, prepare_corner};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
 
@@ -241,6 +249,7 @@ mod sampler {
     const PRESENT_SAMPLES: usize = 5;
 
     /// What the panel is made from, kept while it shows.
+    #[derive(Clone)]
     pub(super) struct Sampler {
         /// The [`session`] it was started in: shown again, it starts anew.
         session: u32,
@@ -260,10 +269,204 @@ mod sampler {
         columns: u16,
     }
 
+    impl Sampler {
+        /// `from`'s figures, in this one's buffers.
+        fn copy_from(&mut self, from: &Self) {
+            self.session = from.session;
+            self.last = from.last;
+            self.times.clone_from(&from.times);
+            self.minute.clone_from(&from.minute);
+            self.minute_ms = from.minute_ms;
+            self.refreshed = from.refreshed;
+            self.presents.clone_from(&from.presents);
+            self.columns = from.columns;
+        }
+    }
+
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
 
     pub(super) fn lock() -> MutexGuard<'static, Option<Sampler>> {
         SAMPLER.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// What the worker ([`draw_panels`]) is given and gives back: the session
+    /// and the output it draws for, the figures of the last refresh not yet
+    /// made into a panel (and a spare whose buffers the next refresh reuses),
+    /// and the panel last drawn for that session and output.
+    ///
+    /// Locks: [`WORK`] is taken last, after [`SAMPLER`] ([`stage`],
+    /// [`clear`]) or alone ([`drawn`] at a present, the worker), and nothing
+    /// is taken under it; the worker makes, draws and uploads the panel with
+    /// no lock held. A panel drawn for a session or an output that has
+    /// changed meanwhile is dropped, not shown. Hiding the panel clears this
+    /// under [`SAMPLER`]'s lock, as [`frame`] stages under it, so a refresh
+    /// read before the hide is not shown after it (the corner's flag is
+    /// cleared too, `super::super::hide_corner`).
+    /// (`P` is [`Prepared`]; the tests use another type.) Each method gives
+    /// back what is dropped, to be released outside the lock.
+    struct Work<P> {
+        session: Option<u32>,
+        output: Option<CornerOutput>,
+        pending: Option<Sampler>,
+        spare: Option<Sampler>,
+        drawn: Option<P>,
+        changed: bool,
+    }
+
+    impl<P: Clone> Work<P> {
+        const fn new() -> Self {
+            Self { session: None, output: None, pending: None, spare: None, drawn: None, changed: false }
+        }
+
+        /// At a present: what was drawn for `output` (first), none while
+        /// there is none; a new output asks the worker for a picture.
+        fn drawn_for(&mut self, output: CornerOutput) -> (Option<P>, Option<P>) {
+            if self.output == Some(output) {
+                return (self.drawn.clone(), None);
+            }
+            self.output = Some(output);
+            self.changed = true;
+            (None, self.drawn.take())
+        }
+
+        /// The panel is hidden or another size shows.
+        fn cleared(&mut self) -> Option<P> {
+            self.session = None;
+            self.pending = None;
+            self.drawn.take()
+        }
+
+        /// A refresh of `sampler`'s figures, for the worker; a new session
+        /// drops what was drawn for the one before.
+        fn staged(&mut self, sampler: &Sampler) -> Option<P> {
+            let previous = if self.session == Some(sampler.session) {
+                None
+            } else {
+                self.session = Some(sampler.session);
+                self.drawn.take()
+            };
+            // (Into the buffers of figures the worker is done with, where it has given them back.)
+            let figures = match self.pending.take().or_else(|| self.spare.take()) {
+                Some(mut figures) => {
+                    figures.copy_from(sampler);
+                    figures
+                }
+                None => sampler.clone(),
+            };
+            self.pending = Some(figures);
+            self.changed = true;
+            previous
+        }
+
+        /// The worker drew `ready` for `session` and `output` from `figures`
+        /// (given back for their buffers): kept if neither has changed since.
+        fn kept(
+            &mut self,
+            session: Option<u32>,
+            output: Option<CornerOutput>,
+            ready: Option<P>,
+            figures: Option<Sampler>,
+        ) -> Option<P> {
+            if let Some(figures) = figures
+                && self.spare.is_none()
+            {
+                self.spare = Some(figures);
+            }
+            match ready {
+                Some(ready) if self.session == session && self.output == output => self.drawn.replace(ready),
+                other => other,
+            }
+        }
+    }
+
+    static WORK: Mutex<Work<Prepared>> = Mutex::new(Work::new());
+    static WAKE: Condvar = Condvar::new();
+    /// Whether the worker runs (false: its thread could not be made, and the
+    /// panel is made and drawn at the present as before).
+    static WORKER: OnceLock<bool> = OnceLock::new();
+
+    fn work() -> MutexGuard<'static, Work<Prepared>> {
+        WORK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn start_worker() -> bool {
+        *WORKER.get_or_init(|| match std::thread::Builder::new().name("larp-perf-overlay".into()).spawn(draw_panels) {
+            Ok(_) => true,
+            Err(error) => {
+                tracing::warn!(%error, "performance overlay: no worker; the panel is drawn at the present");
+                false
+            }
+        })
+    }
+
+    /// At a present: the panel last drawn for `output`; none while there is
+    /// none (the worker is asked for one when the output changed).
+    pub(in crate::overlay) fn drawn(output: CornerOutput) -> Option<Prepared> {
+        let (shown, previous) = {
+            let mut work = work();
+            let got = work.drawn_for(output);
+            if work.changed {
+                WAKE.notify_one();
+            }
+            got
+        };
+        // (Released outside the lock; the lists that copy from it keep it.)
+        drop(previous);
+        shown
+    }
+
+    /// The panel is hidden or another size shows: what was drawn goes.
+    pub(super) fn clear() {
+        let previous = work().cleared();
+        drop(previous);
+    }
+
+    /// A refresh of `sampler`'s figures, under [`SAMPLER`]'s lock: given to
+    /// the worker.
+    fn stage(sampler: &Sampler) {
+        let previous = {
+            let mut work = work();
+            let previous = work.staged(sampler);
+            WAKE.notify_one();
+            previous
+        };
+        drop(previous);
+    }
+
+    /// The worker: makes the panel from each refresh's figures, draws it for
+    /// the output and uploads it, for the next presents to copy.
+    fn draw_panels() {
+        // The panel last made, with its session.
+        let mut panel: Option<(u32, Panel)> = None;
+        loop {
+            let (session, output, figures) = {
+                let work = work();
+                let mut work = WAKE.wait_while(work, |w| !w.changed).unwrap_or_else(|e| e.into_inner());
+                work.changed = false;
+                (work.session, work.output, work.pending.take())
+            };
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(figures) = &figures {
+                    let made = figures.panel().fit(figures.columns);
+                    // The panel does not narrow again while it shows ([`Sampler::columns`]).
+                    if let Some(s) = lock().as_mut()
+                        && s.session == figures.session
+                    {
+                        s.columns = s.columns.max(made.columns);
+                    }
+                    panel = Some((figures.session, made));
+                }
+                let (made_for, panel) = panel.as_ref()?;
+                (Some(*made_for) == session).then_some(())?;
+                prepare_corner(panel, output?)
+            }));
+            let ready = made.unwrap_or_else(|_| {
+                tracing::warn!("performance overlay: drawing the panel panicked");
+                None
+            });
+            let previous = work().kept(session, output, ready, figures);
+            drop(previous);
+        }
     }
 
     /// One of the title's frames reached the host's present (on either
@@ -318,6 +521,13 @@ mod sampler {
         s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
+        }
+        if start_worker() {
+            // Made, drawn and uploaded by the worker; the corner shows what
+            // it drew last (under this lock, as hiding is: not after a hide).
+            stage(s);
+            super::super::show_drawn_in_corner();
+            return;
         }
         let panel = s.panel().fit(s.columns);
         s.columns = panel.columns;
@@ -567,6 +777,62 @@ mod sampler {
                 ));
             }
             Panel { columns: COLUMNS, rows }
+        }
+    }
+
+    #[cfg(test)]
+    mod work_tests {
+        use super::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+        fn sampler(session: u32) -> Sampler {
+            Sampler {
+                session,
+                last: Instant::now(),
+                times: VecDeque::from([16.0]),
+                minute: VecDeque::new(),
+                minute_ms: 0.0,
+                refreshed: None,
+                presents: VecDeque::new(),
+                columns: COLUMNS,
+            }
+        }
+
+        const OUT: CornerOutput = (1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM, (4096, 4096));
+        const OTHER: CornerOutput = (2560, 1440, DXGI_FORMAT_R8G8B8A8_UNORM, (4096, 4096));
+
+        /// What the worker drew shows only for the session and the output it
+        /// was drawn for; a hide, a new session or a new output drops it.
+        #[test]
+        fn a_picture_shows_only_for_its_session_and_output() {
+            let mut w = Work::<u32>::new();
+            assert_eq!(w.drawn_for(OUT), (None, None));
+            assert!(w.changed);
+            assert_eq!(w.staged(&sampler(1)), None);
+            // The worker takes the figures and draws for session 1, OUT.
+            let (session, output, figures) = (w.session, w.output, w.pending.take());
+            w.changed = false;
+            assert_eq!(w.kept(session, output, Some(10), figures), None);
+            assert!(w.spare.is_some());
+            assert_eq!(w.drawn_for(OUT), (Some(10), None));
+            // Drawn for an output that has changed since: not kept.
+            assert_eq!(w.kept(session, Some(OTHER), Some(11), None), Some(11));
+            assert_eq!(w.drawn_for(OUT), (Some(10), None));
+            // A new output: nothing until the worker draws for it.
+            assert_eq!(w.drawn_for(OTHER), (None, Some(10)));
+            assert!(w.changed);
+            assert_eq!(w.kept(session, Some(OTHER), Some(12), None), None);
+            assert_eq!(w.drawn_for(OTHER), (Some(12), None));
+            // A hide drops it, and a late picture of the hidden session too.
+            assert_eq!(w.cleared(), Some(12));
+            assert_eq!(w.kept(session, Some(OTHER), Some(13), None), Some(13));
+            assert_eq!(w.drawn_for(OTHER), (None, None));
+            // A new session drops what the one before drew; the spare's buffers are reused.
+            assert_eq!(w.staged(&sampler(2)), None);
+            assert!(w.spare.is_none() && w.pending.as_ref().is_some_and(|s| s.session == 2 && s.times.len() == 1));
+            let figures = w.pending.take();
+            assert_eq!(w.kept(Some(2), Some(OTHER), Some(14), figures), None);
+            assert_eq!(w.staged(&sampler(3)), Some(14));
         }
     }
 }

@@ -12,7 +12,9 @@
 //! (`CopyTextureRegion`), on either path a picture reaches the swap chain
 //! by (`Host::present`, and frame generation's own presents). With none
 //! shown, the present reads one flag and nothing else is done; nothing runs
-//! on the recording threads.
+//! on the recording threads. The performance panel is made, drawn and
+//! uploaded by a worker of its own ([`perf`], vodka efcd2aed): a present
+//! only records its copy.
 
 mod font;
 pub mod perf;
@@ -166,11 +168,13 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
-/// What a place shows: a panel of text, or a picture painted by its owner.
+/// What a place shows: a panel of text, a picture painted by its owner, or
+/// the performance panel as its worker drew it for the output ([`perf`]).
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
     Painted(Painter),
+    Worker,
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
@@ -226,6 +230,18 @@ pub(crate) fn show_painted_in_corner(painter: Painter) {
 /// of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
+}
+
+/// Shows in the corner, from the next present on, what the performance
+/// panel's worker drew last ([`perf`]).
+fn show_drawn_in_corner() {
+    put_content(Place::Corner, Content::Worker);
+}
+
+/// Whether the corner shows what the performance panel's worker draws.
+fn corner_drawn_by_worker() -> bool {
+    let panel = SLOTS[Place::Corner as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
+    matches!(panel.as_ref(), Some((_, Content::Worker)))
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -636,6 +652,8 @@ fn picture(
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
             Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
         }
+        // (Drawn by its worker: [`copy`] takes it from there.)
+        Content::Worker => None,
     }
 }
 
@@ -717,6 +735,7 @@ fn squeeze_of(width: u32, height: u32) -> (u32, u32) {
 }
 
 pub(crate) use copy::record;
+use copy::{CornerOutput, Prepared, prepare_corner};
 
 /// A painted picture blended over the back buffer by each pixel's alpha:
 /// one triangle whose pixel shader reads the picture from an upload
@@ -912,7 +931,9 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{
+        Look, PLACES, Panel, Picture, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of,
+    };
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -946,6 +967,66 @@ mod copy {
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+
+    /// The output a corner panel is drawn for: its size, format, and how it
+    /// is squeezed ([`squeeze_of`]).
+    pub(in crate::overlay) type CornerOutput = (u32, u32, DXGI_FORMAT, (u32, u32));
+
+    /// A panel drawn into an upload buffer laid out as a texture of the
+    /// output's format, and how far it stands in from the output's edges.
+    #[derive(Clone)]
+    pub(in crate::overlay) struct Prepared {
+        buffer: ID3D12Resource,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        inset: u32,
+    }
+
+    /// `picture` in a new upload buffer of `format`.
+    fn upload(
+        host: &crate::host::Host,
+        picture: &Picture,
+        format: DXGI_FORMAT,
+        texel: Texel,
+        inset: u32,
+    ) -> Option<Prepared> {
+        let pitch =
+            (picture.width as u64 * texel.bytes() as u64).next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
+        let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: format,
+                Width: picture.width,
+                Height: picture.height,
+                Depth: 1,
+                RowPitch: pitch as u32,
+            },
+        };
+        // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
+        // picture's rows, and nothing reads it yet.
+        unsafe { encode(picture, texel, data, pitch as usize) };
+        Some(Prepared { buffer, footprint, inset })
+    }
+
+    /// The corner's `panel` drawn for `output`, as a present draws it there
+    /// (by the performance panel's worker); none if it does not fit.
+    pub(in crate::overlay) fn prepare_corner(
+        panel: &Panel,
+        (width, height, format, sq): CornerOutput,
+    ) -> Option<Prepared> {
+        let host = crate::host::host()?;
+        let look = corner_look(panel, width, height)?;
+        let picture = squeeze(raster(panel, look), sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
+        upload(host, &picture, format, texel(format)?, look.px(CORNER_INSET))
+    }
+
+    /// The corner's look for `panel` on a `width` x `height` output; none if
+    /// it does not fit.
+    fn corner_look(panel: &Panel, width: u32, height: u32) -> Option<Look> {
+        let look = Look::corner(corner_scale(height));
+        let (w, h) = size(panel, &look);
+        (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(look)
+    }
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1007,15 +1088,22 @@ mod copy {
                     (raster(panel, Look::menu(s)), 0)
                 }
                 Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
-                    let (w, h) = size(panel, &look);
-                    (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
+                    let look = corner_look(panel, width, height)?;
                     (raster(panel, look), look.px(CORNER_INSET))
                 }
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        if place == Place::Corner && super::corner_drawn_by_worker() {
+            // The performance panel, drawn by its worker for this output (none
+            // until it has: the worker is asked to).
+            let ready = super::perf::drawn((width, height, format, sq))?;
+            d.buffer = Some((ready.buffer, ready.footprint));
+            d.inset = ready.inset;
+            d.blend = false;
+            // (Whatever shows there next is drawn anew.)
+            d.number = 0;
+        } else if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1038,23 +1126,8 @@ mod copy {
                 return blended(host, list, back, format, width, height, d, place);
             }
             d.blend = false;
-            let pitch = (picture.width as u64 * texel.bytes() as u64)
-                .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
-            let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
-            let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                Offset: 0,
-                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                    Format: format,
-                    Width: picture.width,
-                    Height: picture.height,
-                    Depth: 1,
-                    RowPitch: pitch as u32,
-                },
-            };
-            // SAFETY: the new buffer, mapped, is `pitch` bytes a row for the
-            // picture's rows, and nothing reads it yet.
-            unsafe { encode(&picture, texel, data, pitch as usize) };
-            d.buffer = Some((resource, footprint));
+            let Prepared { buffer, footprint, inset } = upload(host, &picture, format, texel, inset)?;
+            d.buffer = Some((buffer, footprint));
             d.number = number;
             d.inset = inset;
         }
