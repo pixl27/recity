@@ -2217,8 +2217,14 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
+    const CLONE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
-    if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {
+    // A clone onto itself leaves the structure as it is; D3D12 wants a copy's source and
+    // destination ranges apart, so none is recorded and the record stays.
+    if mode == CLONE && dest == source {
+        return;
+    }
+    if mode != COMPACT && mode != CLONE {
         C[C_COPY_OTHER_MODE].fetch_add(1, Ordering::Relaxed);
         static SAID: Mutex<Vec<u32>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
