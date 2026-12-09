@@ -7716,6 +7716,7 @@ static LAND_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomi
 /// process ends it.
 fn lander() {
     frame_thread();
+    let _games = crate::mmcss::games();
     loop {
         let landed = {
             let mut line = line();
@@ -7826,6 +7827,7 @@ struct RelayFetch {
 /// [`late_helper`].
 fn relay_worker() {
     frame_thread();
+    let _games = crate::mmcss::games();
     let Some(host) = host() else {
         return;
     };

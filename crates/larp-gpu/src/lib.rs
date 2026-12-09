@@ -89,6 +89,7 @@ mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
 mod host;
+mod mmcss;
 pub mod nvapi;
 mod indirect;
 pub mod list;
