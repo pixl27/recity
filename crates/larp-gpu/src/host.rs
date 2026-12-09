@@ -5490,6 +5490,63 @@ struct Deferred {
     ends_at_write: bool,
 }
 
+/// Asks of a list for many host copies under one take of its deferred
+/// lock ([`HostList::defer_refresh_batch`]): the view heap's pass asks
+/// some 6,000 a frame (`crate::draw`'s `heap_buffers`), one take each.
+pub(crate) struct DeferredRefreshBatch<'a> {
+    deferred: &'a mut Deferred,
+    held_lately: &'a [std::sync::atomic::AtomicUsize; HELD_LATELY],
+}
+
+impl DeferredRefreshBatch<'_> {
+    /// [`HostList::defer_refresh`] of `len` bytes at `address` of `shadow`,
+    /// cut at the copy's end: what `crate::shadow::Shadow::refresh` asks of
+    /// a copy that is not only held.
+    pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
+        let len = len.min(shadow.left(address)) as usize;
+        let address = address as usize;
+        if self.deferred.refreshed.insert((std::sync::Arc::as_ptr(shadow) as usize, address, len)) {
+            self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+        }
+    }
+
+    /// [`HostList::hold_copy`] of a copy only held whose use notes nothing
+    /// else (not a buffer object's copy, not the fed heap: their
+    /// `crate::shadow::Shadow::owned_use` notes more and takes the lock).
+    pub(crate) fn hold_plain(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let first = lately.load(Ordering::Relaxed) != copy && {
+            let first = match self.deferred.copies_held.entry(copy) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(shadow.clone());
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(_) => false,
+            };
+            lately.store(copy, Ordering::Relaxed);
+            first
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::descriptor::host::drawstat;
+            drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = first;
+    }
+}
+
+impl HostList {
+    /// Runs `f` with a [`DeferredRefreshBatch`] over the list's deferred
+    /// lock, taken once. `f` must not call into the list (nor into a copy's
+    /// `refresh` or `owned_use`, which do): the lock is not reentrant.
+    pub(crate) fn defer_refresh_batch(&self, f: impl FnOnce(&mut DeferredRefreshBatch<'_>)) {
+        let mut deferred = self.deferred();
+        f(&mut DeferredRefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately });
+    }
+}
+
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.

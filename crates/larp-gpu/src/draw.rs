@@ -4473,8 +4473,30 @@ impl State {
         // each copy once, by a number no other copy has had: it never
         // skipped one.)
         let _refreshing = larp_tracy::zone_fine!("heap pass: refresh the spans");
-        for (shadow, from, to) in spans.iter() {
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+        // The asks under one take of the list's lock: what `Shadow::refresh`
+        // does, a copy that is not only held deferred, one only held held.
+        // A buffer object's copy or the fed heap notes more at its use
+        // (`Shadow::owned_use`), which takes the lock itself: asked after,
+        // as are all only-held copies in diagnostics builds (their counts).
+        let noted_use = |shadow: &crate::shadow::Shadow| cfg!(feature = "diagnostics") || shadow.fed() || shadow.uploaded();
+        let mut noted_after = false;
+        list.defer_refresh_batch(|batch| {
+            for (shadow, from, to) in spans.iter() {
+                if !shadow.only_held() {
+                    batch.refresh(shadow, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+                } else if noted_use(shadow) {
+                    noted_after = true;
+                } else {
+                    batch.hold_plain(shadow);
+                }
+            }
+        });
+        if noted_after {
+            for (shadow, from, to) in spans.iter() {
+                if shadow.only_held() && noted_use(shadow) {
+                    shadow.owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+                }
+            }
         }
         heap_warm_done(std::ptr::from_ref(host) as usize, slots.len(), started.elapsed().as_millis());
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
