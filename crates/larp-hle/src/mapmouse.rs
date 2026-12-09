@@ -95,6 +95,14 @@ const MIN_MAP_DRAG_SENS: f32 = 0.05;
 const MAX_MAP_DRAG_SENS: f32 = 50.0;
 /// A press moves this far (squared, client pixels) before it is a drag.
 const MAP_DRAG_THRESHOLD_SQ: i32 = 16;
+/// A `WM_MOUSEMOVE` this far (client pixels, |dx| + |dy|) from the last one
+/// on the open map is the mouse moving. Windows also sends the message where
+/// the cursor already is (the capture let go as the map opens, the cursor
+/// shown again): that one must not take the map's cursor from the pad.
+const MOUSE_MOVE_MIN_PX: i32 = 3;
+/// A stick pushed this far (of 1) on the open map moves the title's own
+/// cursor: the pad takes the cursor back from the mouse.
+const PAD_STICK_TAKES_CURSOR: f32 = 0.25;
 /// A pulsed button is held at least this long and for this many polls of the pad.
 const PULSE_MIN_US: u64 = 60_000;
 const PULSE_MIN_POLLS: u32 = 2;
@@ -732,6 +740,9 @@ struct Ui {
     swallow_mmb: bool,
     swallow_rmb: bool,
     pulses: Vec<Pulse>,
+    /// Where the mouse stood when the map opened, or when the pad last took
+    /// the map's cursor: it moves the cursor once it leaves it ([`mouse_moved`]).
+    anchor: Option<(i32, i32)>,
 }
 
 impl Ui {
@@ -744,6 +755,7 @@ impl Ui {
             swallow_mmb: false,
             swallow_rmb: false,
             pulses: Vec::new(),
+            anchor: None,
         }
     }
 
@@ -883,6 +895,40 @@ pub(crate) fn on_touchpad_zoom(delta: i32) {
     }
 }
 
+/// Whether the mouse, now at `now`, has left `anchor` (client pixels): a
+/// move, not the message Windows sends where the cursor already stands.
+fn mouse_moved(anchor: (i32, i32), now: (i32, i32)) -> bool {
+    (now.0 - anchor.0).abs() + (now.1 - anchor.1).abs() >= MOUSE_MOVE_MIN_PX
+}
+
+/// Whether a left stick at `(x, y)` (each -1 to 1) moves the title's own map
+/// cursor: the pad wants the cursor.
+pub(crate) fn stick_moves_cursor(x: f32, y: f32) -> bool {
+    x.abs() >= PAD_STICK_TAKES_CURSOR || y.abs() >= PAD_STICK_TAKES_CURSOR
+}
+
+/// Whether the map's cursor follows the mouse now (the mouse moved, clicked
+/// or turned the wheel on the open map since the pad last moved it).
+pub(crate) fn mouse_drives_cursor() -> bool {
+    CURSOR_ACTIVE.load(Ordering::Relaxed)
+}
+
+/// The pad's left stick was pushed on the open map ([`stick_moves_cursor`],
+/// from rest: `gameinput`'s `stick_pushed_again`):
+/// the title's own cursor is the pad's again, as with the touchpad, until the
+/// mouse leaves where it stands now.
+pub(crate) fn pad_moved() {
+    if !*ON || BASE.load(Ordering::Relaxed) == 0 || !CURSOR_ACTIVE.load(Ordering::Relaxed) || !is_map_active() {
+        return;
+    }
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    CURSOR_NX.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    CURSOR_NY.store(0.5_f32.to_bits(), Ordering::Relaxed);
+    lock(&UI).anchor = None;
+    // Human-paced (a push of the stick after the mouse moved): every one said.
+    tracing::info!("mouse and keyboard: the pad's stick moved on the map, the map's cursor is the pad's again");
+}
+
 /// The window's mouse messages (its thread). The title still gets them.
 pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
     if !*ON || BASE.load(Ordering::Relaxed) == 0 {
@@ -901,7 +947,26 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             };
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
-            CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+            // Only a real move takes the map's cursor: not the message
+            // Windows sends where the cursor stands (the capture let go as
+            // the map opens), which left a pad player's cursor pinned there.
+            let first = ui.anchor.is_none();
+            let anchor = *ui.anchor.get_or_insert((x, y));
+            if first {
+                // Once per opening of the map, or per push of the pad's stick.
+                tracing::info!(x, y, "mouse and keyboard: where the mouse stands on the map (its first move message)");
+            }
+            if !CURSOR_ACTIVE.load(Ordering::Relaxed) && mouse_moved(anchor, (x, y)) {
+                CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+                // Human-paced (a mouse move after the pad's stick): every one said.
+                tracing::info!(
+                    x,
+                    y,
+                    from_x = anchor.0,
+                    from_y = anchor.1,
+                    "mouse and keyboard: the mouse moved on the map, the map's cursor follows it"
+                );
+            }
             if let Some((dx, dy, prev_norm)) = ui.moved(x, y, norm)
                 && (dx != 0 || dy != 0)
             {
@@ -1237,5 +1302,28 @@ mod tests {
         // Non-finite or zero deltas are ignored.
         accumulate_touchpad_drag(&mut slot, f32::NAN, 0.1);
         assert_eq!(slot.unwrap().cur_norm, [0.95, 0.15]);
+    }
+
+    #[test]
+    fn the_mouse_takes_the_map_cursor_only_once_it_leaves_where_it_stood() {
+        // The message Windows sends where the cursor stands: no move.
+        assert!(!mouse_moved((960, 540), (960, 540)));
+        // A pixel or two of drift is not a move either.
+        assert!(!mouse_moved((960, 540), (961, 541)));
+        assert!(!mouse_moved((960, 540), (958, 540)));
+        // Three pixels, along one axis or both, is.
+        assert!(mouse_moved((960, 540), (963, 540)));
+        assert!(mouse_moved((960, 540), (958, 539)));
+        assert!(mouse_moved((960, 540), (1100, 700)));
+    }
+
+    #[test]
+    fn a_pushed_stick_takes_the_map_cursor_back_a_resting_one_does_not() {
+        assert!(!stick_moves_cursor(0.0, 0.0));
+        // A worn stick resting off centre.
+        assert!(!stick_moves_cursor(0.2, -0.2));
+        assert!(stick_moves_cursor(0.25, 0.0));
+        assert!(stick_moves_cursor(0.0, -1.0));
+        assert!(stick_moves_cursor(-0.7, 0.7));
     }
 }

@@ -2644,9 +2644,21 @@ pub fn handle_window_message(
     }
     if on_map {
         let route = map_route(crate::mapmouse::wheel_only(), message);
+        // Until the mouse moves on the map, the pad drives the map's cursor:
+        // no Windows cursor over it (letting the mouse go showed it where it
+        // stood, in the middle of the map's own cursor).
+        let pad_drives = route.let_go && !menu_open && !crate::mapmouse::mouse_drives_cursor();
         if route.let_go && owns_capture(target) {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
+            if pad_drives {
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            }
+        }
+        let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
+        if pad_drives && should_hide_pad_cursor(message, lparam, foreground) {
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+            return true;
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);

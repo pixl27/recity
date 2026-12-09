@@ -819,6 +819,47 @@ struct State {
     pending: Vec<Event>,
     /// Device callbacks running now: token and thread.
     running: Vec<(u64, ThreadId)>,
+    /// Each pad's left stick pushed at the last poll ([`stick_pushed_again`]).
+    map_sticks: [bool; PADS],
+}
+
+/// Whether a pad's left stick was pushed this poll after resting at the last
+/// one: the pad wants the open map's cursor back (`mapmouse::pad_moved`).
+/// `last` starts all pushed, so a stick counts only once seen at rest: a
+/// listed device whose axis rests off centre (the poll's hosts list such)
+/// never takes the cursor from the mouse.
+fn stick_pushed_again(last: &mut [bool; PADS], pads: &[Option<PadState>; PADS]) -> bool {
+    let mut again = false;
+    for (was, pad) in last.iter_mut().zip(pads) {
+        let pushed = pad.is_some_and(|p| crate::mapmouse::stick_moves_cursor(p.left_x, p.left_y));
+        again |= pushed && !*was;
+        *was = pushed;
+    }
+    again
+}
+
+#[cfg(test)]
+#[test]
+fn a_stick_takes_the_map_cursor_when_pushed_from_rest_not_while_stuck_off_centre() {
+    let rest = Some(PadState::default());
+    let pushed = Some(PadState { left_x: 0.9, ..Default::default() });
+    let mut last = [true; PADS];
+    let mut pads = [None; PADS];
+    // A device whose stick reads pushed from the first poll on: never.
+    pads[1] = pushed;
+    assert!(!stick_pushed_again(&mut last, &pads));
+    assert!(!stick_pushed_again(&mut last, &pads));
+    // A real pad: at rest, then pushed (once), then held (no more).
+    pads[0] = rest;
+    assert!(!stick_pushed_again(&mut last, &pads));
+    pads[0] = pushed;
+    assert!(stick_pushed_again(&mut last, &pads));
+    assert!(!stick_pushed_again(&mut last, &pads));
+    // Let go and pushed again: once more.
+    pads[0] = rest;
+    assert!(!stick_pushed_again(&mut last, &pads));
+    pads[0] = Some(PadState { left_y: -0.5, ..Default::default() });
+    assert!(stick_pushed_again(&mut last, &pads));
 }
 
 pub struct Hub {
@@ -873,6 +914,7 @@ impl Hub {
                 callbacks: Vec::new(),
                 pending: Vec::new(),
                 running: Vec::new(),
+                map_sticks: [true; PADS],
             }),
             returned: Condvar::new(),
         }));
@@ -1005,6 +1047,11 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        }
+        // A stick pushed on the open map gives the map's cursor back to the
+        // pad (the mouse had it, which pinned it where the mouse stood).
+        if stick_pushed_again(&mut self.map_sticks, &pads) {
+            crate::mapmouse::pad_moved();
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
