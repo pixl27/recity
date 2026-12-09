@@ -9209,7 +9209,21 @@ impl Host {
         for (handle, hosted) in drained.unbind {
             crate::texevents::linger(handle, hosted, number);
         }
-        if !drained.uploads.is_empty() {
+        // Each texture moves once to the copy state and once out of it,
+        // however many uploads of it the drain has. (Each with its texture,
+        // made here if neither the texture thread nor a slot needed it yet;
+        // one the host had no memory for has no copy and no state.) Found
+        // first: with none, no upload has a copy to make, and no list is
+        // recorded or sent.
+        let mut seen = FastSet::default();
+        let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
+            .uploads
+            .iter()
+            .map(|u| &*u.hosted)
+            .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
+            .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
+            .collect();
+        if !textures.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
             self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
@@ -9218,19 +9232,6 @@ impl Host {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
             crate::cardzones::layer(&list, true, "layer: texture uploads");
-            // Each texture moves once to the copy state and once out of it,
-            // however many uploads of it the drain has.
-            let mut seen = std::collections::BTreeSet::new();
-            // (Each with its texture, made here if neither the texture
-            // thread nor a slot needed it yet; one the host had no memory
-            // for has no copy and no state.)
-            let textures: Vec<(&crate::texevents::Hosted, &ID3D12Resource)> = drained
-                .uploads
-                .iter()
-                .map(|u| &*u.hosted)
-                .filter(|h| seen.insert(std::ptr::from_ref(*h) as usize))
-                .filter_map(|h| Some((h, h.texture(crate::texevents::Maker::Drain)?)))
-                .collect();
             let to_copy: Vec<D3D12_RESOURCE_BARRIER> = textures
                 .iter()
                 .filter(|(h, _)| h.ready())
