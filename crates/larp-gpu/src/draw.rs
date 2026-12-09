@@ -477,7 +477,7 @@ pub(crate) struct State {
     lent: Option<Box<Built>>,
     /// Single dynamic slots the list took and has not used yet, and the
     /// title heap they are of.
-    singles: (usize, Vec<u32>),
+    singles: SingleSlots,
     /// The raw view of each scratch chunk that holds lists, by the title
     /// heap and the chunk's buffer: its dynamic slot; under chunk 0, the
     /// slot that reads zeros for null constant views
@@ -755,6 +755,27 @@ mod resolved_check {
     }
 }
 
+/// The single dynamic slots a list took [`SINGLES_AT_ONCE`] at a time and
+/// has not used yet ([`State::single`]): a run of consecutive slots of the
+/// title heap `heap`, handed out in order (no vector per heap).
+#[derive(Default)]
+struct SingleSlots {
+    heap: usize,
+    remaining: std::ops::Range<u32>,
+}
+
+impl SingleSlots {
+    /// The next slot held for `heap`; none, and the run forgotten, when the
+    /// slots held are another heap's.
+    fn take(&mut self, heap: usize) -> Option<u32> {
+        if self.heap != heap {
+            *self = Self::default();
+            return None;
+        }
+        self.remaining.next()
+    }
+}
+
 /// The temporaries of a bind, kept with the list's state so that a bind
 /// allocates none (a run's profile: heap allocation 6% of the recording
 /// threads' samples). Each is emptied where it is filled; what one holds
@@ -857,7 +878,7 @@ impl State {
             }
         }
         crate::host::Reuse::reuse(&mut self.persistent);
-        self.singles.1.clear();
+        self.singles = SingleSlots::default();
         self.list_views.clear();
         self.tables_gone = true;
     }
@@ -2519,8 +2540,7 @@ impl State {
         if let Some(b) = lent.as_mut() {
             b.reuse();
         }
-        singles.0 = 0;
-        singles.1.reuse();
+        *singles = SingleSlots::default();
         list_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
@@ -6530,10 +6550,7 @@ impl State {
     /// for this list, taken [`SINGLES_AT_ONCE`] at a time and held with the
     /// list's other dynamic slots until its submission has run.
     fn single(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap) -> Option<u32> {
-        if self.singles.0 != heap_key {
-            self.singles = (heap_key, Vec::new());
-        }
-        if let Some(index) = self.singles.1.pop() {
+        if let Some(index) = self.singles.take(heap_key) {
             return Some(index);
         }
         let (first, n) = match host.dynamic(SINGLES_AT_ONCE) {
@@ -6543,7 +6560,7 @@ impl State {
         self.dynamic.push((heap_key, first, n));
         #[cfg(feature = "diagnostics")]
         crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_SINGLES, u64::from(n));
-        self.singles.1.extend((first + 1..first + n).rev());
+        self.singles = SingleSlots { heap: heap_key, remaining: first + 1..first + n };
         Some(first)
     }
 
@@ -8132,6 +8149,18 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_slots_are_taken_in_order_from_the_current_heap() {
+        let mut slots = SingleSlots { heap: 4, remaining: 12..14 };
+        assert_eq!(slots.take(4), Some(12));
+        assert_eq!(slots.take(4), Some(13));
+        assert_eq!(slots.take(4), None);
+        // Another heap's slots are dropped, not handed out.
+        let mut slots = SingleSlots { heap: 4, remaining: 14..16 };
+        assert_eq!(slots.take(5), None);
+        assert_eq!(slots.take(4), None);
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
