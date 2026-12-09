@@ -6642,18 +6642,100 @@ const SWEEP_SETTLE_MS: u64 = 5000;
 static IN_AIR: std::sync::RwLock<(Vec<(usize, usize)>, Vec<(usize, usize, usize)>)> =
     std::sync::RwLock::new((Vec::new(), Vec::new()));
 
+/// The bounds of what [`IN_AIR`] holds, for its readers to ask without its
+/// lock (whose reader count every recording thread writes).
+static IN_AIR_BOUNDS: InAirBounds = InAirBounds::new();
+
+/// The bounds `[min, max)` of a set of ranges (`min >= max`: none), under a
+/// sequence count: a seqlock with one writer at a time (under `IN_AIR`'s
+/// write lock), read with no lock at all. A reader that meets a write in
+/// progress gets no answer and asks the lock instead.
+struct InAirBounds {
+    /// Odd while a writer changes the bounds.
+    seq: std::sync::atomic::AtomicU64,
+    min: std::sync::atomic::AtomicUsize,
+    max: std::sync::atomic::AtomicUsize,
+}
+
+impl InAirBounds {
+    const fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            min: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            max: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// The writer starts: the count goes odd. Ordering: the Release fence
+    /// after the odd store pairs with the Acquire fence in
+    /// [`InAirBounds::read`]: a reader that loads a bound stored after it
+    /// sees the odd count (or a later one) at its second load.
+    fn begin(&self) -> u64 {
+        let seq = self.seq.load(Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(1), Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        seq
+    }
+
+    /// The writer is done ([`InAirBounds::begin`] gave `seq`): the new
+    /// bounds, then the count even again (Release: a reader that loads it
+    /// with Acquire sees these bounds).
+    fn end(&self, seq: u64, (min, max): (usize, usize)) {
+        self.min.store(min, Ordering::Relaxed);
+        self.max.store(max, Ordering::Relaxed);
+        self.seq.store(seq.wrapping_add(2), Ordering::Release);
+    }
+
+    /// The bounds as one writer left them; `None` while a writer is at work
+    /// or when one came between the two loads of the count.
+    fn read(&self) -> Option<(usize, usize)> {
+        let s1 = self.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            return None;
+        }
+        let min = self.min.load(Ordering::Acquire);
+        let max = self.max.load(Ordering::Acquire);
+        // Keeps the bounds' loads from moving below the second load.
+        std::sync::atomic::fence(Ordering::Acquire);
+        (self.seq.load(Ordering::Acquire) == s1).then_some((min, max))
+    }
+
+    /// Whether `[from, to)` is known to meet none of the ranges: outside
+    /// the bounds, read with no lock. False when unknown.
+    fn disjoint(&self, from: usize, to: usize) -> bool {
+        self.read().is_some_and(|(min, max)| min >= max || to <= min || from >= max)
+    }
+}
+
+/// The bounds of the ranges of `written` and `by_copy` (empty ones left
+/// out): `(usize::MAX, 0)` for none.
+fn in_air_bounds(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) -> (usize, usize) {
+    written
+        .iter()
+        .copied()
+        .chain(by_copy.iter().map(|&(_, a, b)| (a, b)))
+        .filter(|&(a, b)| a < b)
+        .fold((usize::MAX, 0), |(min, max), (a, b)| (min.min(a), max.max(b)))
+}
+
 /// The line's `written` and `by_copy` are these now.
 fn in_air_changed(written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
     let mut now = IN_AIR.write().unwrap_or_else(|e| e.into_inner());
+    let bounds = in_air_bounds(written, by_copy);
+    let seq = IN_AIR_BOUNDS.begin();
     now.0.clear();
     now.0.extend_from_slice(written);
     now.1.clear();
     now.1.extend_from_slice(by_copy);
+    IN_AIR_BOUNDS.end(seq, bounds);
 }
 
 /// Whether title memory `[from, to)` lies in what flights in the air may
 /// write (with [`late`]).
 pub(crate) fn flights_write(from: usize, to: usize) -> bool {
+    if IN_AIR_BOUNDS.disjoint(from, to) {
+        return false;
+    }
     touches(&IN_AIR.read().unwrap_or_else(|e| e.into_inner()).0, from, to)
 }
 
@@ -6662,6 +6744,10 @@ pub(crate) fn flights_write(from: usize, to: usize) -> bool {
 /// copy's buffer; a texture read-back, or another copy over the same bytes,
 /// lands in title memory only, so `copy`'s card side would not hold it).
 pub(crate) fn flights_write_only(copy: &crate::shadow::Shadow, from: usize, to: usize) -> bool {
+    // (None of them meets it: all of none are `copy`'s.)
+    if IN_AIR_BOUNDS.disjoint(from, to) {
+        return true;
+    }
     let owner = copy as *const crate::shadow::Shadow as usize;
     let now = IN_AIR.read().unwrap_or_else(|e| e.into_inner());
     now.1
@@ -20136,6 +20222,69 @@ mod group_plan_tests {
         assert_eq!(plan(&[2, 2, 4]), [ExecuteAndSignal(0, 2), ReusePreviousMark, ExecuteAndSignal(2, 4)]);
         // The first group's list was not sent: the queue is signalled as it is.
         assert_eq!(plan(&[0, 0, 3]), [SignalEmpty, ReusePreviousMark, ExecuteAndSignal(0, 3)]);
+    }
+}
+
+#[cfg(test)]
+mod in_air_bounds_tests {
+    use super::{InAirBounds, in_air_bounds};
+
+    fn set(bounds: &InAirBounds, written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) {
+        let seq = bounds.begin();
+        bounds.end(seq, in_air_bounds(written, by_copy));
+    }
+
+    #[test]
+    fn bounds_cover_the_ranges_and_answer_only_outside_them() {
+        let bounds = InAirBounds::new();
+        assert!(bounds.disjoint(0x1000, 0x2000), "nothing in the air");
+        set(&bounds, &[(0x2000, 0x3000), (0x5000, 0x6000)], &[(1, 0x2000, 0x3000)]);
+        assert_eq!(bounds.read(), Some((0x2000, 0x6000)));
+        assert!(bounds.disjoint(0x1000, 0x2000));
+        assert!(bounds.disjoint(0x6000, 0x7000));
+        // Between two ranges: inside the bounds, so the lock decides.
+        assert!(!bounds.disjoint(0x3000, 0x5000));
+        assert!(!bounds.disjoint(0x2800, 0x2900));
+        assert!(!bounds.disjoint(0x5F00, 0x6100));
+        // A copy's range alone widens them; empty ranges do not.
+        set(&bounds, &[(0x9000, 0x9000)], &[(1, 0x100, 0x200)]);
+        assert_eq!(bounds.read(), Some((0x100, 0x200)));
+        set(&bounds, &[], &[]);
+        assert!(bounds.disjoint(0x2800, 0x2900));
+        // A write in progress gives no answer.
+        let seq = bounds.begin();
+        assert_eq!(bounds.read(), None);
+        assert!(!bounds.disjoint(0, 1));
+        bounds.end(seq, (0, 0));
+        assert!(bounds.disjoint(0, 1));
+    }
+
+    #[test]
+    fn readers_never_see_bounds_of_two_writes_mixed() {
+        // Every write leaves max = min + 0x1000; a torn read would not.
+        let bounds = InAirBounds::new();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let answered = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        if let Some((min, max)) = bounds.read()
+                            && min < max
+                        {
+                            assert_eq!(max - min, 0x1000, "bounds of two writes mixed");
+                            answered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+            for i in 0..200_000usize {
+                let from = 0x1000 * (i % 97 + 1);
+                set(&bounds, &[(from, from + 0x1000)], &[]);
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert!(answered.load(std::sync::atomic::Ordering::Relaxed) > 0);
     }
 }
 
