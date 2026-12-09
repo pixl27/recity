@@ -116,6 +116,15 @@ pub(crate) struct Host {
     /// With `LARP_D3D12_DEBUG` on: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
+    /// The present queue: with frame generation on, the swap chain is made
+    /// on it ([`present_queue_wanted`]), so that each of the pictures shown
+    /// goes to the window when the pacer says (`crate::dlssfg`), not behind
+    /// whatever the graphics queue still has to run of the title's next
+    /// frame (a copy sent there waited 15-29 ms behind 37 ms of work, against
+    /// 2-3.6 ms on a second direct queue: `host/present_queue_bench.rs`).
+    present_queue: ID3D12CommandQueue,
+    /// What went to the present queue, in order ([`PresentLine`]).
+    present_line: Mutex<PresentLine>,
     /// Per-host-queue stack of open PIX `BeginEvent` scopes tagged by
     /// originating title queue owner ID (`GRAPHICS` / `COMPUTE`).
     pix_queue_events: [Mutex<crate::pix::QueueEventStack>; 2],
@@ -627,6 +636,8 @@ mod copy_stream;
 
 #[cfg(test)]
 mod copy_engine_bench;
+#[cfg(all(test, windows))]
+mod present_queue_bench;
 
 /// `copies` with every byte written once: by the last copy, in the order
 /// taken, that writes it (it holds the latest bytes). A copy part of whose
@@ -3504,6 +3515,11 @@ fn create() -> windows::core::Result<Host> {
             ..Default::default()
         })?;
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let present_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
+        let present_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -3547,6 +3563,8 @@ fn create() -> windows::core::Result<Host> {
             rtv_size,
             messages,
             presenter: Mutex::new(None),
+            present_queue,
+            present_line: Mutex::new(PresentLine { fence: present_fence, value: 0 }),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
         })
@@ -11349,7 +11367,25 @@ impl Host {
     /// reads the texture the title presents and textures of the caller's
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
-    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    /// With `after_presents`, the list waits first until the present line's
+    /// fence has that value (what the present queue still reads of the
+    /// caller's textures has been read).
+    pub(crate) fn run_own(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+        after_presents: Option<u64>,
+    ) -> windows::core::Result<()> {
+        if let Some(after) = after_presents {
+            let line = self.present_line.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: our queue and fence.
+            unsafe {
+                if line.fence.GetCompletedValue() < after {
+                    self.queues[crate::queues::GRAPHICS].Wait(&line.fence, after)?;
+                }
+            }
+        }
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -15176,8 +15212,77 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     }
 }
 
+/// What goes to the present queue ([`Host::present_queue`]): `fence` is
+/// signalled there behind each present (`value` the last).
+pub(crate) struct PresentLine {
+    fence: ID3D12Fence,
+    value: u64,
+}
+
+/// Times the present's own copy came to a swap chain made on the present
+/// queue ([`Host::present`]); from the third on, it is never made there.
+static PRESENT_QUEUE_REFUSED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether the swap chain is made on the present queue: while larp's own
+/// frame generation is asked for (`crate::dlssfg::asked_on`), which shows
+/// every frame from there, unless `LARP_PRESENT_QUEUE=0`; never with
+/// Streamline's, whose swap chain is its own. Without frame generation the
+/// presents stay where they always were, on the graphics queue: a swap
+/// chain's buffers are written only on the queue it was made on.
+fn present_queue_wanted() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| std::env::var("LARP_PRESENT_QUEUE").is_ok_and(|v| v.trim() == "0"));
+    !off && PRESENT_QUEUE_REFUSED.load(Ordering::Relaxed) < 3 && !crate::slfg::ready() && crate::dlssfg::asked_on()
+}
+
+impl Host {
+    /// Sends `list` (a closed direct list that writes the swap chain's
+    /// current buffer) to the present queue behind `after` (a fence and the
+    /// value the list's inputs are ready at), presents, and signals the
+    /// present line's fence behind it: the present's result and that value.
+    pub(crate) fn show_on_present_queue(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        after: (&ID3D12Fence, u64),
+        swap_chain: &IDXGISwapChain3,
+    ) -> (windows::core::HRESULT, u64) {
+        let mut line = self.present_line.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: our queue, a closed list, the caller's fence and our swap
+        // chain, made on this queue.
+        unsafe {
+            let _ = self.present_queue.Wait(after.0, after.1);
+            if let Ok(list) = list.cast::<ID3D12CommandList>() {
+                self.present_queue.ExecuteCommandLists(&[Some(list)]);
+            }
+            let presented = swap_chain.Present(present_interval(), present_flags());
+            line.value += 1;
+            let _ = self.present_queue.Signal(&line.fence, line.value);
+            (presented, line.value)
+        }
+    }
+
+    /// The present line's fence and the last value sent behind a present.
+    pub(crate) fn present_fence(&self) -> (ID3D12Fence, u64) {
+        let line = self.present_line.lock().unwrap_or_else(|e| e.into_inner());
+        (line.fence.clone(), line.value)
+    }
+
+    /// Waits (bounded: a removed device never signals) until every present
+    /// sent to the present queue has gone.
+    pub(crate) fn wait_presents(&self) {
+        let (fence, value) = self.present_fence();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        // SAFETY: our fence.
+        while unsafe { fence.GetCompletedValue() } < value && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_micros(200));
+        }
+    }
+}
+
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    /// Made on the present queue ([`present_queue_wanted`]).
+    on_present_queue: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -15757,6 +15862,13 @@ impl Meter {
             // SAFETY: a window handle and a buffer of that length.
             let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
             buffer.truncate(n.max(0) as usize);
+            // A swap chain made again for the same window (frame generation
+            // turned on or off) reads the caption with an earlier meter's
+            // figures on it: they are not kept.
+            let ours: Vec<u16> = " | LarpCity ".encode_utf16().collect();
+            if let Some(at) = buffer.windows(ours.len()).position(|w| w == ours.as_slice()) {
+                buffer.truncate(at);
+            }
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
@@ -17799,9 +17911,30 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            self.wait_presents();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
+            *presenter = None;
+        }
+        // Frame generation went on or off: the swap chain is made again on
+        // the queue that presents now ([`present_queue_wanted`]). Frame
+        // generation lets go of the one it had first (one swap chain a window).
+        crate::dlssfg::flip_for_test();
+        if let Some(p) = presenter.as_ref()
+            && !crate::slfg::live()
+            && p.on_present_queue != present_queue_wanted()
+        {
+            settle_now(WHY_SYNC);
+            crate::dlssfg::forget_swap_chain();
+            crate::slfg::resizing();
+            self.wait_presents();
+            tracing::info!(
+                frame,
+                present_queue = !p.on_present_queue,
+                "swap chain: made again for frame generation going {}",
+                if p.on_present_queue { "off" } else { "on" }
+            );
             *presenter = None;
         }
         if presenter.is_none() {
@@ -17819,6 +17952,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            self.wait_presents();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -17855,10 +17989,42 @@ impl Host {
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
         if !streamline
-            && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
+            && crate::dlssfg::present(
+                self,
+                &p.swap_chain,
+                p.on_present_queue,
+                shown,
+                &laid,
+                [own.0, own.1],
+                [width, height],
+                format,
+                read_now,
+            )
         {
             p.meter.frame(p.hwnd);
             return Some(false);
+        }
+        // A swap chain made on the present queue takes no copy from the
+        // graphics queue (its buffers are written only on the queue it was
+        // made on): frame generation shows every frame from there. Should one
+        // come here all the same, it is not shown, and the swap chain is made
+        // again on the graphics queue for the next (from the third time on,
+        // it is never made on the present queue again).
+        if p.on_present_queue {
+            let refused = PRESENT_QUEUE_REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::warn!(
+                frame,
+                refused,
+                "swap chain: on the present queue, but frame generation did not show this frame; not shown, and the \
+                 swap chain made again on the graphics queue{}",
+                if refused >= 3 { " for the rest of the run" } else { "" }
+            );
+            settle_now(WHY_SYNC);
+            crate::dlssfg::forget_swap_chain();
+            crate::slfg::resizing();
+            self.wait_presents();
+            *presenter = None;
+            return None;
         }
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
@@ -18085,6 +18251,11 @@ impl Host {
             let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            // Frame generation's pictures go to the window from the present
+            // queue ([`Host::present_queue`]); the title's own presents too
+            // while it is on, behind their copies on the graphics queue.
+            let on_present_queue = proxied.is_none() && present_queue_wanted();
+            let queue = if on_present_queue { &self.present_queue } else { &self.queues[crate::queues::GRAPHICS] };
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
@@ -18096,10 +18267,12 @@ impl Host {
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?
                 }
-                None => factory
-                    .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
-                    .cast::<IDXGISwapChain3>()?,
+                None => factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None)?.cast::<IDXGISwapChain3>()?,
             };
+            tracing::info!(
+                queue = if on_present_queue { "the present queue (frame generation)" } else { "the graphics queue" },
+                "swap chain: made"
+            );
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
@@ -18149,6 +18322,7 @@ impl Host {
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                on_present_queue,
                 width,
                 height,
                 format,

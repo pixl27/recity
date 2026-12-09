@@ -24,6 +24,9 @@ public partial class MainWindow : Window
     // The choices, as larp's settings file names them.
     Choices c = new();
     readonly List<RadioButton> fgButtons = new();
+    // Whether dlssg_for_sm86 is beside larp.exe (DlssFg), read once when the window opens.
+    bool dlssFg;
+    const string DlssFgTip = "DLSS Frame Generation sur la RTX 3060 Ti par dlssg_for_sm86 (proxy winmm.dll à côté de larp.exe)";
     // NVIDIA's shader heap: its choices, the card, and whether a change is being made.
     readonly List<RadioButton> heapButtons = new();
     NvHeap.Card? card;
@@ -40,6 +43,7 @@ public partial class MainWindow : Window
         // The full screen switch was a settings.ini line of earlier builds: its choice is kept.
         if (ini.Get("fullscreen") is "on" or "off") { config.Fullscreen = ini.Get("fullscreen") == "on"; config.Save(); }
         Read();
+        dlssFg = DlssFg.Ready(config.LarpDir);
         Build();
         Loaded += (_, _) => { Animate(); Refresh(); ReadHeap(); };
         tick.Tick += (_, _) => Refresh();
@@ -114,7 +118,9 @@ public partial class MainWindow : Window
             Seg(c.Fg, v => c.Fg = v, fgButtons,
                 ("off", "Off", true, ""),
                 ("fsr", "FSR 2x", true, "AMD FSR frame generation : marche sur la RTX 3060 Ti (mesuré : 60 images/s pour 30 du jeu)"),
-                ("dlss", "DLSS", false, "DLSS Frame Generation : refusée par la RTX 3060 Ti (le pilote répond 0xBAD0000B ; il faut une RTX 40 ou plus)")));
+                ("dlss", "DLSS 2x", dlssFg, dlssFg ? DlssFgTip
+                    : "DLSS Frame Generation sur RTX 30 : il faut dlssg_for_sm86 à côté de larp.exe (install-jeu.ps1 le pose) ; manque "
+                      + string.Join(", ", DlssFg.Missing(config.LarpDir)))));
         Row(RowVsync, "VSync", "Ton écran est en 100 Hz : avec VSync, 30 fps deviennent 25 (mesuré). Coupé, l'image peut déchirer.",
             Switch(c.Vsync, v => c.Vsync = v));
         Row(RowReflex, "NVIDIA Reflex", "Moins de latence à la manette. Boost garde la carte à fond.",
@@ -158,7 +164,8 @@ public partial class MainWindow : Window
     {
         foreach (var b in fgButtons)
             if ((string)b.Tag == "fsr") b.IsEnabled = c.Upscaler != "off";
-        if (c.Upscaler == "off" && c.Fg != "off")
+            else if ((string)b.Tag == "dlss") b.IsEnabled = c.Upscaler != "off" && dlssFg;
+        if ((c.Upscaler == "off" && c.Fg != "off") || (c.Fg == "dlss" && !dlssFg))
             fgButtons.First(b => (string)b.Tag == "off").IsChecked = true;
     }
 
@@ -179,7 +186,7 @@ public partial class MainWindow : Window
             });
         }
         Chip(c.Fps == "default" ? "FPS du jeu" : $"{c.Fps} FPS");
-        Chip(c.Fg == "fsr" && c.Upscaler != "off" ? "FSR FG 2x" : "Sans FG");
+        Chip(c.Upscaler == "off" ? "Sans FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => "DLSS FG 2x", _ => "Sans FG" });
         Chip(c.Vsync ? "VSync" : "Sans VSync");
         Chip(config.Fullscreen ? "Plein écran" : "Fenêtré");
         if (NvHeap.Last.Known) Chip($"Tas {(NvHeap.Last.Mb == 0 ? 512 : NvHeap.Last.Mb)} Mio");

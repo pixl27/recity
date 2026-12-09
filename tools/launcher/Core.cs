@@ -165,7 +165,7 @@ public sealed class Choices
         {
             // 40 and 60 break the picture (blocky shadows, golden hair; run f40 of 06/12): back to 30.
             Fps = ini.Get("frame_rate") is "40" or "60" ? "30" : ini.Get("frame_rate"),
-            Fg = V("frame_generation", "off") == "off" ? "off" : "fsr",
+            Fg = V("frame_generation", "off") == "off" ? "off" : V("frame_generator", "fsr") == "dlss" ? "dlss" : "fsr",
             Vsync = V("vsync", "off") == "on",
             Reflex = V("reflex", "on"),
             // The title's own output is 4K; every measured run here was at the screen's 1080p.
@@ -180,7 +180,7 @@ public sealed class Choices
         var ini = Ini.Open(settingsFile);
         ini.Set("frame_rate", Fps);
         ini.Set("frame_generation", Fg == "off" || Upscaler == "off" ? "off" : "2x");
-        if (Fg != "off") ini.Set("frame_generator", "fsr");
+        if (Fg != "off") ini.Set("frame_generator", Fg);
         ini.Set("vsync", Vsync ? "on" : "off");
         // The full screen switch of earlier builds: larp names it display_mode now, given at the start
         // (Game.Start); the old line is a key larp no longer knows.
@@ -192,6 +192,30 @@ public sealed class Choices
         ini.Save();
         Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}, vsync {Vsync}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}");
     }
+}
+
+/// <summary>
+/// DLSS frame generation on an RTX 30 / 20 card through dlssg_for_sm86 (github.com/sdli1995/dlssg_for_sm86),
+/// set beside larp.exe by install-jeu.ps1: its proxy winmm.dll (larp loads a winmm.dll beside it first), its
+/// INI and its dlssg_sm86\ folder, plus NVIDIA's nvngx_dlssg.dll, which NGX has to find in larp.exe's folder
+/// before it asks for the feature (without it NGX answers FeatureNotFound; the proxy then loads its own copy).
+/// Measured on 08/12 (RTX 3060 Ti, driver 616.92): the feature is made and evaluated at each of the title's
+/// frames.
+/// </summary>
+public static class DlssFg
+{
+    static readonly string[] Files =
+    {
+        "winmm.dll", "dlssg_sm86.ini", "nvngx_dlssg.dll",
+        Path.Combine("dlssg_sm86", "backend", "sm86_backend.dll"),
+        Path.Combine("dlssg_sm86", "kernels", "fg_kernels.dll"),
+        Path.Combine("dlssg_sm86", "runtime", "nvngx_dlssg.dll"),
+    };
+
+    /// <summary>The files missing from the folder of larp.exe, none when all are there.</summary>
+    public static List<string> Missing(string larpDir) => Files.Where(f => !File.Exists(Path.Combine(larpDir, f))).ToList();
+
+    public static bool Ready(string larpDir) => Missing(larpDir).Count == 0;
 }
 
 /// <summary>One thing a start needs, and whether it is there; `Miss` says what is wrong when it is not.</summary>
@@ -338,6 +362,8 @@ public static class Checks
             new("Runtime D3D12", File.Exists(Path.Combine(c.LarpDir, "D3D12", "D3D12Core.dll")), Path.Combine(c.LarpDir, "D3D12"), true),
             new("FSR (frame gen)", File.Exists(fsr), fsr, false),
             new("DLSS", File.Exists(dlss), dlss, false),
+            new("DLSS FG (dlssg_sm86)", DlssFg.Ready(c.LarpDir), Path.Combine(c.LarpDir, "dlssg_sm86"), false,
+                "manque " + string.Join(", ", DlssFg.Missing(c.LarpDir))),
             new("SDL3 (manettes)", File.Exists(sdl), sdl, false),
         };
         // Shown once read, and only where there is an NVIDIA driver to ask.

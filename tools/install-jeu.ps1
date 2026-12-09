@@ -5,7 +5,10 @@ param(
   [string]$Target = 'E:\larp\target\release',
   [string]$Jeu = 'E:\larp\jeu',
   [string]$Sdl = 'E:\larp\sdl',
-  [string]$Src = (Split-Path -Parent $PSScriptRoot)
+  [string]$Src = (Split-Path -Parent $PSScriptRoot),
+  # The extracted release of dlssg_for_sm86 (github.com/sdli1995/dlssg_for_sm86): DLSS frame generation on
+  # RTX 30 / 20. Left out when the folder is not there.
+  [string]$Dlssg = 'E:\larp\dl\dlssg_sm86\x'
 )
 $ErrorActionPreference = 'Stop'
 $larp = Join-Path $Jeu 'larp'
@@ -24,6 +27,19 @@ if (Test-Path $replace) {
   $to = Join-Path $larp 'shader-replace'
   if (Test-Path $to) { Remove-Item $to -Recurse -Force }
   Copy-Item $replace $to -Recurse
+}
+
+# dlssg_for_sm86: its proxy as winmm.dll (larp.exe imports winmm.dll, not version.dll, and loads one beside
+# it first), its INI (kept when already there: the player may have changed it) and its dlssg_sm86\ folder.
+# NGX looks for nvngx_dlssg.dll in larp.exe's folder before it asks for the feature (FeatureNotFound
+# without it), so the release's own NVIDIA file goes there too; the proxy loads its copy in its place.
+if (Test-Path (Join-Path $Dlssg 'dlssg_sm86\backend\sm86_backend.dll')) {
+  Copy-Item (Join-Path $Dlssg 'alternatives\winmm.dll') (Join-Path $larp 'winmm.dll') -Force
+  $ini = Join-Path $larp 'dlssg_sm86.ini'
+  if (-not (Test-Path $ini)) { Copy-Item (Join-Path $Dlssg 'dlssg_sm86.ini') $ini }
+  robocopy (Join-Path $Dlssg 'dlssg_sm86') (Join-Path $larp 'dlssg_sm86') /E /XD logs capture /NJH /NJS /NFL /NDL /NP | Out-Null
+  if ($LASTEXITCODE -ge 8) { throw "robocopy dlssg_sm86: $LASTEXITCODE" }
+  Copy-Item (Join-Path $Dlssg 'dlssg_sm86\runtime\nvngx_dlssg.dll') (Join-Path $larp 'nvngx_dlssg.dll') -Force
 }
 
 $launcher = Join-Path $Src 'tools\launcher'
