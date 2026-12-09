@@ -2525,8 +2525,10 @@ pub(super) fn shifts_line(frames: f64) {
 /// views past their memory's end, of no elements, of typeless formats
 /// without the raw flag, with strides the host has no structured buffers
 /// for. Since every buffer view of the heap is made for shaders that pick
-/// them by index, one such view ended the run.
-fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64) -> bool {
+/// them by index, one such view ended the run. A typed view also needs a
+/// format the device takes for buffers, and for unordered access (`uav`)
+/// typed stores to it ([`format_support`]).
+fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bool, width: u64, uav: bool) -> bool {
     use crate::resource::family;
     let f = format.0 as u32;
     let element = if raw {
@@ -2554,6 +2556,14 @@ fn buffer_view_ok(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw:
             .checked_add(u64::from(count))
             .and_then(|end| end.checked_mul(element))
             .is_some_and(|end| end <= width)
+        && (raw || stride > 0 || {
+            let needed = if uav {
+                D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW
+            } else {
+                D3D12_FORMAT_SUPPORT1_BUFFER
+            };
+            format_support(format).contains(needed)
+        })
 }
 
 /// How many of `count` elements of `element` bytes from `first` on lie in
@@ -3102,7 +3112,7 @@ fn buffer_srv_on(
         );
         return None;
     }
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, false) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, false, address, len, element, first);
@@ -3234,7 +3244,7 @@ fn buffer_uav(
         );
         return None;
     }
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    if !buffer_view_ok(desc.Format, first, count, stride, raw, width, true) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
         left_null(why, true, address, len, element, first);
@@ -3406,31 +3416,35 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     stores(view, unordered)
 }
 
-/// Whether the host supports typed unordered access views in `format`.
-fn typed_store(format: u32) -> bool {
-    static KNOWN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, ok)) = known.iter().find(|(f, _)| *f == format) {
-        return ok;
+/// What the host device does with `format` (`D3D12_FEATURE_FORMAT_SUPPORT`),
+/// asked once per format: the standard formats' answers are kept without a
+/// lock, for the buffer and texture views' checks. None without a host.
+fn format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
+    use std::sync::OnceLock;
+    static FORMATS: [OnceLock<D3D12_FORMAT_SUPPORT1>; 256] = [const { OnceLock::new() }; 256];
+    let kept = usize::try_from(format.0).ok().and_then(|at| FORMATS.get(at));
+    if let Some(&support) = kept.and_then(OnceLock::get) {
+        return support;
     }
-    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
-        Format: DXGI_FORMAT(format as i32),
-        ..Default::default()
+    let Some(host) = host() else {
+        return D3D12_FORMAT_SUPPORT1_NONE;
     };
-    let ok = host().is_some_and(|h| {
+    let ask = || {
+        let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
         // SAFETY: a plain query into a struct of its size.
-        unsafe {
-            h.device.CheckFeatureSupport(
+        let asked = unsafe {
+            host.device.CheckFeatureSupport(
                 D3D12_FEATURE_FORMAT_SUPPORT,
                 (&raw mut support).cast(),
                 size_of_val(&support) as u32,
             )
-        }
-        .is_ok()
-            && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
-    });
-    known.push((format, ok));
-    ok
+        };
+        if asked.is_ok() { support.Support1 } else { D3D12_FORMAT_SUPPORT1_NONE }
+    };
+    match kept {
+        Some(slot) => *slot.get_or_init(ask),
+        None => ask(),
+    }
 }
 
 /// Whether an unordered view in `format` can be made (any other view can):
@@ -3438,7 +3452,9 @@ fn typed_store(format: u32) -> bool {
 /// (NVIDIA and B5G5R5A1_UNORM: DXGI_ERROR_INVALID_CALL). Such a view is null
 /// instead: its writes are dropped.
 fn stores(format: u32, unordered: bool) -> bool {
-    if !unordered || typed_store(format) {
+    if !unordered
+        || format_support(DXGI_FORMAT(format as i32)).contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW)
+    {
         return true;
     }
     once!(format, "unordered texture view: in a format the host cannot store, its writes are dropped");
@@ -5597,6 +5613,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// vodka's: a typed buffer view is made only in a format the device
+    /// takes for buffers, and for unordered access with typed stores to it;
+    /// raw and structured views do not ask. Run alone: it makes the host.
+    #[test]
+    #[ignore = "requires a D3D12 host; run alone"]
+    fn typed_buffer_views_require_device_format_support() {
+        host().expect("a D3D12 host");
+        for format in [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT] {
+            assert!(!buffer_view_ok(format, 0, 16, 0, false, 4096, false));
+            assert!(!buffer_view_ok(format, 0, 16, 0, false, 4096, true));
+        }
+        for format in [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT] {
+            for uav in [false, true] {
+                assert!(buffer_view_ok(format, 2, 16, 0, false, 4096, uav));
+                assert!(!buffer_view_ok(format, 1020, 16, 0, false, 4096, uav));
+            }
+        }
+        let format = DXGI_FORMAT_R32G32B32_FLOAT;
+        let uav = format_support(format).contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW);
+        assert!(buffer_view_ok(format, 0, 16, 0, false, 4096, false));
+        assert_eq!(buffer_view_ok(format, 0, 16, 0, false, 4096, true), uav);
+        assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 4, 16, 0, true, 4096, true));
+        assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, true));
     }
 
     /// Only a sampler's records are taken for one in a heap of views.
