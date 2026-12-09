@@ -3,13 +3,20 @@
 //! past the bound (`LARP_CARD_WAIT_BOUND_S`) ends it with what every thread
 //! was doing ([`crate::stall::say`]), where a plain wait would hang.
 //!
-//! Every wait that comes here is for work already sent to a host queue
-//! (each queue's `Wait` is on another host queue's fence at a value whose
-//! signal was sent first, [`super::Host::behind_copies`]): nothing the CPU
-//! does later, such as making a pipeline, holds it. The bound is still
-//! generous (120 s, vodka's is 30 s): a suspended machine, a paused process
-//! or a card paging under memory pressure can stretch one wait well past
-//! what the card needs, and ending the run there would lose the game.
+//! The waits that come here are for work already sent to a host queue. The
+//! queue `Wait`s checked (behind the copies, [`super::Host::behind_copies`],
+//! the order and tile waits, the relay's fetch) are on our own fences at
+//! values whose signal was sent first, so nothing the CPU does later, such
+//! as making a pipeline, holds them; the one behind a present (`run_own`)
+//! also waits on what the display does. The bound is generous (120 s,
+//! vodka's is 30 s): a paused process or a card paging under memory
+//! pressure can stretch one wait well past what the card needs, and ending
+//! the run there would lose the game.
+//!
+//! The bound counts the slices that timed out, not the time since the wait
+//! began (vodka's `Instant`): since Windows 8 a wait's timeout leaves out
+//! time spent in low-power states, so a machine put to sleep during a wait
+//! does not end the run when it wakes.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -54,6 +61,14 @@ fn bound() -> Option<Duration> {
     *BOUND.get_or_init(|| bound_of(std::env::var("LARP_CARD_WAIT_BOUND_S").ok().as_deref()))
 }
 
+/// A watchdog slice, in milliseconds.
+const SLICE_MS: u32 = 1000;
+
+/// Whether `timed_out` slices of [`SLICE_MS`] have reached `bound`.
+fn past_bound(timed_out: u32, bound: Option<Duration>) -> bool {
+    bound.is_some_and(|bound| u128::from(timed_out) * u128::from(SLICE_MS) >= bound.as_millis())
+}
+
 /// Waits for `event`, which the card sets at a fence value; `on_slow` runs
 /// once when the wait has taken 5 s (in watchdog mode).
 pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
@@ -61,7 +76,8 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
     let start = Instant::now();
     let bound = bound();
     let mut on_slow = Some(on_slow);
-    let slice = if mode == Mode::Watchdog { 1000 } else { INFINITE };
+    let slice = if mode == Mode::Watchdog { SLICE_MS } else { INFINITE };
+    let mut timed_out = 0u32;
     loop {
         // SAFETY: the caller's event, live for the wait.
         let result = unsafe { WaitForSingleObject(event, slice) };
@@ -81,10 +97,11 @@ pub(super) fn wait(event: HANDLE, what: &str, on_slow: impl FnOnce()) {
         {
             super::fail(format_args!("host GPU device removed while waiting for {what}"));
         }
+        timed_out = timed_out.saturating_add(1);
         let elapsed = start.elapsed();
-        if bound.is_some_and(|bound| elapsed >= bound) {
+        if past_bound(timed_out, bound) {
             let context = format!(
-                "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {} s, submissions started {}, finished {}",
+                "card wait for {what} exceeded LARP_CARD_WAIT_BOUND_S after {timed_out} slices of {SLICE_MS} ms ({} s by the clock), submissions started {}, finished {}",
                 elapsed.as_secs(),
                 super::started(),
                 super::finished(),
@@ -116,6 +133,20 @@ mod tests {
         assert_eq!(bound_of(Some("30")), Some(Duration::from_secs(30)));
         assert_eq!(bound_of(Some("0")), None);
         assert_eq!(bound_of(Some("soon")), Some(Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn the_bound_counts_timed_out_slices() {
+        let bound = Some(Duration::from_secs(120));
+        assert!(!past_bound(0, bound));
+        assert!(!past_bound(119, bound));
+        assert!(past_bound(120, bound));
+        assert!(past_bound(u32::MAX, bound));
+        // a bound that is not a whole number of slices: the slice that passes it
+        assert!(!past_bound(2, Some(Duration::from_millis(2500))));
+        assert!(past_bound(3, Some(Duration::from_millis(2500))));
+        // no bound (0)
+        assert!(!past_bound(u32::MAX, None));
     }
 
     #[test]
