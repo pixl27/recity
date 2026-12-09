@@ -9283,8 +9283,11 @@ impl Host {
                 retire(buffer);
             }
         }
+        // Made again whether the record changed or not (MiniXS #469/#471):
+        // a slot made from this record before the copy (by a draw) would be
+        // taken for unchanged and keep showing what it showed then.
         for handle in drained.mirrors {
-            crate::descriptor::mirror_now(handle);
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
         }
     }
 
