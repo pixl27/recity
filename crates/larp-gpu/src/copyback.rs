@@ -223,13 +223,15 @@ pub(crate) fn mapped(
 /// (`crate::host` `HostList::layouts_submitted`), so each host texture's
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
-/// between the host queues.
-pub(crate) fn behind(
+/// between the host queues. The list is left open, with the list it is
+/// behind (`HostList::open_behind`): the submission may record more into it
+/// before `HostList::close_behind` closes it.
+pub(crate) fn behind<'a>(
     host: &Host,
-    runs: &[&HostList],
+    runs: &[&'a HostList],
     number: u64,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
+) -> Option<(&'a HostList, &'a ID3D12GraphicsCommandList)> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
@@ -256,7 +258,7 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
-    let list = last.record_behind(|list| {
+    let list = last.open_behind(|list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
         buffers::record(list, &kept);
@@ -273,7 +275,7 @@ pub(crate) fn behind(
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
     }
-    Some(list)
+    Some((last, list))
 }
 
 /// The copies into textures' readback buffers of a submission that has

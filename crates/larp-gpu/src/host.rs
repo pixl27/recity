@@ -9984,7 +9984,13 @@ impl Host {
     /// `flown`: the submission is sent ahead with [`late`]. Its compare
     /// then stores the hashes it makes (see [`flagged_pieces`] and
     /// `crate::shadow`'s notes on the relay).
-    fn card_before(&self, _runs: &[&HostList], back: &[Declared], flown: bool) -> Option<CardPlan> {
+    fn card_before(
+        &self,
+        _runs: &[&HostList],
+        back: &[Declared],
+        flown: bool,
+        tail: Option<&ID3D12GraphicsCommandList>,
+    ) -> Option<CardPlan> {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy in card memory.
@@ -10265,17 +10271,30 @@ impl Host {
         }
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
-            let Some(check) = work.check.pop().or_else(|| self.own_pair()) else {
-                fail(format_args!("no host list for the compare of host copies in the card's memory"));
+            // Behind the copies back of the submission, in their list when
+            // there is one (open behind the title lists: one list less),
+            // else in a list of its own.
+            let check = match tail {
+                Some(_) => None,
+                None => match work.check.pop().or_else(|| self.own_pair()) {
+                    Some(check) => Some(check),
+                    None => fail(format_args!("no host list for the compare of host copies in the card's memory")),
+                },
             };
-            let (allocator, list) = &check;
-            // SAFETY: the list's last run finished (its submission was
-            // waited for, and it came back after that); live buffers; the
-            // compare's own root signature.
+            let list: &ID3D12GraphicsCommandList = match (tail, &check) {
+                (Some(tail), _) => tail,
+                (None, Some((_, list))) => list,
+                (None, None) => unreachable!("a compare list was made above"),
+            };
+            // SAFETY: an open list given, or ours whose last run finished
+            // (its submission was waited for, and it came back after that);
+            // live buffers; the compare's own root signature.
             let recorded = unsafe {
-                (|| -> windows::core::Result<ID3D12CommandList> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
+                (|| -> windows::core::Result<Option<ID3D12CommandList>> {
+                    if let Some((allocator, list)) = &check {
+                        allocator.Reset()?;
+                        list.Reset(allocator, None)?;
+                    }
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
@@ -10343,15 +10362,21 @@ impl Host {
                         plan.inflight_landed = inflight.landed;
                     }
                     crate::cardzones::layer_close(list);
+                    // (The copies back's list is closed by its owner.)
+                    if check.is_none() {
+                        return Ok(None);
+                    }
                     list.Close()?;
-                    list.cast()
+                    list.cast().map(Some)
                 })()
             };
             match recorded {
-                Ok(list) => plan.check = Some(list),
+                Ok(list) => plan.check = list,
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
             }
-            plan.lists.push((true, check));
+            if let Some(check) = check {
+                plan.lists.push((true, check));
+            }
         }
         work.out += 1;
         Some(plan)
@@ -12115,12 +12140,10 @@ impl Host {
         }
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
-        // host texture's layouts are as the lists leave them.
-        if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
-                lists.push(Some(behind));
-            }
-        }
+        // host texture's layouts are as the lists leave them. Their list
+        // stays open for the compare of the card copies (`card_before`),
+        // and goes behind the title lists once that is recorded.
+        let behind = if own { None } else { crate::copyback::behind(self, runs, this_submission, &mut noted.moves) };
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         batch.refreshes.reuse();
@@ -12226,7 +12249,10 @@ impl Host {
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         let back = declared_writes(runs);
-        let card = self.card_before(runs, &back, flown);
+        let card = self.card_before(runs, &back, flown, behind.map(|(_, list)| list));
+        if let Some((owner, list)) = behind {
+            lists.push(Some(owner.close_behind(list)));
+        }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -13873,25 +13899,35 @@ impl HostList {
     }
 
     /// For `crate::copyback`: records the list that runs behind the
-    /// submission this list ends (`record` fills it) and returns it closed.
+    /// submission this list ends (`record` fills it) and returns it open.
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
-    pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
+    /// The list is left open for more behind the copies (the compare of
+    /// the card copies, `Host::card_before`): [`HostList::close_behind`]
+    /// closes it, on the same thread, before the submission is sent.
+    pub(crate) fn open_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<&ID3D12GraphicsCommandList> {
         let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
-        // SAFETY: as above; the caller records commands on live objects.
-        let recorded = unsafe {
-            self.open_side(LEASE_BEHIND, list).and_then(|()| {
-                crate::cardzones::layer(list, false, "layer: copies back behind the lists");
-                record(list);
-                crate::cardzones::layer_close(list);
-                list.Close()
-            })
-        };
+        // (As above, the list's last submission has run; the caller records
+        // commands on live objects.)
+        let recorded = self.open_side(LEASE_BEHIND, list).map(|()| {
+            crate::cardzones::layer(list, false, "layer: copies back behind the lists");
+            record(list);
+            crate::cardzones::layer_close(list);
+        });
         if let Err(e) = recorded {
             fail(format_args!("a host list of texture copies back did not record ({e})"));
         }
+        Some(list)
+    }
+
+    /// Closes the list [`HostList::open_behind`] left open: the list to send.
+    pub(crate) fn close_behind(&self, list: &ID3D12GraphicsCommandList) -> ID3D12CommandList {
+        // SAFETY: the list this list opened behind it, open.
+        if let Err(e) = unsafe { list.Close() } {
+            fail(format_args!("a host list of texture copies back did not close ({e})"));
+        }
         self.closed_side(LEASE_BEHIND);
-        Some(ID3D12CommandList::clone(&list))
+        ID3D12CommandList::clone(list)
     }
 
     /// For `crate::copyback`: copies into textures' readback buffers
