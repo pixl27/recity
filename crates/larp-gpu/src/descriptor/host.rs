@@ -2380,7 +2380,17 @@ pub(crate) fn buffer_copy_watched(
     if len == 0 {
         return None;
     }
-    let extent = buffer_extent(view);
+    Some(copy_watched_by((address, len), buffer_extent(view), |at, len| crate::shadow::found(at, len)))
+}
+
+/// [`buffer_copy_watched`] of a view that reads `(address, len)` (not
+/// empty) of the buffer `extent`, its copies looked up by `lookup`.
+#[allow(clippy::type_complexity)]
+fn copy_watched_by<T>(
+    (address, len): (u64, u64),
+    extent: Option<(u64, u64)>,
+    mut lookup: impl FnMut(u64, u64) -> Option<T>,
+) -> (Option<((T, u64, u64), (u64, u64))>, (u64, u64)) {
     let end = address.saturating_add(len);
     let watch = extent.map_or((address, end), |(base, width)| {
         (base.min(address), base.saturating_add(width.max(1)).max(end))
@@ -2389,12 +2399,12 @@ pub(crate) fn buffer_copy_watched(
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
-        && let Some(shadow) = crate::shadow::found(base, width)
+        && let Some(shadow) = lookup(base, width)
     {
-        return Some((Some(((shadow, address, len), (base, width))), watch));
+        return (Some(((shadow, address, len), (base, width))), watch);
     }
-    let found = crate::shadow::found(address, len).map(|shadow| ((shadow, address, len), (address, len)));
-    Some((found, watch))
+    let found = lookup(address, len).map(|shadow| ((shadow, address, len), (address, len)));
+    (found, watch)
 }
 
 /// [`buffer_range`] of an unordered access view of memory at `base`.
@@ -2933,7 +2943,7 @@ fn buffer_srv(
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, u32)> {
+) -> Option<Made> {
     let Some(shadow) = (if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
     } else {
@@ -2943,7 +2953,8 @@ fn buffer_srv(
         return None;
     };
     let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
-    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+    let kept = on_grid.unwrap_or_else(|| shadow.buffer.clone());
+    Some((Some(kept), shift, Some((shadow, address, len))))
 }
 
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
@@ -3162,7 +3173,7 @@ fn buffer_uav(
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, u32)> {
+) -> Option<Made> {
     use buffer_null as w;
     let Some(shadow) = (if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
@@ -3275,7 +3286,8 @@ fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
-    Some((Some(shadow.buffer.clone()), shift))
+    let kept = shadow.buffer.clone();
+    Some((Some(kept), shift, Some((shadow, address, len))))
 }
 
 /// Whether the mips and slices a view names are ones `texture` has.
@@ -3563,6 +3575,88 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    let (kept, shift, _) = make_inner(view, at)?;
+    Some((kept, shift))
+}
+
+/// What [`make_inner`] makes: [`make`]'s answer, and for a buffer shader
+/// or unordered view the host copy its making found, with the title memory
+/// (address, bytes) it was found by: the whole buffer the view is of
+/// ([`buffer_extent`]).
+type Made = (Kept, u32, Option<(crate::shadow::Found, u64, u64)>);
+
+/// [`make`], with the host copy the view reads as [`buffer_copy_by`] finds
+/// it, if the memory it was found by lies in `range` ([`resolved_by_lookup`]).
+/// The copy the making found by the whole buffer is the one
+/// [`buffer_copy_by`] finds first: it is not looked up again. (Not so with
+/// `LARP_COPY_MEMO`, whose per-list memo may answer the making with another
+/// copy: then, and for views made otherwise, it is looked up as before.)
+pub(super) fn make_resolved(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    range: Option<(u64, u64)>,
+) -> Option<(Kept, u32, Option<super::stage::Resolved>)> {
+    let (kept, shift, found) = make_inner(view, at)?;
+    let Some(range) = range else {
+        return Some((kept, shift, None));
+    };
+    let resolved = match found {
+        Some((shadow, base, width)) if !copy_memo() => {
+            buffer_range(view).and_then(|(address, len)| match resolve_after_making((base, width), (address, len), range) {
+                Resolve::Made => Some((shadow.shared(), address, len)),
+                Resolve::Lookup => crate::shadow::found(address, len).map(|copy| (copy.shared(), address, len)),
+                Resolve::Not => None,
+            })
+        }
+        _ => resolved_by_lookup(view, range),
+    };
+    Some((kept, shift, resolved))
+}
+
+/// The host copy buffer view `view` reads, as `readable` would resolve it
+/// ([`buffer_copy_by`]), if the memory it was found by lies in `[start,
+/// end)`, whose changes make the view again (not so for a view that begins
+/// past its buffer's end, found by its own range).
+pub(super) fn resolved_by_lookup(view: &View, (start, end): (u64, u64)) -> Option<super::stage::Resolved> {
+    buffer_copy_by(view)
+        .filter(|(_, (at, len))| *at >= start && at.saturating_add((*len).max(1)) <= end)
+        .map(|((copy, at, len), _)| (copy.shared(), at, len))
+}
+
+/// How [`make_resolved`] answers for a buffer view whose making found its
+/// copy by `found_by` (address, bytes: the whole buffer), the view reading
+/// `read` and its changes watched in `watch`: as [`resolved_by_lookup`]
+/// would with the same table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Resolve {
+    /// The copy the making found.
+    Made,
+    /// The copy of the range the view reads (a view that begins past its
+    /// buffer's end), looked up.
+    Lookup,
+    /// None.
+    Not,
+}
+
+/// [`Resolve`] of a buffer view: the choice [`copy_watched_by`] makes,
+/// then the filter of [`resolved_by_lookup`].
+fn resolve_after_making(found_by: (u64, u64), read: (u64, u64), watch: (u64, u64)) -> Resolve {
+    let ((base, width), (address, len), (start, end)) = (found_by, read, watch);
+    let within = |at: u64, len: u64| at >= start && at.saturating_add(len.max(1)) <= end;
+    if len == 0 {
+        Resolve::Not
+    } else if address >= base && address - base < width.max(1) {
+        if within(base, width) { Resolve::Made } else { Resolve::Not }
+    } else if within(address, len) {
+        Resolve::Lookup
+    } else {
+        Resolve::Not
+    }
+}
+
+/// [`make`]'s work, with the host copy a buffer view's making found
+/// ([`Made`]).
+fn make_inner(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Made> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -3583,7 +3677,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
-            Some((Some(shadow.buffer.clone()), 0))
+            Some((Some(shadow.buffer.clone()), 0, None))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -3631,7 +3725,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     )
                 };
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
-                Some((Some(texture.clone()), 0))
+                Some((Some(texture.clone()), 0, None))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -3699,7 +3793,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 )
             };
             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
-            Some((Some(texture.clone()), 0))
+            Some((Some(texture.clone()), 0, None))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -3710,20 +3804,20 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some((None, 0))
+            Some((None, 0, None))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some((None, 0))
+            Some((None, 0, None))
         }
         View::Placed(unordered, resource, desc) => {
             if crate::texevents::takes(view) {
-                return make_event(view, at).map(|(kept, _)| (kept, 0));
+                return make_event(view, at).map(|(kept, _)| (kept, 0, None));
             }
             if let Some(view) = placed_texture_with(view, true) {
-                let made = make(&view, at);
+                let made = make_inner(&view, at);
                 #[cfg(feature = "diagnostics")]
                 if made.is_none()
                     && let View::Shader(r, _) = view
@@ -5686,5 +5780,62 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    /// `make_resolved`'s answer from the copy the making found equals the
+    /// one looked up again as before (`copy_watched_by`, then the filter of
+    /// `resolved_by_lookup`), over random buffers, reads and watched
+    /// ranges, with a table where the whole buffer has a copy (its making
+    /// found one) and other ranges have one or not.
+    #[test]
+    fn resolving_from_the_making_answers_as_looking_up_again() {
+        type Copy = (u64, u64);
+        let table = |at: u64, len: u64| (at.wrapping_mul(31) ^ len.wrapping_mul(7)) % 3 != 0;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut cases: Vec<((u64, u64), (u64, u64), (u64, u64))> = vec![
+            // Inside the buffer, the buffer watched: the making's copy.
+            ((100, 50), (110, 10), (100, 150)),
+            // Inside, but the buffer reaches past the watched range.
+            ((100, 50), (110, 10), (105, 150)),
+            // Past the buffer's end, the read watched: its own copy.
+            ((100, 50), (200, 10), (100, 210)),
+            // Past the end, not watched.
+            ((100, 50), (200, 10), (100, 205)),
+            // Empty read, empty buffer, empty buffer at the read.
+            ((100, 50), (110, 0), (0, 1000)),
+            ((100, 0), (101, 4), (0, 1000)),
+            ((100, 0), (100, 4), (0, 1000)),
+        ];
+        for _ in 0..20_000 {
+            let base = next(64);
+            let start = next(128);
+            cases.push(((base, next(32)), (next(128), next(32)), (start, start + next(128))));
+        }
+        for (found_by, read, watch) in cases {
+            let (base, width) = found_by;
+            let (address, len) = read;
+            // The making found the whole buffer's copy: the table has it.
+            let lookup = |at: u64, l: u64| ((at, l) == found_by || table(at, l)).then_some((at, l));
+            let before: Option<(Copy, u64, u64)> = if len == 0 {
+                None
+            } else {
+                copy_watched_by(read, Some(found_by), lookup)
+                    .0
+                    .filter(|(_, (at, l))| *at >= watch.0 && at.saturating_add((*l).max(1)) <= watch.1)
+                    .map(|(copy, _)| copy)
+            };
+            let now = match resolve_after_making(found_by, read, watch) {
+                Resolve::Made => Some(((base, width), address, len)),
+                Resolve::Lookup => lookup(address, len).map(|copy| (copy, address, len)),
+                Resolve::Not => None,
+            };
+            assert_eq!(now, before, "buffer {found_by:?}, read {read:?}, watched {watch:?}");
+        }
     }
 }
