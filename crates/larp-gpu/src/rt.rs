@@ -2877,6 +2877,63 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
+/// Whether top levels and bottom levels that take no updates are built for fast tracing
+/// (`LARP_RT_FAST_TRACE`, on unless `0` or `off`).
+fn fast_trace_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("LARP_RT_FAST_TRACE").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
+
+/// The host's build flags for the title's `flags`: with [`fast_trace_on`], a top level and a
+/// bottom level without ALLOW_UPDATE prefer fast tracing (in place of fast building, the two
+/// exclusive). Made the same way for the prebuild that sizes a structure, its build and its
+/// updates (all through [`host_inputs`]; whether it applies does not depend on PERFORM_UPDATE),
+/// so the sizes the title is told are the ones the builds take.
+fn fast_trace_flags(top: bool, flags: u32) -> u32 {
+    with_fast_trace(fast_trace_on(), top, flags)
+}
+
+fn with_fast_trace(on: bool, top: bool, flags: u32) -> u32 {
+    let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
+    if on && (top || flags & allow_update == 0) {
+        let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
+        let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
+        (flags & !fast_build) | fast_trace
+    } else {
+        flags
+    }
+}
+
+#[cfg(test)]
+mod fast_trace_tests {
+    use super::with_fast_trace;
+
+    #[test]
+    fn fast_trace_replaces_fast_build_for_tops_and_static_bottoms_only() {
+        const ALLOW_UPDATE: u32 = 0x1;
+        const ALLOW_COMPACTION: u32 = 0x2;
+        const FAST_TRACE: u32 = 0x4;
+        const FAST_BUILD: u32 = 0x8;
+        const PERFORM_UPDATE: u32 = 0x20;
+        // a static bottom level
+        assert_eq!(with_fast_trace(true, false, FAST_BUILD | ALLOW_COMPACTION), FAST_TRACE | ALLOW_COMPACTION);
+        // an updatable bottom level, its build and its update: unchanged
+        assert_eq!(with_fast_trace(true, false, ALLOW_UPDATE | FAST_BUILD), ALLOW_UPDATE | FAST_BUILD);
+        assert_eq!(
+            with_fast_trace(true, false, ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE),
+            ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE
+        );
+        // a top level, its build and its update the same way
+        assert_eq!(with_fast_trace(true, true, ALLOW_UPDATE | FAST_BUILD), ALLOW_UPDATE | FAST_TRACE);
+        assert_eq!(
+            with_fast_trace(true, true, ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE),
+            ALLOW_UPDATE | FAST_TRACE | PERFORM_UPDATE
+        );
+        // off: the title's flags
+        assert_eq!(with_fast_trace(false, true, FAST_BUILD), FAST_BUILD);
+    }
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -2892,7 +2949,7 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(top, flags) as i32),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
