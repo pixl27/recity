@@ -342,9 +342,65 @@ fn current_thread() -> *mut c_void {
 }
 
 /// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// threads run (the module's text), and gives it the console's handling of
+/// denormal floats ([`console_float_mode`]). Called first by such a thread.
 pub fn title_thread() {
+    console_float_mode();
     bind(current_thread(), Side::Title);
+}
+
+/// MXCSR's flush-to-zero (results) and denormals-are-zero (inputs) bits.
+#[cfg(target_arch = "x86_64")]
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// Whether title threads get [`FTZ_DAZ`]: yes unless `LARP_DENORMALS=keep`.
+/// From vodka (b7669275): a denormal operand costs the host's SSE units a
+/// microcode assist of a hundred cycles and more, which the title's mixer and
+/// physics can meet by the thousand; flushed, they cost what any float does.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let keep = std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
+        tracing::info!(
+            flush = !keep,
+            "title threads: denormal floats flushed to zero (LARP_DENORMALS=keep keeps them)"
+        );
+        !keep
+    })
+}
+
+/// Sets this thread's [`FTZ_DAZ`] bits, unless [`flush_denormals`] says not.
+pub(crate) fn console_float_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and writes this thread's SSE control word; only the
+        // two denormal bits change.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+/// A title thread's start routine and its parameter, for [`title_start`].
+struct Start {
+    start: extern "system" fn(*mut c_void) -> u32,
+    parameter: *mut c_void,
+}
+
+/// Where a title image's new thread starts: [`console_float_mode`] first,
+/// then the title's own start routine.
+extern "system" fn title_start(start: *mut c_void) -> u32 {
+    // SAFETY: made by [`CreateThread`] with `Box::into_raw`, for this thread
+    // alone.
+    let Start { start, parameter } = *unsafe { Box::from_raw(start.cast::<Start>()) };
+    console_float_mode();
+    start(parameter)
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
@@ -377,7 +433,9 @@ const CREATE_SUSPENDED: u32 = 4;
 
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
-/// unless the title asked for it suspended.
+/// unless the title asked for it suspended. It starts in [`title_start`]
+/// (the console's float mode, then the title's routine) where
+/// [`flush_denormals`] says so.
 pub extern "system" fn CreateThread(
     attributes: *const c_void,
     stack: usize,
@@ -387,18 +445,47 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
-    }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let (start, parameter, wrapped) = if !start.is_null() && flush_denormals() {
+        // SAFETY: the title passes a thread start routine of this signature.
+        let routine = unsafe { std::mem::transmute::<*const c_void, extern "system" fn(*mut c_void) -> u32>(start) };
+        let wrapped = Box::into_raw(Box::new(Start { start: routine, parameter }));
+        (title_start as *const c_void, wrapped.cast::<c_void>(), Some(wrapped))
+    } else {
+        (start, parameter, None)
+    };
+    let bind_first = bound_to().is_some();
+    let thread = create(attributes, stack, start, parameter, if bind_first { flags | CREATE_SUSPENDED } else { flags }, id);
     if thread.is_null() {
+        if let Some(wrapped) = wrapped {
+            // SAFETY: no thread was made to take it.
+            drop(unsafe { Box::from_raw(wrapped) });
+        }
         return thread;
     }
-    bind(thread, Side::Title);
-    if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    if bind_first {
+        bind(thread, Side::Title);
+        if flags & CREATE_SUSPENDED == 0 {
+            host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+        }
     }
     thread
+}
+
+/// The title asking Windows to stop boosting its threads' priority when they
+/// wake: refused (answered as done) unless `LARP_PRIORITY_BOOST=0` or
+/// `allow`, so a thread woken by an event gets the processor sooner. From
+/// vodka (b7669275).
+pub extern "system" fn SetProcessPriorityBoost(process: *mut c_void, disable: i32) -> i32 {
+    static KEEP: OnceLock<bool> = OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        !std::env::var("LARP_PRIORITY_BOOST").is_ok_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("allow"))
+    });
+    if keep && disable != 0 {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| tracing::info!("priority boost: the title's call to turn it off is not passed on (LARP_PRIORITY_BOOST=allow passes it)"));
+        return 1;
+    }
+    host!("kernel32.dll", "SetProcessPriorityBoost": extern "system" fn(*mut c_void, i32) -> i32)(process, disable)
 }
 
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
@@ -542,7 +629,12 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetProcessPriorityBoost),
+        ],
     }
 }
 
