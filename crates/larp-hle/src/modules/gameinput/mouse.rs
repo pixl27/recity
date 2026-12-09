@@ -5077,6 +5077,59 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_retake_nudge_in_flight_loses_to_focus_loss_f10_and_mouse_keyboard_off() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1004;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        let nudged_after_map_let_go = || {
+            MAP_RELEASED.store(true, Ordering::Relaxed);
+            let _ = MockOsGuard::take_ops();
+            retake_after_release();
+            assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::PostCursorSync(TEST_RAW)]);
+        };
+        assert!(set_capture(hwnd, true));
+        set_capture(hwnd, false);
+
+        // Focus moves to another window between the nudge and its arrival: no capture.
+        nudged_after_map_let_go();
+        MockOsGuard::set_foreground(0x2222);
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        MockOsGuard::set_foreground(TEST_RAW);
+        FOCUS_RELEASED.store(false, Ordering::Relaxed);
+
+        // F10 opens between the nudge and its arrival: no capture, and the let-go
+        // waits for the menu to close.
+        nudged_after_map_let_go();
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        crate::settings::set_menu_open_for_test(false);
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+
+        // Mouse & Keyboard turned off between the nudge and its arrival: no capture,
+        // and the poll stops nudging while it stays off.
+        nudged_after_map_let_go();
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn presenter_hwnd_captures_retargets_raw_input_and_handles_f10_focus_and_teardown() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
