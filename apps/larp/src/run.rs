@@ -220,6 +220,7 @@ pub fn run(
     larp_loader::report_crashes();
     larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
+    larp_hle::modules::kernel::save_pipelines_on_console_close();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
