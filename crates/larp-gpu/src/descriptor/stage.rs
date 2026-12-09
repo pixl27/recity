@@ -289,6 +289,9 @@ pub(crate) struct FrameSet {
     /// Its number, never 0 and never another set's: what a record that
     /// carries one of its slots names it by.
     serial: u64,
+    /// Where its views' memory may lie, for a change to pass the set by
+    /// without its lock ([`changed`]).
+    filter: RangeFilter,
     inner: Mutex<SetInner>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -300,8 +303,112 @@ unsafe impl Sync for FrameSet {}
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
+    /// Its views' memory and slots, `(start, end, slot)`, side by side for
+    /// [`changed`] to scan without going through each `Arc<Framed>`.
+    ranges: Vec<(u64, u64, u32)>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
+}
+
+/// The memory a set's views may lie in, told without a lock: the lowest
+/// start and highest end, and a 256-bit bloom filter of the 64 KiB blocks
+/// they touch (or, once a view spans more than [`Self::BLOOM_MAX_BLOCKS`]
+/// blocks, the bounds alone). [`Self::may_meet`] is false only for memory
+/// no recorded range meets: it may say true for memory none does, never
+/// false for memory one does.
+///
+/// Every field only grows (bits set, bounds widened, `wide` set) while the
+/// set lives. A view is recorded ([`FrameSet::add`]) before it is among
+/// the set's views and before its making's check of the change log
+/// ([`Mine::frame`]); [`changed`] counts its change ([`SEQ`]) before it
+/// reads a filter. All of these are SeqCst, so in their single order
+/// either the change's reads come after the record (and it looks through
+/// the set, under its lock, as before), or the making's check comes after
+/// the change's count and finds it in the log. (A record that finds a
+/// field covering it already writes nothing: the SeqCst load that read the
+/// covering write comes after that write in the order, which is enough.)
+struct RangeFilter {
+    min: AtomicU64,
+    max: AtomicU64,
+    bloom: [AtomicU64; 4],
+    wide: AtomicBool,
+}
+
+impl RangeFilter {
+    const BLOCK_SHIFT: u32 = 16;
+    const BLOOM_MAX_BLOCKS: u64 = 8;
+    /// A change over more blocks than this is taken to meet the set.
+    const QUERY_MAX_BLOCKS: u64 = 64;
+
+    const fn new() -> Self {
+        Self {
+            min: AtomicU64::new(u64::MAX),
+            max: AtomicU64::new(0),
+            bloom: [const { AtomicU64::new(0) }; 4],
+            wide: AtomicBool::new(false),
+        }
+    }
+
+    /// The word and bit of `block` in [`Self::bloom`].
+    fn block_bit(block: u64) -> (usize, u64) {
+        let h = block.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56;
+        ((h >> 6) as usize, 1u64 << (h & 63))
+    }
+
+    /// A view's memory `[start, end)`. (An empty one, which a view's range
+    /// never is, meets a change around its start in the scan of
+    /// [`changed`]: recorded as its first byte, not left out as by vodka.)
+    fn record(&self, start: u64, end: u64) {
+        let end = end.max(start.saturating_add(1));
+        if end <= start {
+            return;
+        }
+        if start < self.min.load(SeqCst) {
+            self.min.fetch_min(start, SeqCst);
+        }
+        if end > self.max.load(SeqCst) {
+            self.max.fetch_max(end, SeqCst);
+        }
+        let first = start >> Self::BLOCK_SHIFT;
+        let last = (end - 1) >> Self::BLOCK_SHIFT;
+        if last - first >= Self::BLOOM_MAX_BLOCKS {
+            if !self.wide.load(SeqCst) {
+                self.wide.store(true, SeqCst);
+            }
+            return;
+        }
+        // (SeqCst, not vodka's Relaxed: a record that skips its bits
+        // because `wide` is set relies on a change seeing `wide`.)
+        if self.wide.load(SeqCst) {
+            return;
+        }
+        for b in first..=last {
+            let (word, bit) = Self::block_bit(b);
+            if self.bloom[word].load(SeqCst) & bit == 0 {
+                self.bloom[word].fetch_or(bit, SeqCst);
+            }
+        }
+    }
+
+    /// Whether a change of `[start, end)` (not empty) may meet a recorded
+    /// range.
+    fn may_meet(&self, start: u64, end: u64) -> bool {
+        if self.min.load(SeqCst) >= end || self.max.load(SeqCst) <= start {
+            return false;
+        }
+        if self.wide.load(SeqCst) {
+            return true;
+        }
+        let first = start >> Self::BLOCK_SHIFT;
+        let last = (end - 1) >> Self::BLOCK_SHIFT;
+        if last - first >= Self::QUERY_MAX_BLOCKS {
+            return true;
+        }
+        (first..=last).any(|b| {
+            let (word, bit) = Self::block_bit(b);
+            self.bloom[word].load(SeqCst) & bit != 0
+        })
+    }
 }
 
 /// Sets not yet ended, now (the slots they hold are counted from
@@ -320,7 +427,11 @@ static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 impl FrameSet {
     fn new() -> Arc<Self> {
         SETS[0].fetch_add(1, Relaxed);
-        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::default() });
+        let set = Arc::new(FrameSet {
+            serial: SERIALS.fetch_add(1, Relaxed),
+            filter: RangeFilter::new(),
+            inner: Mutex::default(),
+        });
         let mut open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
         open.retain(|s| s.strong_count() > 0);
         open.push(Arc::downgrade(&set));
@@ -345,6 +456,9 @@ impl FrameSet {
         if framed.range.1 > FRAMED_TO.load(SeqCst) {
             FRAMED_TO.fetch_max(framed.range.1, SeqCst);
         }
+        // So too in the set's filter ([`RangeFilter`]).
+        let range = framed.range;
+        self.filter.record(range.0, range.1);
         let framed = Arc::new(framed);
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
@@ -355,6 +469,7 @@ impl FrameSet {
         {
             inner.resources.push(resource);
         }
+        inner.ranges.push((range.0, range.1, slot));
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
     }
@@ -463,7 +578,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, ranges: _ } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -664,13 +779,35 @@ pub(crate) fn changed(start: u64, end: u64) {
         return;
     }
     let Some(heap) = heap() else { return };
-    let sets: Vec<Arc<FrameSet>> =
-        OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
-    for set in sets {
+    // The open sets, the first 16 on the stack (no allocation for the
+    // usual few: one per recording thread).
+    let mut on_stack: [Option<Arc<FrameSet>>; 16] = [const { None }; 16];
+    let mut on_stack_len = 0;
+    let mut spill: Vec<Arc<FrameSet>> = Vec::new();
+    {
+        let open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
+        for set in open.iter().filter_map(Weak::upgrade) {
+            if on_stack_len < on_stack.len() {
+                on_stack[on_stack_len] = Some(set);
+                on_stack_len += 1;
+            } else {
+                spill.push(set);
+            }
+        }
+    }
+    for set in on_stack[..on_stack_len].iter().flatten().chain(&spill) {
+        // A set none of whose views' memory it may meet is passed by
+        // without its lock ([`RangeFilter`]: read after the count).
+        if !set.filter.may_meet(start, end) {
+            continue;
+        }
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
-        count_n(N::LookedFramed, inner.framed.len() as u64);
-        for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
-            if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
+        count_n(N::LookedFramed, inner.ranges.len() as u64);
+        for &(from, to, slot) in &inner.ranges {
+            if from < end
+                && start < to
+                && heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok()
+            {
                 moved_now();
                 count(N::Cleared);
             }
@@ -2949,5 +3086,90 @@ mod tests {
         let found = told.recv_timeout(std::time::Duration::from_secs(10));
         drop(held);
         assert_eq!(found, Ok(true), "the look waited for the held read lock, or found nothing");
+    }
+
+    /// vodka's (c446437e): no false negative at the bounds, across blocks,
+    /// and once a wide view turns the bloom filter off.
+    #[test]
+    fn range_filter_never_has_false_negatives_across_edges_and_wide_ranges() {
+        let filter = RangeFilter::new();
+        assert!(!filter.may_meet(0, u64::MAX));
+        // Single-block and multi-block views (up to BLOOM_MAX_BLOCKS = 8).
+        let recorded = [
+            (0x10_0000u64, 0x10_0400u64),
+            (0x20_F000, 0x22_1000), // spans 3 blocks
+            (0x50_0000, 0x57_FFFF), // spans 8 blocks (max bloom)
+        ];
+        for &(a, b) in &recorded {
+            filter.record(a, b);
+        }
+        assert!(!filter.wide.load(Relaxed));
+        // Exact non-overlapping boundaries below min / above max reject.
+        assert!(!filter.may_meet(0x0F_0000, 0x10_0000));
+        assert!(!filter.may_meet(0x57_FFFF, 0x60_0000));
+        // Every recorded range and sub-range/overlap matches.
+        for &(a, b) in &recorded {
+            assert!(filter.may_meet(a, b));
+            assert!(filter.may_meet(a.saturating_sub(16), a + 1));
+            assert!(filter.may_meet(b - 1, b + 16));
+            assert!(filter.may_meet((a + b) / 2, (a + b) / 2 + 1));
+        }
+        // A very wide query (> QUERY_MAX_BLOCKS) inside [min, max) matches.
+        assert!(filter.may_meet(0x10_0000, 0x58_0000));
+        // A disjoint hole in the middle whose blocks hash to unset bits is
+        // rejected.
+        let rejected = (0x30u64..0x4Fu64).filter(|&blk| !filter.may_meet(blk << 16, (blk + 1) << 16)).count();
+        assert!(rejected > 20, "expected the bloom filter to reject most disjoint interior blocks, rejected {rejected}");
+        // A view over more than 8 blocks turns `wide` on, still with no
+        // false negative.
+        filter.record(0x80_0000, 0x90_0000);
+        assert!(filter.wide.load(Relaxed));
+        assert!(filter.may_meet(0x85_0000, 0x85_0100));
+        assert!(!filter.may_meet(0x90_0000, 0xA0_0000));
+    }
+
+    /// The filter never passes a set by for a change the linear scan of its
+    /// views finds meeting one, over random sets of views and changes of
+    /// every size (within a block, across blocks, wider than the bloom
+    /// filter or the query limit, empty views), and it does pass sets by.
+    #[test]
+    fn range_filter_never_rejects_a_change_the_scan_finds() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let mut passed_by = 0;
+        for _ in 0..2_000 {
+            let filter = RangeFilter::new();
+            let mut views = Vec::new();
+            for _ in 0..1 + next(24) {
+                let start = next(64 << 16);
+                let len = match next(4) {
+                    0 => next(0x100),
+                    1 => next(4 << 16),
+                    2 => next(12 << 16),
+                    _ => 1,
+                };
+                filter.record(start, start + len);
+                views.push((start, start + len));
+            }
+            for _ in 0..64 {
+                let start = next(80 << 16);
+                let len = 1 + match next(3) {
+                    0 => next(0x400),
+                    1 => next(8 << 16),
+                    _ => next(96 << 16),
+                };
+                let end = start + len;
+                let met = views.iter().any(|&(from, to)| from < end && start < to);
+                let may = filter.may_meet(start, end);
+                assert!(may || !met, "change {start:#x}..{end:#x} meets one of {views:x?} but the filter rejects it");
+                passed_by += usize::from(!may);
+            }
+        }
+        assert!(passed_by > 0, "the filter never passes a set by");
     }
 }
