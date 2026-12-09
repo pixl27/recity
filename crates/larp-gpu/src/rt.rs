@@ -3056,13 +3056,27 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             indices.chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
         })
         .sum();
+    // Whether a pass of ours was recorded. Invariant: once it is true, a global unordered
+    // access barrier was recorded in this call before our first pass (before the decoders, or
+    // the instance pass's first wait), which orders the title's work before the call (the
+    // skinned vertices, instance descriptions and structures the builds read or write): the
+    // builds then need no barrier of their own before them.
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
+    // The instance arrays written by the instance pass in this call (when it binds, when it
+    // waits).
+    let mut instances_prepared = InstanceBatch::default();
     if decoded > 0
         && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
     {
-        // SAFETY: a live buffer.
-        let base = unsafe { out.GetGPUVirtualAddress() };
+        // The decoders read title memory that the title's shaders may have written (packed
+        // indices, quantised positions), as the builds do: after all of the title's work
+        // before the call.
+        // SAFETY: an open list and a live buffer.
+        let base = unsafe {
+            l.list.ResourceBarrier(&[uav_barrier()]);
+            out.GetGPUVirtualAddress()
+        };
         let mut at = 0u64;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
@@ -3143,7 +3157,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
         // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
-        ready.copies.instances.bind(l);
+        // The pass is bound (and the counters' view set) once for the call's dispatches.
+        let (first, wait) = instances_prepared.push(array.at, passes);
+        if first {
+            ready.copies.instances.bind(l);
+            l.keep(&ready.counts);
+        }
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, table, offsets);
@@ -3156,29 +3175,37 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
             l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
             l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
-            l.list.SetComputeRootUnorderedAccessView(
-                5,
-                ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
-            );
+            if first {
+                l.list.SetComputeRootUnorderedAccessView(
+                    5,
+                    ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
+                );
+            }
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+            match wait {
+                InstanceWait::None => {}
+                // The title's work before the call (its instance descriptions).
+                InstanceWait::PriorWork => l.list.ResourceBarrier(&[uav_barrier()]),
+                // An array written again in place in this call: after the dispatch that wrote
+                // it before.
+                InstanceWait::SameArray => l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]),
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
-        l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
         tables.push((k, (out.clone(), holds, ranges)));
         written.push(out);
     }
     if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier_for(&ready.counts));
-        barriers.push(uav_barrier_for(&ready.copies._pool));
-        barriers.extend(written.iter().map(|w| {
-            transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
-        }));
+        // The decoded inputs and instance descriptions, for the builds and the position copies
+        // (a transition out of unordered access ends the writes to that buffer). The instance
+        // arrays and counters written into the pool are ordered for later work by the global
+        // barrier after the builds, or the one at the returns below when there is none.
+        let barriers: Vec<_> = written
+            .iter()
+            .map(|w| transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+            .collect();
         // SAFETY: an open list, live buffers in unordered access.
         unsafe { l.list.ResourceBarrier(&barriers) };
         for w in &written {
@@ -3188,8 +3215,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // The builds.
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
-    let mut scratch_at: Vec<Result<u64, u64>> = Vec::new();
+    // offset in it, for a rehydrate), with the bytes of its scratch and of its result.
+    let mut build_memory: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3274,7 +3301,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-            match job.scratch {
+            let scratch = match job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
                 Some((_, range)) if need > range => {
@@ -3282,18 +3309,20 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => scratch_at.push(Ok(at)),
+                Some((at, _)) => Ok(at),
                 None => {
-                    scratch_at.push(Err(scratch_len));
+                    let at = scratch_len;
                     scratch_len += need.max(1).next_multiple_of(256);
+                    Err(at)
                 }
-            }
+            };
             // (a range of a slab keeps its size; an update keeps the structure's)
             let size = match &lease {
                 Some(l) => l.len,
                 None if updating => m.get(&job.dest).map_or(info.ResultDataMaxSizeInBytes, |s| s.size),
                 None => info.ResultDataMaxSizeInBytes,
             };
+            build_memory.push((scratch, need, size));
             l.keep(&resource);
             let span = job.span.as_ref().map(|s| s.0.clone());
             keep_span(l, &span);
@@ -3429,7 +3458,16 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
         }
     }
+    // With no build recorded, the instance arrays written above are ordered for the title's
+    // work after the call (its walks read them) here.
+    let arrays_done = || {
+        if !instances_prepared.arrays.is_empty() {
+            // SAFETY: an open list.
+            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+        }
+    };
     if descs.is_empty() {
+        arrays_done();
         return passes;
     }
     // The layer's scratch, for a rehydrate call's builds.
@@ -3443,21 +3481,30 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             for (_, k, _) in &descs {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
             }
+            drop(m);
+            arrays_done();
             return passes;
         };
         Some(scratch)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // One barrier for the builds and the copies of the positions: both read what shaders
-    // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    // The builds and the copies of the positions read what shaders wrote earlier on this list
+    // (skinned vertices), and a copy written again in place may have been read by a dispatch
+    // before it: one global barrier orders the title's work before them, unless a pass of
+    // ours already put one before itself in this call (`passes`); the transitions above end
+    // our passes' writes the builds read.
+    let mut before = Vec::with_capacity(2);
+    if !passes {
+        before.push(uav_barrier());
+    }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
+    if !before.is_empty() {
+        // SAFETY: an open list; the post-build buffer is new, in the common state.
+        unsafe { l4.ResourceBarrier(&before) };
+    }
     l.used_pipeline("[layer: host ray-tracing builds]");
     // The copies of the positions, from what the builds read.
     if !writes.is_empty() {
@@ -3470,18 +3517,38 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     unsafe {
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        for ((desc, _, slot), at) in descs.iter_mut().zip(&scratch_at) {
-            desc.ScratchAccelerationStructureData = match *at {
+        // (one build has nothing to wait for in its call)
+        let mut batch = (descs.len() > 1).then(BuildBatch::default);
+        for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
+            desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
                 Err(offset) => base + offset,
             };
+            if batch.as_mut().is_some_and(|batch| {
+                batch.push(
+                    jobs[*k].top,
+                    desc.DestAccelerationStructureData,
+                    result_size,
+                    desc.ScratchAccelerationStructureData,
+                    scratch_size,
+                )
+            }) {
+                l4.ResourceBarrier(&[uav_barrier()]);
+            }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // The builds (and the pool's arrays and copies) for what follows, and the compacted
+        // sizes for [`give_sizes`]' copies out of the post-build buffer.
+        let mut after = Vec::with_capacity(2);
+        after.push(uav_barrier());
+        if let Some(p) = &post {
+            after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
+        }
+        l4.ResourceBarrier(&after);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3492,6 +3559,131 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     drop(jobs);
     passes
+}
+
+/// The instance arrays the instance pass wrote in one [`record_jobs`] call: dispatches that
+/// write different arrays of the pool can run together (the counters they also write take
+/// atomic adds).
+#[derive(Default)]
+struct InstanceBatch {
+    arrays: std::collections::HashSet<u64>,
+}
+
+/// What an instance dispatch waits for ([`InstanceBatch::push`]).
+#[derive(Debug, PartialEq, Eq)]
+enum InstanceWait {
+    None,
+    /// The title's work before the call: a global barrier.
+    PriorWork,
+    /// The dispatch that wrote the same array before in the call: the pool's barrier.
+    SameArray,
+}
+
+impl InstanceBatch {
+    /// A dispatch writing the array at pool offset `at`: whether it is the call's first (the
+    /// pass is bound then), and what it waits for. `already_ordered`: a global barrier was
+    /// put before an earlier pass of the call.
+    fn push(&mut self, at: u64, already_ordered: bool) -> (bool, InstanceWait) {
+        let first = self.arrays.is_empty();
+        let repeated = !self.arrays.insert(at);
+        let wait = if first && !already_ordered {
+            InstanceWait::PriorWork
+        } else if repeated {
+            // The pool's barrier orders every write to the pool before it, so only the array
+            // about to be written is remembered for the interval that starts.
+            self.arrays.clear();
+            self.arrays.insert(at);
+            InstanceWait::SameArray
+        } else {
+            InstanceWait::None
+        };
+        (first, wait)
+    }
+}
+
+/// The builds of one [`record_jobs`] call since the last barrier between them: builds of one
+/// level may run together while their results and their scratch are apart (an update here
+/// reads its own destination only); a top level may read any bottom level mapped, so a change
+/// of level waits too.
+#[derive(Default)]
+struct BuildBatch {
+    top: Option<bool>,
+    results: BTreeMap<u64, u64>,
+    scratch: BTreeMap<u64, u64>,
+}
+
+impl BuildBatch {
+    /// Adds a build (its level, result and scratch ranges): whether an unordered access
+    /// barrier must come before it.
+    fn push(&mut self, top: bool, dest: u64, result_size: u64, scratch: u64, scratch_size: u64) -> bool {
+        let dest_end = dest.saturating_add(result_size.max(1));
+        let scratch_end = scratch.saturating_add(scratch_size.max(1));
+        let overlaps =
+            |ranges: &BTreeMap<u64, u64>, at, end| ranges.range(..end).next_back().is_some_and(|(_, &last_end)| at < last_end);
+        let barrier = self.top.is_some_and(|old| old != top)
+            || overlaps(&self.results, dest, dest_end)
+            || overlaps(&self.scratch, scratch, scratch_end);
+        if barrier {
+            self.results.clear();
+            self.scratch.clear();
+        }
+        self.top = Some(top);
+        self.results.insert(dest, dest_end);
+        self.scratch.insert(scratch, scratch_end);
+        barrier
+    }
+}
+
+#[cfg(test)]
+mod build_batch_tests {
+    use super::{BuildBatch, InstanceBatch, InstanceWait};
+
+    #[test]
+    fn instance_dispatches_bind_once_and_wait_for_prior_work_or_a_reused_array() {
+        let mut instances = InstanceBatch::default();
+        assert_eq!(instances.push(0x1000, false), (true, InstanceWait::PriorWork));
+        assert_eq!(instances.push(0x2000, true), (false, InstanceWait::None));
+        assert_eq!(instances.push(0x1000, true), (false, InstanceWait::SameArray));
+        assert_eq!(instances.push(0x2000, true), (false, InstanceWait::None));
+        assert_eq!(instances.push(0x2000, true), (false, InstanceWait::SameArray));
+
+        // After the decoders' barrier the first dispatch waits for nothing more.
+        let mut with_decodes = InstanceBatch::default();
+        assert_eq!(with_decodes.push(0x1000, true), (true, InstanceWait::None));
+    }
+
+    #[test]
+    fn builds_share_an_end_barrier_until_result_scratch_or_level_changes() {
+        let mut batch = BuildBatch::default();
+        assert!(!batch.push(false, 0x1000, 0x100, 0x8000, 0x100));
+        assert!(!batch.push(false, 0x1100, 0x100, 0x8100, 0x100));
+        // scratch 0x8180.. meets 0x8100..0x8200
+        assert!(batch.push(false, 0x1200, 0x100, 0x8180, 0x100));
+        assert!(!batch.push(false, 0x1000, 0x100, 0x8000, 0x100));
+        // result 0x1000.. again
+        assert!(batch.push(false, 0x1000, 0x100, 0x9000, 0x100));
+        // a top level after bottom levels
+        assert!(batch.push(true, 0x2000, 0x100, 0xA000, 0x100));
+        assert!(!batch.push(true, 0x2100, 0x100, 0xA100, 0x100));
+        assert!(batch.push(false, 0x3000, 0x100, 0xB000, 0x100));
+    }
+
+    #[test]
+    fn a_build_starting_inside_an_earlier_one_or_ending_inside_it_waits() {
+        let mut batch = BuildBatch::default();
+        assert!(!batch.push(false, 0x1000, 0x200, 0x8000, 0x100));
+        // ends inside the first result
+        let mut ends_inside = BuildBatch::default();
+        assert!(!ends_inside.push(false, 0x1000, 0x200, 0x8000, 0x100));
+        assert!(ends_inside.push(false, 0x0F00, 0x200, 0x9000, 0x100));
+        // starts inside it
+        assert!(batch.push(false, 0x1100, 0x10, 0x9000, 0x100));
+        // touching ranges are apart
+        let mut touching = BuildBatch::default();
+        assert!(!touching.push(false, 0x1000, 0x100, 0x8000, 0x100));
+        assert!(!touching.push(false, 0x1100, 0x100, 0x8100, 0x100));
+        assert!(!touching.push(false, 0x0F00, 0x100, 0x7F00, 0x100));
+    }
 }
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
@@ -3524,16 +3716,11 @@ fn give_sizes(
     jobs: &[Job],
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
+    // (the post-build buffer is in the copy-source state since the barrier after the builds)
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
-        unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
-        }
         l.keep(&post.resource);
     }
+    let mut copied = false;
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -3574,10 +3761,14 @@ fn give_sizes(
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+            copied = true;
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if copied {
+        // The copies into host copies of title memory, before the title's work that follows.
+        // SAFETY: an open list.
+        unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
