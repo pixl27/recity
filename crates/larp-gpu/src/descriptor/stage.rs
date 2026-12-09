@@ -145,7 +145,24 @@ const SWEEP_FRAMES: u64 = 4;
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
 /// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+///
+/// The pass over the buffer views shaders pick by index (`crate::draw`'s
+/// `heap_buffers`) asks once a frame for the changes since its last pass,
+/// and looks at every buffer slot of the heap when the log no longer has
+/// them all: 83,000-95,000 slots, about 0.1 s. A streaming burst (aiming,
+/// #3919: about 2,700 placed textures a frame, each told here, beside the
+/// resources made and let go and the buffers registered) can tell more
+/// than the 4,096 the log kept: each placed texture, each buffer registered
+/// and let go (14,000-16,000 made a frame) is one change. 262,144 holds such
+/// a frame four times over, even counting all its 34,000-42,000 views
+/// besides, and is the size the reporter's own build ran with. At 24 bytes
+/// an entry the log holds 6 MiB once full.
+const LOG: usize = 1 << 18;
+/// The changes [`met_since`] reads at most: past them it answers true, as
+/// it did when the log kept no more. It is asked under the log's lock at
+/// every staged view a recording thread checks, so a stale stamp must not
+/// read the whole log.
+const MET_LOOK: u64 = 4096;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -718,10 +735,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        log_change(&mut log, (seq, start, end));
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -853,7 +867,19 @@ pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if upto <= after {
         return Some(Vec::new());
     }
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+    changes_from(&CHANGES.lock().unwrap_or_else(|e| e.into_inner()), after, upto)
+}
+
+/// Adds `change` (count, start, end) to `log`, which keeps the last [`LOG`].
+fn log_change(log: &mut VecDeque<(u64, u64, u64)>, change: (u64, u64, u64)) {
+    if log.len() == LOG {
+        log.pop_front();
+    }
+    log.push_back(change);
+}
+
+/// [`changes_in`] of `log`.
+fn changes_from(log: &VecDeque<(u64, u64, u64)>, after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
     if log.front().is_none_or(|c| c.0 > after + 1) {
         return None;
     }
@@ -871,10 +897,16 @@ pub(crate) type Resolved = (Arc<crate::shadow::Shadow>, u64, u64);
 pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (u64, u64));
 
 /// Whether a change told after `stamp` met `[start, end)`; true too if the
-/// log no longer has them all.
-pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+/// log no longer has them all, or if more than [`MET_LOOK`] were told.
+pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
+    met_in(&CHANGES.lock().unwrap_or_else(|e| e.into_inner()), stamp, range)
+}
+
+/// [`met_since`] of `log`.
+fn met_in(log: &VecDeque<(u64, u64, u64)>, stamp: u64, (start, end): (u64, u64)) -> bool {
+    log.back().is_some_and(|c| c.0.saturating_sub(stamp) > MET_LOOK)
+        || log.front().is_some_and(|c| c.0 > stamp + 1)
+        || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -2814,6 +2846,39 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame of a streaming burst tells more changes than the old log's
+    /// 4,096: the heap pass still hears of every one (`changes_in`), where
+    /// it looked at every slot of the heap before (#3919). `met_since`
+    /// reads no more of the log than it could then.
+    #[test]
+    fn change_log_keeps_a_burst_and_met_since_reads_as_before() {
+        let mut log = VecDeque::new();
+        let burst = 4 * 4096u64;
+        for seq in 1..=burst {
+            log_change(&mut log, (seq, seq << 8, (seq << 8) + 16));
+        }
+        let all = changes_from(&log, 0, burst).expect("the whole burst is kept");
+        assert_eq!(all.len() as u64, burst);
+        assert_eq!(all[0], (burst << 8, (burst << 8) + 16));
+        assert_eq!(changes_from(&log, 7, 8), Some(vec![(8 << 8, (8 << 8) + 16)]));
+        // Within the last `MET_LOOK` changes: what met the range alone.
+        let recent = burst - 100;
+        assert!(met_in(&log, recent, ((burst - 50) << 8, ((burst - 50) << 8) + 1)));
+        assert!(!met_in(&log, recent, (recent << 8, (recent << 8) + 16)));
+        // Further back: true, as the 4,096 the log kept said, whatever met.
+        let stale = burst - MET_LOOK - 1;
+        assert!(met_in(&log, stale, (1, 2)));
+        assert!(!met_in(&log, burst - MET_LOOK, (1, 2)));
+        // Once full, the oldest go and an ask from before them is told so.
+        let full = LOG as u64 + 10;
+        for seq in burst + 1..=full {
+            log_change(&mut log, (seq, seq << 8, (seq << 8) + 16));
+        }
+        assert_eq!(log.len(), LOG);
+        assert_eq!(changes_from(&log, 9, full), None);
+        assert_eq!(changes_from(&log, 10, full).map(|v| v.len()), Some(LOG));
+    }
 
     fn fake_kept(key: u64, range: Option<(u64, u64)>) -> Arc<Kept> {
         Arc::new(Kept {
