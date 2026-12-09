@@ -780,6 +780,37 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     }
 }
 
+/// `D3D12_BARRIER_FLAG_DISCARD` (the console's value is the same): the
+/// texture's contents before the barrier are not kept.
+const BARRIER_FLAG_DISCARD: u32 = 1;
+
+/// Whether a depth texture's twin may be used in layout `layout`: the
+/// shaders' unordered access, which is the twin's, in the unordered access
+/// and common layouts, generic or of a queue (18 and 20 the direct
+/// queue's, 24 and 26 the compute queue's).
+fn layout_touches_twin(layout: u32) -> bool {
+    matches!(layout, LAYOUT_COMMON | LAYOUT_UNORDERED_ACCESS | 18 | 20 | 24 | 26)
+}
+
+/// What a barrier of a depth texture with a twin from layout `from` to
+/// `to` with `flags` also needs: a global barrier (the twin's accesses
+/// ordered as the entry orders the texture's) where either layout is one
+/// the twin is used in, and a copy between the two, into the twin
+/// (`Some(true)`, entering unordered access) or out of it (`Some(false)`,
+/// leaving it), none where the contents are discarded or undefined.
+fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) {
+    let global = layout_touches_twin(from) || layout_touches_twin(to);
+    let kept = flags & BARRIER_FLAG_DISCARD == 0;
+    let copy = if kept && to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+        Some(true)
+    } else if kept && from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+        Some(false)
+    } else {
+        None
+    };
+    (global, copy)
+}
+
 /// The kept global barriers of a call with exact repeats left out, in the
 /// order of their first entry, and only [`FULL`] where it is one of them
 /// (all syncs and accesses before and after: it orders whatever the
@@ -866,16 +897,18 @@ impl Read {
             }
         };
         if let Some(twin) = twin {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+            let (global, copy) = twin_barrier_actions(from, to, r.flags);
+            if global {
+                // The shaders' unordered access is the twin's, a texture the
+                // entry does not name: its sync and access also as a global
+                // barrier, which orders the twin's writes and reads as the
+                // entry orders the depth texture's, where the entry enters,
+                // leaves or stays in a layout the twin is used in.
+                self.take(Global { sync: r.sync, access: r.access });
+            }
+            if let Some(into_twin) = copy {
+                self.twins.push((into_twin, at, twin, r.sub));
             }
         }
         self.textures.push(Texture {
@@ -1844,6 +1877,28 @@ mod tests {
         let mut kept = vec![a];
         dedup_globals(&mut kept);
         assert_eq!(kept, [a]);
+    }
+
+    #[test]
+    fn twin_barriers_wait_and_copy_only_where_the_twin_is_used() {
+        let (dsv, srv, uav) = (LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS);
+        // Between layouts the twin is not used in: neither.
+        assert_eq!(twin_barrier_actions(dsv, srv, 0), (false, None));
+        assert_eq!(twin_barrier_actions(srv, dsv, 0), (false, None));
+        assert_eq!(twin_barrier_actions(dsv, LAYOUT_DEPTH_STENCIL_READ, 0), (false, None));
+        // Into unordered access: the wait and a copy into the twin, unless discarded or undefined.
+        assert_eq!(twin_barrier_actions(dsv, uav, 0), (true, Some(true)));
+        assert_eq!(twin_barrier_actions(dsv, uav, BARRIER_FLAG_DISCARD), (true, None));
+        assert_eq!(twin_barrier_actions(LAYOUT_UNDEFINED, uav, 0), (true, None));
+        // Out of it: the wait and a copy out of the twin, unless discarded or undefined.
+        assert_eq!(twin_barrier_actions(uav, dsv, 0), (true, Some(false)));
+        assert_eq!(twin_barrier_actions(uav, dsv, BARRIER_FLAG_DISCARD), (true, None));
+        assert_eq!(twin_barrier_actions(uav, LAYOUT_UNDEFINED, 0), (true, None));
+        // Staying in it, or a queue's own unordered access or common layout: the wait alone.
+        assert_eq!(twin_barrier_actions(uav, uav, 0), (true, None));
+        assert_eq!(twin_barrier_actions(20, srv, 0), (true, None));
+        assert_eq!(twin_barrier_actions(srv, 24, 0), (true, None));
+        assert_eq!(twin_barrier_actions(LAYOUT_COMMON, dsv, 0), (true, None));
     }
 }
 
