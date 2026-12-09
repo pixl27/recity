@@ -2247,17 +2247,45 @@ impl Mine {
     }
 }
 
-/// The title released a resource whose views were table entries
-/// (`super::forget`): entry `i`'s view of `generation` answers no more.
-/// Called with the view table locked.
+/// The kept view of table entry `i`, retired now because the title
+/// released the resource it answers for `generation`: its key cleared
+/// first (a bind finds it answers no more), its place cleared with it,
+/// and its view handed back for the caller to [`retire`] (its slot and
+/// host resource let go only once no live list could still be reading
+/// it, the module notes "The order of lists"). `None` if `generation` no
+/// longer answers (a later generation's making already replaced or is
+/// replacing it, which retires this one on its own path), or the entry
+/// holds no view to retire (already let go by [`sweep`]).
+fn forgot_in(table: &Table, ranged: &Mutex<Option<Ranged<u32, u32>>>, i: u32, generation: u32) -> Option<Ended> {
+    let e = table.made(i)?;
+    let key = e.key.load(Acquire);
+    if !answers(key, generation) || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err() {
+        return None;
+    }
+    moved_now();
+    count(N::Cleared);
+    let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
+    e.view.store(std::ptr::null_mut(), Release);
+    let kept = held.take()?;
+    if kept.range.is_some()
+        && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ranged.remove(i);
+    }
+    Some(Ended::Kept(kept))
+}
+
+/// The title released the resource table entry `i` answers for at
+/// `generation`: its kept view, if it still has one, is retired now
+/// (not left for [`sweep`] to find, which may be held back for seconds
+/// under load, `#4810`), so the layer's own reference beside the slot
+/// (`Staged::resource`) is let go in the release path, before the title's
+/// other references are, and the host cannot destroy the object while a
+/// descriptor still shows it.
 pub(crate) fn forgot(i: u32, generation: u32) {
     count(N::Releases);
-    if let Some(e) = entry_made(i) {
-        let key = e.key.load(Acquire);
-        if answers(key, generation) && e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_ok() {
-            moved_now();
-            count(N::Cleared);
-        }
+    if let Some(ended) = forgot_in(&TABLE, &RANGED, i, generation) {
+        retire(ended);
     }
 }
 
@@ -2822,7 +2850,6 @@ mod tests {
     ) {
         let e = table.entry(idx).expect("valid page index");
         e.used.store(used, Relaxed);
-        e.key.store(key_val, Release);
         if let Some((a, b)) = range {
             ranged
                 .lock()
@@ -2830,7 +2857,13 @@ mod tests {
                 .get_or_insert_with(Ranged::default)
                 .insert(idx, 1, a, b);
         }
-        *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
+        let kept = fake_kept(key_val, range);
+        // As `put_kept` writes them: the kept view, then its place.
+        *e.kept.lock().unwrap() = Some(kept);
+        e.view.store(e.kept.lock().unwrap().as_ref().map_or(std::ptr::null_mut(), |k| Arc::as_ptr(k).cast_mut()), Release);
+        // The place before the key, as `put_kept` writes it: a bind that
+        // reads the key finds the place already there.
+        e.key.store(key_val, Release);
     }
 
     #[test]
@@ -2917,6 +2950,46 @@ mod tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+
+    #[test]
+    fn forgot_retires_the_kept_view_at_once_instead_of_waiting_for_sweep() {
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let idx = 7u32;
+        let generation = 3u32;
+        // As `put_kept`/`take_kept` encode it: the generation above, the
+        // staged slot's heap index below (`fake_kept`'s is 0).
+        let key_val = u64::from(generation) << 32;
+        init_page(&table, idx as usize / PAGE);
+        // As `take_kept` would leave it: `used` fresh (just bound), the
+        // key answering `generation`, a range so the ranged index is
+        // exercised too (`#4810`: the host destroyed an object while a
+        // staged view, not yet retired by `sweep`, still showed it).
+        put_entry(&table, &ranged, idx, 10, key_val, Some((0x2000, 0x2100)));
+        let e = table.made(idx).expect("page just initialized");
+        assert!(!e.view.load(Acquire).is_null(), "put_entry must leave a view in place");
+
+        // The wrong generation, or the key already moved on: nothing to
+        // retire, the entry stands.
+        assert!(forgot_in(&table, &ranged, idx, generation + 1).is_none());
+        assert!(e.kept.lock().unwrap().is_some());
+
+        // The title released the resource: the view is retired now, not
+        // left pinned (and the host's reference beside it, `Staged`,
+        // held back) until `sweep` next visits this entry.
+        let ended = forgot_in(&table, &ranged, idx, generation).expect("the generation answers, there is a view to retire");
+        assert!(matches!(ended, Ended::Kept(_)));
+        assert_eq!(e.key.load(Acquire), 0, "a bind must find it answers no more");
+        assert!(e.view.load(Acquire).is_null(), "a bind with no lock must find no view either");
+        assert!(e.kept.lock().unwrap().is_none(), "the kept view (and the resource reference beside it) must be gone");
+        assert_eq!(ranged.lock().unwrap().as_ref().map_or(0, |r| r.by_id.len()), 0, "its range must be out of the index too");
+
+        // Once retired, forgetting it again finds nothing (idempotent:
+        // `descriptor::forget` only calls this once per release, but a
+        // racing second call must not panic or retire another entry's
+        // view).
+        assert!(forgot_in(&table, &ranged, idx, generation).is_none());
     }
 
     #[test]

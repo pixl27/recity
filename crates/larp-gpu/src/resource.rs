@@ -2664,6 +2664,11 @@ impl Drop for Resource {
                 }
             }
         }
+        // Before the host copy's own reference is let go: a staged view
+        // may hold another of its own (`crate::descriptor::stage`'s
+        // `Staged`), which this retires first, so the host cannot destroy
+        // the resource while a descriptor still shows it (issue #4810).
+        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self
             .host
             .made
@@ -2685,8 +2690,8 @@ impl Drop for Resource {
                 tracing::debug!(
                     n,
                     desc = ?self.desc,
-                    "a title texture was released while a list not yet reset, or a staged view not yet let go, \
-                     holds its host copy"
+                    "a title texture was released while a list not yet reset holds its host copy \
+                     (a staged view is retired at the release now, issue #4810)"
                 );
             }
         }
@@ -2702,7 +2707,6 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(
