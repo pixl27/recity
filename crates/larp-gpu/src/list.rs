@@ -693,6 +693,15 @@ pub(crate) fn cut_list(this: This) -> bool {
     waits_in(unsafe { &*this.cast::<List>() })
 }
 
+/// Whether the title list `this` recorded a wait for earlier work (a
+/// pipeline sync, [`sync_wait`]) since its last reset: its submission goes
+/// behind the other queue's work (`crate::host::sendprep` keeps it in the
+/// first group of a split call).
+pub(crate) fn has_setup_sync(this: This) -> bool {
+    // SAFETY: as in `cut_list`: one of our lists, closed and submitted, or null.
+    !this.is_null() && unsafe { &*this.cast::<List>() }.syncs.load(std::sync::atomic::Ordering::Relaxed) != 0
+}
+
 /// What a queue is given for submitted lists that were cut at their waits:
 /// the waits it stands at, the host lists it runs once they are met, and
 /// the order those run in.
@@ -712,12 +721,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
-    let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+    let mut seen = crate::host::FastMap::<This, Option<(usize, Vec<usize>)>>::default();
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
+        if let Some(at) = seen.get(&this) {
             match at {
                 Some((entry, places)) if entry + 1 == parts.len() => parts[*entry].2.extend_from_slice(places),
                 _ => {
@@ -781,7 +790,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             taken.push(detached);
             places.push(place);
         }
-        seen.push((this, single.then(|| (parts.len() - 1, places))));
+        seen.insert(this, single.then(|| (parts.len() - 1, places)));
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -817,14 +826,14 @@ fn taking(list: &List, host: &crate::host::HostList) {
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<Detached> = Vec::new();
     // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
+    let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::default();
     let mut order = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
+        if let Some(places) = seen.get(&this) {
+            order.extend(places.clone());
             continue;
         }
         let Some(fresh) = spare_list() else {
@@ -841,23 +850,23 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
+        // Its host lists' places in `taken`: one run, the earlier parts first.
+        let start = taken.len();
         for part in earlier {
-            places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
             });
         }
-        places.push(taken.len());
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
-        seen.push((this, places));
+        let places = start..taken.len();
+        order.extend(places.clone());
+        seen.insert(this, places);
     }
     (taken, order)
 }
@@ -1131,15 +1140,21 @@ const UAV_BARRIER: Barrier = Barrier {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
+    // The host barriers of a call, in a vector each thread keeps: taken out
+    // for the call and put back after (no borrow held across the host
+    // calls below), so a call allocates only when it needs more room.
+    thread_local! {
+        static LEGACY: std::cell::Cell<Vec<Barrier>> = const { std::cell::Cell::new(Vec::new()) };
+    }
     if let Some(list) = host_list(this)
         && !barriers.is_null()
+        && count != 0
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut host: Vec<Barrier> = LEGACY.take();
+        host.clear();
+        host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         if barriers.iter().any(|b| {
@@ -1167,6 +1182,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // SAFETY: an open list and live resources.
             unsafe { list.list.ResourceBarrier(host) };
         }
+        // (`Barrier` is plain data: clearing releases nothing.)
+        host.clear();
+        LEGACY.set(host);
     }
     0
 }
@@ -1683,8 +1701,24 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
+    };
+    let texture = &copy.texture;
+    // On the console the title's copy out of texture memory may come with
+    // no barrier taking the texture to a copy-source layout. A texture of
+    // the title's (no `rest`) is taken to COPY_SOURCE and back around the
+    // copy where its layout at this point of the list does not hold the
+    // read, and otherwise gets the waits of a copy on the card, so earlier
+    // writes (and their compression) are done before the copy reads. A
+    // texture of the layer's own is moved by `uses` (`own_use`).
+    let title = copy.rest().is_none();
+    let bracket = if title {
+        list.layout_of_now(&copy, subresource)
+            .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
+            .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+    } else {
+        None
     };
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -1693,6 +1727,11 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    if let Some([there, _]) = &bracket {
+        crate::barriers::record_textures7(&list.list7, std::slice::from_ref(there));
+    } else if title {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1707,6 +1746,11 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    if let Some([_, back]) = &bracket {
+        crate::barriers::record_textures7(&list.list7, std::slice::from_ref(back));
+    } else if title {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
     list.keep(buffer);
     true

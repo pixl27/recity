@@ -75,14 +75,16 @@
 //! (`crate::host::Host::send_groups`), the waiter's list is sent after it,
 //! and D3D12 finishes and flushes a call's work at its completion
 //! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
-//! writes itself, the clamp's scratch ([`Wait::ClampAfter`]).
+//! writes itself, the clamp's scratch ([`clamp_after`], a barrier on that
+//! buffer alone).
 //!
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER,
+    ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -188,6 +190,21 @@ const _: () = assert!(size_of::<TextureRecord>() == 64);
 const _: () = assert!(size_of::<Global>() == size_of::<D3D12_GLOBAL_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<D3D12_TEXTURE_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
+const _: () = assert!(size_of::<Buffer>() == size_of::<D3D12_BUFFER_BARRIER>());
+
+/// A buffer barrier on a host buffer (`D3D12_BUFFER_BARRIER`'s layout):
+/// sync and access before and after, the buffer (borrowed: whoever records
+/// the barrier holds it), offset 0 and size `u64::MAX` (the whole buffer,
+/// the only range D3D12 takes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Buffer {
+    sync: [u32; 2],
+    access: [u32; 2],
+    resource: *mut core::ffi::c_void,
+    offset: u64,
+    size: u64,
+}
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
 /// sync, access and layout before and after, the texture (borrowed: whoever
@@ -294,13 +311,61 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
 /// compatible with.
-fn holds(layout: u32, access: u32) -> bool {
+pub(crate) fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Whether barrier range `sub` (`D3D12_BARRIER_SUBRESOURCE_RANGE`: one
+/// index, all of them, or mips, slices and planes) covers flattened
+/// subresource `subresource` of a texture of `shape` (mips, slices, planes).
+pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
+    let [mips, slices, planes] = shape;
+    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return false;
+    };
+    if subresource >= total {
+        return false;
+    }
+    if sub[1] == 0 {
+        return sub[0] == ALL_SUBRESOURCES || sub[0] == subresource;
+    }
+    let mip = subresource % mips;
+    let slice = (subresource / mips) % slices;
+    let plane = subresource / (mips * slices);
+    mip >= sub[0]
+        && mip < sub[0].saturating_add(sub[1])
+        && slice >= sub[2]
+        && slice < sub[2].saturating_add(sub[3])
+        && plane >= sub[4]
+        && plane < sub[4].saturating_add(sub[5])
+}
+
+/// The layout of flattened subresource `subresource` of a texture of
+/// `shape` that starts in `initial`, after barrier entries `(range,
+/// layout)` in recording order; `None` past its last subresource.
+pub(crate) fn resolve_subresource_layout(
+    shape: [u32; 3],
+    initial: u32,
+    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
+    subresource: u32,
+) -> Option<u32> {
+    let [mips, slices, planes] = shape;
+    let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+    if subresource >= total {
+        return None;
+    }
+    let mut layout = initial;
+    for (sub, stated) in entries {
+        if subresource_in_range(shape, sub, subresource) {
+            layout = stated;
+        }
+    }
+    Some(layout)
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -379,6 +444,14 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, &[], barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
+
+/// [`record_textures`] into a host list whose `ID3D12GraphicsCommandList7`
+/// is at hand (`crate::host::HostList::list7`): no cast per call.
+pub(crate) fn record_textures7(list7: &ID3D12GraphicsCommandList7, barriers: &[Texture]) {
+    if !barriers.is_empty() {
+        record(list7, &[], barriers);
     }
 }
 
@@ -602,6 +675,11 @@ pub(crate) struct Read {
     told: Vec<(usize, u32)>,
     #[cfg(feature = "diagnostics")]
     ranged_named: Vec<usize>,
+    /// Diagnostics: the call's entries by their four values (and the
+    /// buffer a buffer entry names), counted under one lock once the
+    /// call is read ([`stats::entries`]), not while host textures are made.
+    #[cfg(feature = "diagnostics")]
+    entries: Vec<(Global, Option<usize>)>,
 }
 
 /// The groups of a title call `(count, groups)`, read into `read` (emptied
@@ -623,6 +701,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     {
         read.told.clear();
         read.ranged_named.clear();
+        read.entries.clear();
     }
     if groups.is_null() || count > MOST_GROUPS {
         #[cfg(feature = "diagnostics")]
@@ -631,14 +710,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     } else {
         // SAFETY: the title passes `count` groups.
         let groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
-        #[cfg(feature = "diagnostics")]
-        let mut pairs = stats::PAIRS.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "diagnostics")]
-        let pairs = pairs.get_or_insert_with(Default::default);
-        #[cfg(feature = "diagnostics")]
-        let mut objects = stats::OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(feature = "diagnostics")]
-        let objects = objects.get_or_insert_with(Default::default);
         for group in groups {
             if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
                 #[cfg(feature = "diagnostics")]
@@ -657,10 +728,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     for r in records {
                         let g = Global { sync: r.sync, access: r.access };
                         #[cfg(feature = "diagnostics")]
-                        {
-                            *pairs.entry(g).or_insert(0) += 1;
-                            *objects.entry(r.resource).or_insert(0) += 1;
-                        }
+                        read.entries.push((g, Some(r.resource)));
                         read.take(g);
                     }
                 }
@@ -674,7 +742,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     for r in records {
                         #[cfg(feature = "diagnostics")]
                         {
-                            *pairs.entry(Global { sync: r.sync, access: r.access }).or_insert(0) += 1;
+                            read.entries.push((Global { sync: r.sync, access: r.access }, None));
                             if r.sub[1] != 0 || r.sub[0] != ALL_SUBRESOURCES {
                                 read.ranged_named.push(r.resource);
                             } else if let Some(t) = read.told.iter_mut().find(|t| t.0 == r.resource) {
@@ -696,6 +764,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     }
     #[cfg(feature = "diagnostics")]
     {
+        stats::entries(&read.entries);
         stats::add(stats::PASSED, read.kept.len() as u64);
         stats::add(stats::DROPPED_BEFORE, u64::from(read.dropped[0]));
         stats::add(stats::DROPPED_AFTER, u64::from(read.dropped[1]));
@@ -709,6 +778,61 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
             stats::add(stats::CALLS_ORDERING_INDIRECT, 1);
         }
     }
+}
+
+/// `D3D12_BARRIER_FLAG_DISCARD` (the console's value is the same): the
+/// texture's contents before the barrier are not kept.
+const BARRIER_FLAG_DISCARD: u32 = 1;
+
+/// Whether a depth texture's twin may be used in layout `layout`: the
+/// shaders' unordered access, which is the twin's, in the unordered access
+/// and common layouts, generic or of a queue (18 and 20 the direct
+/// queue's, 24 and 26 the compute queue's).
+fn layout_touches_twin(layout: u32) -> bool {
+    matches!(layout, LAYOUT_COMMON | LAYOUT_UNORDERED_ACCESS | 18 | 20 | 24 | 26)
+}
+
+/// What a barrier of a depth texture with a twin from layout `from` to
+/// `to` with `flags` also needs: a global barrier (the twin's accesses
+/// ordered as the entry orders the texture's) where either layout is one
+/// the twin is used in, and a copy between the two, into the twin
+/// (`Some(true)`, entering unordered access) or out of it (`Some(false)`,
+/// leaving it), none where the contents are discarded or undefined.
+fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) {
+    let global = layout_touches_twin(from) || layout_touches_twin(to);
+    let kept = flags & BARRIER_FLAG_DISCARD == 0;
+    let copy = if kept && to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+        Some(true)
+    } else if kept && from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+        Some(false)
+    } else {
+        None
+    };
+    (global, copy)
+}
+
+/// The kept global barriers of a call with exact repeats left out, in the
+/// order of their first entry, and only [`FULL`] where it is one of them
+/// (all syncs and accesses before and after: it orders whatever the
+/// others order).
+fn dedup_globals(kept: &mut Vec<Global>) {
+    if kept.len() <= 1 {
+        return;
+    }
+    if kept.contains(&FULL) {
+        kept.clear();
+        kept.push(FULL);
+        return;
+    }
+    let mut write = 0;
+    for read in 0..kept.len() {
+        let g = kept[read];
+        if !kept[..write].contains(&g) {
+            kept[write] = g;
+            write += 1;
+        }
+    }
+    kept.truncate(write);
 }
 
 impl Read {
@@ -763,31 +887,35 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        // (Read before `copy` moves into `copies`: no Arc clone per entry.)
+        let resource = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
-                self.copies.push(copy.clone());
+                self.copies.push(copy);
                 self.copies.len() - 1
             }
         };
         if let Some(twin) = twin {
-            // The shaders' unordered access is the twin's, a texture the
-            // entry does not name: its sync and access also as a global
-            // barrier, which orders the twin's writes and reads as the
-            // entry orders the depth texture's.
-            self.take(Global { sync: r.sync, access: r.access });
             let [from, to] = r.layout;
-            if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((true, at, twin, r.sub));
-            } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
-                self.twins.push((false, at, twin, r.sub));
+            let (global, copy) = twin_barrier_actions(from, to, r.flags);
+            if global {
+                // The shaders' unordered access is the twin's, a texture the
+                // entry does not name: its sync and access also as a global
+                // barrier, which orders the twin's writes and reads as the
+                // entry orders the depth texture's, where the entry enters,
+                // leaves or stays in a layout the twin is used in.
+                self.take(Global { sync: r.sync, access: r.access });
+            }
+            if let Some(into_twin) = copy {
+                self.twins.push((into_twin, at, twin, r.sub));
             }
         }
         self.textures.push(Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
-            resource: copy.texture.as_raw(),
+            resource,
             sub: r.sub,
             flags: r.flags,
         });
@@ -906,9 +1034,6 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 /// A wait of the layer's own: what follows it, and why.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
-    /// After the clamp's dispatch, before the executions read its scratch
-    /// (`crate::indirect`).
-    ClampAfter,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -924,7 +1049,6 @@ pub(crate) enum Wait {
 impl Wait {
     /// The global barrier it is: from the accesses that may have written
     /// what follows reads, to the access that follows.
-    /// - After the clamp: its compute writes before; the fetch after.
     /// - Before a copy: earlier accesses, including copies and uploads
     ///   recorded outside this helper; the copy after, named by its sync.
     /// - Between the two copies through a list buffer: the first copy's
@@ -937,10 +1061,6 @@ impl Wait {
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
         match self {
-            Wait::ClampAfter => Global {
-                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
-                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
-            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -952,7 +1072,6 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
-            Wait::ClampAfter => "after a clamp",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -963,13 +1082,41 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn site(self) -> usize {
         match self {
-            Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+/// The wait after the clamp's dispatch, before the executions read its
+/// scratch (`crate::indirect`): the clamp's compute writes before, the
+/// fetch of the arguments after, as a barrier on the scratch buffer `dst`
+/// alone (the clamp writes nothing else the executions read; its budget's
+/// words are atomics no execution reads), not a global barrier that holds
+/// every other buffer's and texture's work behind it.
+pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
+    list.noted_barrier();
+    const SYNC: [u32; 2] = [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT];
+    const ACCESS: [u32; 2] = [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT];
+    #[cfg(feature = "diagnostics")]
+    {
+        let global = Global { sync: SYNC, access: ACCESS };
+        list.note_op(|| format!("wait (ours, after a clamp): buffer {}", global.text()));
+        recorded(list, stats::SITE_CLAMP_AFTER);
+        crate::passes::by(stats::SITE_CLAMP_AFTER);
+    }
+    crate::barstat::barrier(crate::barstat::K::LayerWaits, 1);
+    let barrier = Buffer { sync: SYNC, access: ACCESS, resource: dst.as_raw(), offset: 0, size: u64::MAX };
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: std::ptr::from_ref(&barrier).cast() },
+    };
+    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
+    // `barrier` outlives the call, and `dst` is the caller's, alive.
+    unsafe { list.list7.Barrier(&[group]) };
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -1036,6 +1183,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        dedup_globals(&mut read.kept);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1479,10 +1627,24 @@ pub(crate) mod stats {
     const COUNTERS: usize = 34;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
-    /// Entries by their four values (all read, kept or not).
-    pub(crate) static PAIRS: Mutex<Option<HashMap<Global, u64>>> = Mutex::new(None);
-    /// Buffer entries by the object they name.
-    pub(crate) static OBJECTS: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
+    /// Entries by their four values (all read, kept or not), and buffer
+    /// entries by the object they name: one lock for both.
+    static ENTRIES: Mutex<Option<(HashMap<Global, u64>, HashMap<usize, u64>)>> = Mutex::new(None);
+
+    /// A title call's entries ([`super::Read`]'s `entries`), counted.
+    pub(crate) fn entries(entries: &[(Global, Option<usize>)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let mut counts = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
+        let (pairs, objects) = counts.get_or_insert_with(Default::default);
+        for &(global, buffer) in entries {
+            *pairs.entry(global).or_default() += 1;
+            if let Some(buffer) = buffer {
+                *objects.entry(buffer).or_default() += 1;
+            }
+        }
+    }
 
     pub(crate) fn add(c: usize, n: u64) {
         COUNT[c].fetch_add(n, Relaxed);
@@ -1520,8 +1682,7 @@ pub(crate) mod stats {
     /// The barrier lines of the diagnostics report, per frame.
     pub(crate) fn report(frames: f64) {
         let c: Vec<f64> = COUNT.iter().map(|a| a.swap(0, Relaxed) as f64 / frames).collect();
-        let pairs = PAIRS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
-        let objects = OBJECTS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+        let (pairs, objects) = ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
         let mut objects: Vec<(usize, u64)> = objects.into_iter().collect();
         objects.sort_by_key(|&(_, n)| std::cmp::Reverse(n));
         let most = objects.first().map_or_else(
@@ -1698,5 +1859,90 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn dedup_globals_removes_repeats_and_collapses_under_full() {
+        let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        let b = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT] };
+        let mut kept = vec![a, a, b, a, b];
+        dedup_globals(&mut kept);
+        assert_eq!(kept, [a, b]);
+        let mut kept = vec![b, a];
+        dedup_globals(&mut kept);
+        assert_eq!(kept, [b, a], "first-entry order kept");
+        let mut kept = vec![a, FULL, b];
+        dedup_globals(&mut kept);
+        assert_eq!(kept, [FULL]);
+        let mut kept = vec![a];
+        dedup_globals(&mut kept);
+        assert_eq!(kept, [a]);
+    }
+
+    #[test]
+    fn twin_barriers_wait_and_copy_only_where_the_twin_is_used() {
+        let (dsv, srv, uav) = (LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS);
+        // Between layouts the twin is not used in: neither.
+        assert_eq!(twin_barrier_actions(dsv, srv, 0), (false, None));
+        assert_eq!(twin_barrier_actions(srv, dsv, 0), (false, None));
+        assert_eq!(twin_barrier_actions(dsv, LAYOUT_DEPTH_STENCIL_READ, 0), (false, None));
+        // Into unordered access: the wait and a copy into the twin, unless discarded or undefined.
+        assert_eq!(twin_barrier_actions(dsv, uav, 0), (true, Some(true)));
+        assert_eq!(twin_barrier_actions(dsv, uav, BARRIER_FLAG_DISCARD), (true, None));
+        assert_eq!(twin_barrier_actions(LAYOUT_UNDEFINED, uav, 0), (true, None));
+        // Out of it: the wait and a copy out of the twin, unless discarded or undefined.
+        assert_eq!(twin_barrier_actions(uav, dsv, 0), (true, Some(false)));
+        assert_eq!(twin_barrier_actions(uav, dsv, BARRIER_FLAG_DISCARD), (true, None));
+        assert_eq!(twin_barrier_actions(uav, LAYOUT_UNDEFINED, 0), (true, None));
+        // Staying in it, or a queue's own unordered access or common layout: the wait alone.
+        assert_eq!(twin_barrier_actions(uav, uav, 0), (true, None));
+        assert_eq!(twin_barrier_actions(20, srv, 0), (true, None));
+        assert_eq!(twin_barrier_actions(srv, 24, 0), (true, None));
+        assert_eq!(twin_barrier_actions(LAYOUT_COMMON, dsv, 0), (true, None));
+    }
+}
+
+#[cfg(test)]
+mod copy_source_layout_tests {
+    use super::*;
+
+    #[test]
+    fn copy_source_holds_only_compatible_layouts() {
+        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ] {
+            assert!(holds(layout, ACCESS_COPY_SOURCE), "layout {layout} should allow COPY_SOURCE");
+        }
+        for layout in [LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED] {
+            assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be bracketed before COPY_SOURCE");
+        }
+    }
+
+    #[test]
+    fn a_subresource_takes_the_layout_of_the_last_entry_covering_it() {
+        // 4 mips x 3 array slices x 1 plane: 12 subresources.
+        let shape = [4, 3, 1];
+        let mip2_slice0 = 2;
+        let mip1_slice2 = 1 + 2 * 4;
+        let entries = [
+            (WHOLE, LAYOUT_SHADER_RESOURCE),
+            // One subresource by its index.
+            ([mip2_slice0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
+            // Mips 1 and 2 of slices 1 and 2.
+            ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
+            // Mip 0 of slice 0 only.
+            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
+        ];
+        let layout = |s| resolve_subresource_layout(shape, LAYOUT_COMMON, entries, s);
+        assert_eq!(layout(mip2_slice0), Some(LAYOUT_RENDER_TARGET));
+        assert_eq!(layout(mip1_slice2), Some(LAYOUT_UNORDERED_ACCESS));
+        assert_eq!(layout(0), Some(LAYOUT_COPY_SOURCE));
+        // Mip 3 of slice 1: past the range's mips, the whole-texture entry's.
+        assert_eq!(layout(3 + 4), Some(LAYOUT_SHADER_RESOURCE));
+        assert_eq!(layout(12), None);
+        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, [], 5), Some(LAYOUT_COMMON));
+        // Two planes: plane 1's subresources follow all of plane 0's.
+        let depth = [2, 1, 2];
+        let stencil_only = [0, 2, 0, 1, 1, 1];
+        assert!(subresource_in_range(depth, stencil_only, 2));
+        assert!(!subresource_in_range(depth, stencil_only, 1));
     }
 }

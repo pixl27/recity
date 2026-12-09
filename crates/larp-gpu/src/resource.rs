@@ -2070,6 +2070,18 @@ impl HostTexture {
         }
     }
 
+    /// The layout flattened subresource `subresource` has after the lists
+    /// submitted so far ([`HostTexture::layouts`]); `None` past its last.
+    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+        let [mips, slices, planes] = self.shape;
+        let total = mips.checked_mul(slices)?.checked_mul(planes)?;
+        if subresource >= total {
+            return None;
+        }
+        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+        if layouts.each.is_empty() { Some(layouts.all) } else { layouts.each.get(subresource as usize).copied() }
+    }
+
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
@@ -2165,6 +2177,9 @@ impl HostTexture {
 impl Drop for HostTexture {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering::Relaxed;
+        // Before its texture goes (fields drop after this): a thread's
+        // target view of it may not be found for a texture made after.
+        crate::host::invalidate_target_views();
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
         if !self.casts.is_empty() {

@@ -21,7 +21,10 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -36,12 +39,17 @@ const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
+    /// One of the lists leased from it is recording ([`begin_recording`]):
+    /// out of `state`, so that a thread looking for a free allocator passes
+    /// a busy one without taking its lock.
+    recording: AtomicBool,
     state: Mutex<State>,
 }
 
 // SAFETY: D3D12 allocators may be used from any thread; every use of this
-// one (a list opened on it, its reset) is claimed under `state` first, so
-// two threads never use it at once.
+// one is claimed first (a list opened on it by its `recording` flag, its
+// reset under `state` with no lease out), so two threads never use it at
+// once.
 unsafe impl Send for Pooled {}
 // SAFETY: as above.
 unsafe impl Sync for Pooled {}
@@ -51,8 +59,6 @@ struct State {
     /// Leases out: lists recorded from it since its reset whose recording
     /// is not done with.
     leases: u32,
-    /// One of those lists is recording.
-    recording: bool,
     /// In a thread's allocators for the frame ([`Taken`]): lists may still
     /// be opened on it.
     taken: bool,
@@ -78,7 +84,7 @@ impl Lease {
     /// The list was closed: the allocator may take another list.
     pub(crate) fn closed(&self) {
         if self.recording.swap(false, Relaxed) {
-            lock(&self.pooled).recording = false;
+            end_recording(&self.pooled.recording);
         }
     }
 }
@@ -87,7 +93,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let mut state = lock(&self.pooled);
         if *self.recording.get_mut() {
-            state.recording = false;
+            end_recording(&self.pooled.recording);
         }
         state.leases -= 1;
         if state.leases == 0 && !state.taken {
@@ -192,7 +198,8 @@ fn open_with<T>(
                 taken.let_go();
                 taken.frame = frame;
             }
-            let found = taken.by_kind[kind].iter().find(|p| claim(p, frame)).cloned();
+            // Newest first: the allocators taken last are the likeliest free.
+            let found = taken.by_kind[kind].iter().rev().find(|p| claim(p, frame)).cloned();
             match found {
                 Some(p) => Ok(p),
                 None => {
@@ -215,13 +222,71 @@ fn open_with<T>(
     Ok((lease, made))
 }
 
+/// Takes an allocator's recording flag: true for the one caller that set it,
+/// false if a list is recording on it already. The relaxed load first passes
+/// a busy allocator without a write to its cache line; the swap decides.
+/// Ordering: the swap is Acquire and [`end_recording`]'s store Release, so
+/// whatever the last list recorded on the allocator (up to its `Close`)
+/// happens before the next list is reset onto it, as the mutex gave before.
+fn begin_recording(flag: &AtomicBool) -> bool {
+    !flag.load(Relaxed) && !flag.swap(true, Acquire)
+}
+
+/// Gives an allocator's recording flag back ([`begin_recording`]): the list
+/// recording on it was closed or dropped.
+fn end_recording(flag: &AtomicBool) {
+    flag.store(false, Release);
+}
+
+#[cfg(test)]
+mod recording_tests {
+    use super::{begin_recording, end_recording};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn one_thread_takes_the_flag_until_it_is_given_back() {
+        let flag = AtomicBool::new(false);
+        assert!(begin_recording(&flag));
+        assert!(!begin_recording(&flag));
+        end_recording(&flag);
+        assert!(begin_recording(&flag));
+    }
+
+    #[test]
+    fn racing_threads_never_record_on_one_allocator_at_once() {
+        let flag = AtomicBool::new(false);
+        let inside = AtomicUsize::new(0);
+        let entered = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..20_000 {
+                        if begin_recording(&flag) {
+                            assert_eq!(inside.fetch_add(1, Ordering::Relaxed), 0, "two recordings at once");
+                            entered.fetch_add(1, Ordering::Relaxed);
+                            inside.fetch_sub(1, Ordering::Relaxed);
+                            end_recording(&flag);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(entered.load(Ordering::Relaxed) > 0);
+        assert!(!flag.load(Ordering::Relaxed));
+    }
+}
+
 /// Claims `pooled` for a list to record on, if none is recording on it.
 fn claim(pooled: &Pooled, frame: u64) -> bool {
-    let mut state = lock(pooled);
-    if state.recording {
+    if !begin_recording(&pooled.recording) {
         return false;
     }
-    state.recording = true;
+    // The lease is counted under the lock as before: a lease given back on
+    // another thread (`Lease::drop`) counts down under it too. No reset can
+    // come between the flag and the count: an allocator is reset only once
+    // no thread has it taken and no lease is out, and this one is either in
+    // this thread's `Taken` or fresh from [`take`], reachable by no other.
+    let mut state = lock(pooled);
     state.leases += 1;
     if state.frame != frame {
         state.frame = frame;
@@ -244,7 +309,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            Arc::new(Pooled { allocator, kind, recording: AtomicBool::new(false), state: Mutex::default() })
         }
     };
     lock(&pooled).taken = taken;
