@@ -195,6 +195,10 @@ pub(crate) struct Queued {
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
     /// [`Staging::taken`] decrements `waiting` once per cut.
     pieces: u32,
+    /// With [`coalescing`]: where the same bytes are in cached memory of
+    /// ours (a slot of a [`Chunk`]), for the send to merge this copy with
+    /// those it touches ([`merged`]); 0 for none.
+    slot: usize,
 }
 
 /// The card buffer and what it is of.
@@ -219,6 +223,8 @@ struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     staging: Staging,
+    /// With [`coalescing`]: the slots of the small pieces queued.
+    scratch: Scratch,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
@@ -239,6 +245,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    scratch: Scratch { used: Vec::new(), room: 0, free: Vec::new(), short: (0, 0) },
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -314,17 +321,18 @@ fn uploads_made(arena: bool, bytes: u64) {
 }
 
 /// Copies `len` bytes of title memory at `src` into `dst` (upload memory
-/// of ours). The source lies in the heap's range, which the runtime's views
-/// showed whole when the card buffer was made and which stays reserved for
-/// the run, so it is read where it is; a fault all the same goes to the
-/// kernel's read, and a range the kernel cannot read either is zeros.
+/// of ours, or a slot of [`Scratch`]). The source lies in the heap's range,
+/// which the runtime's views showed whole when the card buffer was made and
+/// which stays reserved for the run, so it is read where it is; a fault all
+/// the same goes to the kernel's read, and a range the kernel cannot read
+/// either is zeros.
 fn take(src: usize, dst: *mut u8, len: usize) {
     if crate::safecopy::copy_known(src as *const u8, dst, len) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is memory of ours of `len` bytes (mapped upload memory
+    // or a slot), written only by this thread.
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -361,9 +369,13 @@ fn can_coalesce_span(
 impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
-    /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    /// offset and card-buffer destination. With [`coalescing`], a copy with a
+    /// slot folds only into one with a slot that its slot follows in the same
+    /// chunk, and one without only into one without ([`slots_follow`]): a
+    /// queued copy's bytes are in its slot whole, or it has none.
+    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64, slot: usize) {
         if let Some(prev) = self.queued.last_mut()
+            && slots_follow(prev.slot, prev.len, slot, slot != 0 && self.scratch.starts_chunk(slot))
             && prev.buffer == buffer
             && let Some(merged_len) =
                 can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
@@ -373,10 +385,27 @@ impl Feed {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1, slot });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
+    }
+
+    /// Upload memory for title bytes `[from, to)` of the heap; with
+    /// [`coalescing`], a piece of at most [`SMALL_MOST`] bytes cut from an
+    /// arena also gets a slot of cached memory, which its bytes are taken
+    /// into first ([`taken_into`]), or null. (A piece in a buffer of its own
+    /// gets none: it is never merged, and its buffer is retired with the
+    /// send as before.) Nothing queued. `Err` as [`Feed::queue`].
+    fn cut_for(&mut self, from: usize, to: usize, made: &mut Option<Made>) -> Result<(Piece, *mut u8), Want> {
+        let len = (to - from) as u64;
+        let piece = self.staging.cut_from(len, made)?;
+        let slot = if len <= SMALL_MOST && coalescing() && piece.arena.is_some() {
+            self.scratch.cut(len as usize)
+        } else {
+            std::ptr::null_mut()
+        };
+        Ok((piece, slot))
     }
 
     /// Title bytes `[from, to)` of the heap into upload memory, and their
@@ -387,21 +416,26 @@ impl Feed {
     /// made, and nothing was taken or queued.
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let (Piece { buffer, offset, data, arena }, slot) = self.cut_for(from, to, made)?;
         // With the check: taken into the model, and from there into the
-        // upload memory (write-combined: not read back).
+        // upload memory (write-combined: not read back) and the slot.
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
             let beside = &mut model[from - start..to - start];
             take(from, beside.as_mut_ptr(), to - from);
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
-            // apart from the model.
-            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            // and `slot` (if any) a slot of as many, apart from the model.
+            unsafe {
+                std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from);
+                if !slot.is_null() {
+                    std::ptr::copy_nonoverlapping(beside.as_ptr(), slot, to - from);
+                }
+            }
+            self.push_queued(buffer, offset, arena, (from - start) as u64, len, slot as usize);
             return Ok(());
         }
-        take(from, data, to - from);
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        taken_into(from, data, slot, to - from);
+        self.push_queued(buffer, offset, arena, (from - start) as u64, len, slot as usize);
         Ok(())
     }
 
@@ -419,13 +453,39 @@ impl Feed {
             return self.queue(start, from, to, made);
         }
         let len = (to - from) as u64;
-        let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        let (Piece { buffer, offset, data, arena }, slot) = self.cut_for(from, to, made)?;
         TAKING.fetch_add(1, Ordering::Relaxed);
-        takes.items[takes.n] = (from, data as usize, to - from);
+        takes.items[takes.n] = (from, data as usize, slot as usize, to - from);
         takes.n += 1;
-        self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+        self.push_queued(buffer, offset, arena, (from - start) as u64, len, slot as usize);
         Ok(())
     }
+}
+
+/// Whether a piece with slot `slot` (0: none) may fold into the queued copy
+/// before it, of slot `prev_slot` and `prev_len` bytes, as far as slots go
+/// ([`Feed::push_queued`]): neither has one (as always without
+/// [`coalescing`]), or the piece's slot begins where the copy's bytes end in
+/// its slot, in the same chunk (`starts_chunk`: the piece's slot begins a
+/// chunk, so that no fold reaches over the end of one).
+fn slots_follow(prev_slot: usize, prev_len: u64, slot: usize, starts_chunk: bool) -> bool {
+    if slot == 0 {
+        return prev_slot == 0;
+    }
+    prev_slot != 0 && prev_slot.checked_add(prev_len as usize) == Some(slot) && !starts_chunk
+}
+
+/// Title bytes `[from, from + len)` taken into upload memory `data`; with a
+/// slot (not null), into the slot first and from there into `data`, so that
+/// both hold the same bytes, taken once.
+fn taken_into(from: usize, data: *mut u8, slot: *mut u8, len: usize) {
+    if slot.is_null() {
+        take(from, data, len);
+        return;
+    }
+    take(from, slot, len);
+    // SAFETY: a slot and upload memory of `len` bytes each, apart.
+    unsafe { std::ptr::copy_nonoverlapping(slot, data, len) };
 }
 
 /// Copies queued whose bytes their announcement takes with the feed's lock
@@ -436,15 +496,15 @@ impl Feed {
 static TAKING: AtomicU64 = AtomicU64::new(0);
 
 /// The bytes an announcement takes with the lock let go: (title address,
-/// upload memory, bytes).
+/// upload memory, slot or 0 ([`Feed::place`]), bytes).
 struct Takes {
-    items: [(usize, usize, usize); 8],
+    items: [(usize, usize, usize, usize); 8],
     n: usize,
 }
 
 impl Takes {
     fn new() -> Self {
-        Takes { items: [(0, 0, 0); 8], n: 0 }
+        Takes { items: [(0, 0, 0, 0); 8], n: 0 }
     }
 
     /// Takes the bytes, then counts them taken: the release orders the
@@ -453,8 +513,8 @@ impl Takes {
         if self.n == 0 {
             return;
         }
-        for &(from, data, len) in &self.items[..self.n] {
-            take(from, data as *mut u8, len);
+        for &(from, data, slot, len) in &self.items[..self.n] {
+            taken_into(from, data as *mut u8, slot as *mut u8, len);
         }
         TAKING.fetch_sub(self.n as u64, Ordering::Release);
         self.n = 0;
@@ -476,6 +536,610 @@ fn wait_taken() {
     }
 }
 
+/// A piece of at most this many bytes gets a slot ([`coalescing`]): the
+/// announcements' pieces are cache write-backs of about 2 KB on average.
+const SMALL_MOST: u64 = 4096;
+/// The bytes of one merged copy at most ([`plan`]): its upload memory is
+/// always an arena's piece (`crate::staging`, 4 MiB at most), which the copy
+/// pump takes too.
+const MERGED_MOST: u64 = 256 << 10;
+/// The bytes of one send's merged copies at most ([`merged`]): they take
+/// upload memory a second time (their pieces' was cut at the announcement)
+/// and are copied again on the sending thread, so a send of many touching
+/// small pieces (a load) is bounded; the blocks past it leave their copies
+/// as they are ([`blocks_within`]).
+const MERGED_SEND_MOST: u64 = 1 << 20;
+/// Bytes of a [`Chunk`].
+const CHUNK: usize = 1 << 20;
+/// Chunks made at most ([`CHUNKS`]): 16 MiB of the PC's memory.
+const CHUNKS_MOST: usize = 16;
+
+/// `LARP_HEAP_COALESCE=1`: the pieces of at most [`SMALL_MOST`] bytes an
+/// announcement queues are also taken into a slot of cached memory of ours
+/// ([`Feed::place`]), and at each send those that touch or overlap in the
+/// card buffer go up as one copy built from those slots ([`merged`]). No byte
+/// the title did not announce is read or copied. Read once. Not with the copy
+/// pump ([`copy_pump_asked`]): its sends and the submissions' reach the copy
+/// queue in no set order (TASKS.md, `COPY_ORDER`), and merging, which makes
+/// the pump's sends longer, would make a late one more likely.
+fn coalescing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("LARP_HEAP_COALESCE").is_some_and(|v| v == "1");
+        let pump = copy_pump_asked();
+        if asked && let Some(us) = pump {
+            tracing::warn!(
+                "LARP_HEAP_COALESCE=1 is not taken with LARP_COPY_PUMP={us}: the pump's sends and the submissions' reach the \
+                 copy queue in no set order, and merging would make a late one more likely; the fed graphics heap's copies \
+                 go up as queued"
+            );
+        }
+        let on = asked && pump.is_none();
+        if on {
+            tracing::info!(
+                "the fed graphics heap: pieces of at most {SMALL_MOST} bytes are also taken into cached memory, and at each \
+                 send those that touch or overlap in the heap go up as one copy of at most {} KiB, built from those bytes \
+                 in the order announced, at most {} KiB of such copies a send; a piece that shares a byte with a copy \
+                 that has no cached slot (a larger one, or one that found none) stays as it is (LARP_HEAP_COALESCE=1)",
+                MERGED_MOST >> 10,
+                MERGED_SEND_MOST >> 10
+            );
+        }
+        on
+    })
+}
+
+/// The copy pump's period where `LARP_COPY_PUMP` asks for it, read as
+/// `crate::host::start_copy_pump` reads it (microseconds, 200 or more).
+fn copy_pump_asked() -> Option<u64> {
+    std::env::var("LARP_COPY_PUMP").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&us| us >= 200)
+}
+
+/// `LARP_HEAP_GAP` (vodka's bridging of gaps between small pieces with
+/// title memory) is not in this build: said once, so that a run asking for
+/// it is not taken for one that had it. A bridged byte is one the title did
+/// not announce: the card buffer may hold the card's own write there (what
+/// shaders write in the fed heap stays in its card buffer with no record of
+/// where, `crate::shadow` `Shadow::gpu_writes`, and the title's copies into
+/// the heap are made on the card, `crate::list` `copy_owned`), which title
+/// memory never holds.
+fn gap_asked() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        if let Some(v) = std::env::var_os("LARP_HEAP_GAP").filter(|v| !v.is_empty() && v != "0") {
+            tracing::warn!(
+                "LARP_HEAP_GAP={} is ignored: this build never copies a byte of the fed heap the title did not announce (the \
+                 card can write the heap outside its own ranges with no record of where); LARP_HEAP_COALESCE=1 merges \
+                 touching and overlapping pieces only",
+                v.to_string_lossy()
+            );
+        }
+    });
+}
+
+/// Cached memory of ours for small pieces' bytes ([`Scratch`]), [`CHUNK`]
+/// bytes, never moved while slots of it are queued, written and read through
+/// raw pointers alone.
+struct Chunk(std::ptr::NonNull<u8>);
+
+// SAFETY: plain memory of ours; its slots are written by the announcement
+// that cut them and read by the send that took them, ordered by the feed's
+// lock and [`TAKING`] (`wait_taken`).
+unsafe impl Send for Chunk {}
+
+const CHUNK_LAYOUT: std::alloc::Layout = match std::alloc::Layout::from_size_align(CHUNK, 64) {
+    Ok(layout) => layout,
+    Err(_) => panic!("the chunk layout"),
+};
+
+/// Chunks made and not dropped (at most [`CHUNKS_MOST`]).
+static CHUNKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Chunks whose slots a send has read ([`recycle`]), for the next cuts
+/// ([`Scratch::cut`] takes them without waiting).
+static SPENT: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
+
+impl Chunk {
+    fn new() -> Option<Chunk> {
+        // SAFETY: a layout of nonzero size.
+        std::ptr::NonNull::new(unsafe { std::alloc::alloc(CHUNK_LAYOUT) }).map(Chunk)
+    }
+
+    /// Where offset `at` (below [`CHUNK`]) of it is.
+    fn at(&self, at: usize) -> *mut u8 {
+        debug_assert!(at < CHUNK);
+        // SAFETY: inside the allocation.
+        unsafe { self.0.as_ptr().add(at) }
+    }
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        // SAFETY: allocated by `Chunk::new` with this layout, dropped once.
+        unsafe { std::alloc::dealloc(self.0.as_ptr(), CHUNK_LAYOUT) };
+        CHUNKS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The slots of the small pieces queued since the last send ([`coalescing`]),
+/// cut under the feed's lock; the bytes go in with the lock let go, as into
+/// upload memory ([`Takes`]). A send takes the chunks with the copies
+/// ([`take_slots`]) and gives them back once it has read them ([`recycle`]).
+struct Scratch {
+    /// Chunks cut from since the last send; slots are cut from the last.
+    used: Vec<Chunk>,
+    /// Bytes left in the last of `used`.
+    room: usize,
+    /// Chunks to cut from next.
+    free: Vec<Chunk>,
+    /// Small pieces that found no chunk since the last send, and their bytes:
+    /// they go up as they are, and the send makes more chunks.
+    short: (u64, u64),
+}
+
+impl Scratch {
+    /// A slot of `len` bytes (at most [`SMALL_MOST`]; cut on 16), or null
+    /// where no chunk is free. Makes no chunk: under the feed's lock (the
+    /// list of chunks in use may grow, as the queue of copies does).
+    fn cut(&mut self, len: usize) -> *mut u8 {
+        let need = len.max(1).next_multiple_of(16);
+        if need > self.room {
+            // (Swapped, not appended: no allocation under the lock.)
+            if self.free.is_empty()
+                && let Ok(mut spent) = SPENT.try_lock()
+            {
+                std::mem::swap(&mut self.free, &mut *spent);
+            }
+            let Some(chunk) = self.free.pop() else {
+                self.short.0 += 1;
+                self.short.1 += len as u64;
+                return std::ptr::null_mut();
+            };
+            self.used.push(chunk);
+            self.room = CHUNK;
+        }
+        let at = CHUNK - self.room;
+        self.room -= need;
+        self.used.last().map_or(std::ptr::null_mut(), |chunk| chunk.at(at))
+    }
+
+    /// Whether slot `slot` (the last cut) is the first of its chunk.
+    fn starts_chunk(&self, slot: usize) -> bool {
+        self.used.last().is_some_and(|chunk| chunk.at(0) as usize == slot)
+    }
+}
+
+/// What a send took of the slots under the feed's lock: the chunks the slots
+/// of its copies are in, and the pieces that found none ([`Scratch`]).
+struct Slots {
+    chunks: Vec<Chunk>,
+    short: (u64, u64),
+}
+
+/// Under the feed's lock, with the copies queued taken: their slots' chunks
+/// (nothing to take without [`coalescing`]).
+fn take_slots(feed: &mut Feed) -> Slots {
+    feed.scratch.room = 0;
+    Slots { chunks: std::mem::take(&mut feed.scratch.used), short: std::mem::take(&mut feed.scratch.short) }
+}
+
+/// The chunks of a send whose slots are read go back for the next cuts
+/// ([`SPENT`]); where pieces found none, more are made, up to
+/// [`CHUNKS_MOST`]. With no lock of the feed's held.
+fn recycle(mut chunks: Vec<Chunk>, short: (u64, u64)) {
+    if short.0 > 0 {
+        for _ in 0..(short.1 as usize).div_ceil(CHUNK).max(1) {
+            if CHUNKS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < CHUNKS_MOST).then_some(n + 1)).is_err() {
+                break;
+            }
+            match Chunk::new() {
+                Some(chunk) => chunks.push(chunk),
+                None => {
+                    CHUNKS.fetch_sub(1, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+    }
+    if !chunks.is_empty() {
+        SPENT.lock().unwrap_or_else(|e| e.into_inner()).append(&mut chunks);
+    }
+}
+
+/// One copy a send's merging makes ([`plan`]): `[at, at + len)` of the card
+/// buffer, from its pieces `members[from..to]` of the [`Plan`]; `overlap`:
+/// some of them share bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Block {
+    at: u64,
+    len: u64,
+    from: u32,
+    to: u32,
+    overlap: bool,
+}
+
+/// What a send's merging makes of its copies ([`plan`]).
+#[derive(Debug, Default)]
+struct Plan {
+    /// By where they go, apart.
+    blocks: Vec<Block>,
+    /// The pieces of each block, as indices among the send's copies, in the
+    /// order queued.
+    members: Vec<u32>,
+    /// Copies with a slot kept apart: they share bytes, directly or through
+    /// other such copies, with a copy that has none.
+    apart: u64,
+}
+
+/// Of `n` copies in the order queued (`span(i)`: where in the card buffer,
+/// how many bytes, whether its bytes are in a slot), those that go up as one
+/// copy each, and of which copies:
+///
+/// - the copies are grouped by the bytes they share, directly or through
+///   others of the group (sorted by where they go, a copy that begins before
+///   the furthest byte of those before it is of their group);
+/// - a group with a copy that has no slot (a large one, or a small one that
+///   found no chunk) stays as it is: merged, its slotted copies would move
+///   across that copy, and of a byte both write the later must stay last;
+/// - groups of slotted copies that touch are joined while their span stays
+///   within `most`; a group alone longer than that is cut in windows of
+///   `most` bytes, each built from the copies that lie in it; a lone copy
+///   stays as it is.
+///
+/// A block shares no byte with any copy outside it nor with another block,
+/// so where it goes among the send's copies changes no byte; every byte of
+/// it lies in one of its copies, so no byte the title did not announce goes
+/// up. (vodka's `partition_overlapping_small_writes`, with the order in the
+/// queue for its sequence numbers and no epochs: a copy kept apart goes up
+/// where it was queued.)
+fn plan(n: usize, span: impl Fn(usize) -> (u64, u64, bool), most: u64) -> Plan {
+    let mut plan = Plan::default();
+    let mut order: Vec<(u64, u64, u32, bool)> = (0..n)
+        .filter_map(|i| {
+            let (at, len, slot) = span(i);
+            (len > 0).then(|| (at, at.saturating_add(len), i as u32, slot))
+        })
+        .collect();
+    if order.iter().filter(|o| o.3).count() < 2 {
+        return plan;
+    }
+    order.sort_unstable_by_key(|&(at, _, i, _)| (at, i));
+    // The groups: [first, last) of `order`, where they begin and the
+    // furthest byte they reach, and whether every copy of it has a slot.
+    let mut groups: Vec<(u64, u64, usize, usize, bool)> = Vec::new();
+    let mut k = 0;
+    while k < order.len() {
+        let (at, mut reach, _, mut slots) = order[k];
+        let mut j = k + 1;
+        while j < order.len() && order[j].0 < reach {
+            reach = reach.max(order[j].1);
+            slots &= order[j].3;
+            j += 1;
+        }
+        if !slots {
+            plan.apart += order[k..j].iter().filter(|o| o.3).count() as u64;
+        }
+        groups.push((at, reach, k, j, slots));
+        k = j;
+    }
+    let most = most.max(1);
+    let mut g = 0;
+    while g < groups.len() {
+        let (at, mut end, first, mut last, slots) = groups[g];
+        g += 1;
+        if !slots {
+            continue;
+        }
+        let mut overlap = last - first > 1;
+        while let Some(&(next, reach, a, b, true)) = groups.get(g)
+            && next == end
+            && reach - at <= most
+        {
+            end = reach;
+            overlap |= b - a > 1;
+            last = b;
+            g += 1;
+        }
+        if last - first < 2 {
+            continue;
+        }
+        let mut from = at;
+        while from < end {
+            let to = end.min(from.saturating_add(most));
+            let first_member = plan.members.len();
+            plan.members.extend(order[first..last].iter().filter(|o| o.0 < to && o.1 > from).map(|o| o.2));
+            plan.members[first_member..].sort_unstable();
+            plan.blocks.push(Block {
+                at: from,
+                len: to - from,
+                from: first_member as u32,
+                to: plan.members.len() as u32,
+                overlap,
+            });
+            from = to;
+        }
+    }
+    plan
+}
+
+/// Writes block `block`'s bytes at `out`: of each of its pieces (`piece(i)`:
+/// where it goes, its bytes, its slot), in the order queued, the bytes that
+/// lie in the block, so that where two pieces write a byte the later one's
+/// is there. Where pieces overlap the block is built in `temp` (cached
+/// memory, kept from send to send: only its room is used, neither zeroed nor
+/// read before written, as every byte of a block lies in one of its pieces,
+/// [`plan`]) and written at `out` in one pass: `out` is upload memory,
+/// write-combined, never read.
+///
+/// # Safety
+/// `out` is writable for `block.len` bytes, apart from `temp` and the slots;
+/// each piece's slot is readable for its bytes; `members` cover the block.
+unsafe fn assemble(
+    block: &Block,
+    members: &[u32],
+    piece: impl Fn(usize) -> (u64, u64, *const u8),
+    out: *mut u8,
+    temp: &mut Vec<u8>,
+) {
+    let end = block.at + block.len;
+    let into = if block.overlap {
+        temp.clear();
+        temp.reserve(block.len as usize);
+        temp.as_mut_ptr()
+    } else {
+        out
+    };
+    for &m in members {
+        let (at, len, slot) = piece(m as usize);
+        let (from, to) = (at.max(block.at), at.saturating_add(len).min(end));
+        if from >= to {
+            continue;
+        }
+        // SAFETY: by the contract; `[from, to)` lies in the piece and in
+        // the block.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                slot.add((from - at) as usize),
+                into.add((from - block.at) as usize),
+                (to - from) as usize,
+            )
+        };
+    }
+    if block.overlap {
+        // SAFETY: by the contract.
+        unsafe { std::ptr::copy_nonoverlapping(temp.as_ptr(), out, block.len as usize) };
+    }
+}
+
+/// Which of `n` copies go up inside the first `made` blocks of `plan` (the
+/// others' upload memory could not be cut): a copy goes up inside blocks
+/// only if every block it has bytes in was made; otherwise it goes up as it
+/// is, and the blocks made, sent after it, hold the last bytes of theirs.
+fn absorbed(plan: &Plan, made: usize, n: usize) -> Vec<bool> {
+    // 0: in no block; 1: in blocks made alone; 2: in a block not made.
+    let mut state = vec![0u8; n];
+    for (k, block) in plan.blocks.iter().enumerate() {
+        for &m in &plan.members[block.from as usize..block.to as usize] {
+            let s = &mut state[m as usize];
+            if k >= made {
+                *s = 2;
+            } else if *s == 0 {
+                *s = 1;
+            }
+        }
+    }
+    state.into_iter().map(|s| s == 1).collect()
+}
+
+/// Of `n` copies in the order queued, how many would go up without
+/// [`coalescing`] (the merge line's "copies before"): there, a piece folds
+/// into the copy before it wherever both follow in upload memory and in the
+/// card buffer; with it, slotted pieces fold only where their slots follow
+/// too ([`slots_follow`]), so `joins(a, b)` (copy `b` follows copy `a` in
+/// both) finds the folds it gave up. The copy before ends where its last
+/// piece does either way, so the test against it is the same.
+fn unfolded(n: usize, joins: impl Fn(usize, usize) -> bool) -> u64 {
+    (0..n).filter(|&b| b == 0 || !joins(b - 1, b)).count() as u64
+}
+
+/// How many of `blocks`, from the first, fit in `most` bytes together
+/// ([`MERGED_SEND_MOST`]): those a send makes; the others leave their copies
+/// as they are ([`absorbed`] with that many made).
+fn blocks_within(blocks: &[Block], most: u64) -> usize {
+    let mut sum = 0u64;
+    blocks
+        .iter()
+        .take_while(|block| {
+            sum = sum.saturating_add(block.len);
+            sum <= most
+        })
+        .count()
+}
+
+/// Since the last line, with [`coalescing`]: sends that took slots, their
+/// copies before and after merging, the copies merged and the copies they
+/// made, the bytes copied again from slots, the slotted copies kept apart
+/// ([`Plan::apart`]), the small pieces that found no slot, the blocks that
+/// found no upload memory, the microseconds of the sends' merging, and the
+/// blocks past a send's [`MERGED_SEND_MOST`].
+static MERGE: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+const M_SENDS: usize = 0;
+const M_BEFORE: usize = 1;
+const M_AFTER: usize = 2;
+const M_MERGED: usize = 3;
+const M_BLOCKS: usize = 4;
+const M_BYTES: usize = 5;
+const M_APART: usize = 6;
+const M_NO_SLOT: usize = 7;
+const M_NO_UPLOAD: usize = 8;
+const M_US: usize = 9;
+const M_OVER: usize = 10;
+
+/// What goes up of a send, in order ([`merge_send`]): one of its copies as
+/// queued (its index among them), or a block put together from some of them,
+/// with its upload memory.
+#[derive(Debug)]
+enum Up<P> {
+    Copy(usize),
+    Block(Block, P),
+}
+
+/// A send's merging ([`merge_send`]): what goes up, in order; the blocks
+/// planned, those within the send's limit, and those made; the slotted
+/// copies kept apart ([`Plan::apart`]).
+struct MergedSend<P> {
+    up: Vec<Up<P>>,
+    planned: usize,
+    within: usize,
+    made: usize,
+    apart: u64,
+}
+
+/// The whole of [`merged`] but the feed's lock and the card's memory, so
+/// that a test runs it as it is: of copies `spans` (where in the card buffer,
+/// bytes, slot or 0) in the order queued, the plan ([`plan`], blocks of at
+/// most `most` bytes); the blocks that fit in `send_most` ([`blocks_within`])
+/// given upload memory by `cut` (for each, what the piece is and where its
+/// bytes go; for those from the first only, fewer where it ran out); their
+/// bytes put together there from the slots ([`assemble`]); and what goes up:
+/// the copies not inside blocks made, in the order queued, then the blocks.
+///
+/// # Safety
+/// Each nonzero slot is readable for its copy's bytes; each place `cut` gives
+/// is writable for its block's bytes, apart from the slots.
+unsafe fn merge_send<P>(
+    spans: &[(u64, u64, usize)],
+    most: u64,
+    send_most: u64,
+    cut: impl FnOnce(&[Block]) -> Vec<(P, *mut u8)>,
+) -> MergedSend<P> {
+    let plan = plan(spans.len(), |i| (spans[i].0, spans[i].1, spans[i].2 != 0), most);
+    let within = blocks_within(&plan.blocks, send_most);
+    let mut cuts = if within > 0 { cut(&plan.blocks[..within]) } else { Vec::new() };
+    cuts.truncate(within);
+    // Where overlapping pieces are put together ([`assemble`]): up to
+    // [`MERGED_MOST`] bytes, kept on the sending thread.
+    thread_local! {
+        static TEMP: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    TEMP.with_borrow_mut(|temp| {
+        for (block, &(_, out)) in plan.blocks.iter().zip(&cuts) {
+            let members = &plan.members[block.from as usize..block.to as usize];
+            // SAFETY: by the contract; a block's members cover it ([`plan`]).
+            unsafe { assemble(block, members, |i| (spans[i].0, spans[i].1, spans[i].2 as *const u8), out, temp) };
+        }
+    });
+    let made = cuts.len();
+    let gone = absorbed(&plan, made, spans.len());
+    let mut up = Vec::with_capacity(spans.len() + made);
+    up.extend(gone.iter().enumerate().filter(|&(_, &gone)| !gone).map(|(i, _)| Up::Copy(i)));
+    up.extend(plan.blocks.iter().zip(cuts).map(|(block, (piece, _))| Up::Block(*block, piece)));
+    MergedSend { up, planned: plan.blocks.len(), within, made, apart: plan.apart }
+}
+
+/// A send's copies, taken under the feed's lock with their slots' chunks
+/// ([`take_slots`]), with the copies that touch or overlap in the card buffer
+/// and have slots as one copy each ([`merge_send`]), with no lock held: the
+/// blocks' upload memory is cut from the feed's arenas in one short section
+/// of the lock, taken by submission `number` there; their bytes are put
+/// together from the slots after it. A block whose upload memory is not there
+/// (an arena would have to be made, which is not done under the lock) leaves
+/// its copies as they are, as do the blocks past [`MERGED_SEND_MOST`]. The
+/// copies merged are dropped (their upload memory was taken by `number` with
+/// the others); the others keep their order, and the blocks go after them.
+fn merged(queued: Vec<Queued>, slots: Slots, number: u64) -> Vec<Queued> {
+    let began = std::time::Instant::now();
+    let spans: Vec<(u64, u64, usize)> = queued.iter().map(|q| (q.at, q.len, q.slot)).collect();
+    // SAFETY: the slots of the send's copies are in `slots.chunks`, held
+    // until `recycle` below, and hold their bytes (the send waited for them,
+    // `wait_taken`); a piece cut is upload memory for its block's bytes.
+    let sent = unsafe {
+        merge_send(&spans, MERGED_MOST, MERGED_SEND_MOST, |blocks| {
+            let mut cuts = Vec::with_capacity(blocks.len());
+            let mut feed = feed();
+            for block in blocks {
+                let Ok(piece) = feed.staging.cut(block.len) else { break };
+                feed.staging.taken(piece.arena, number);
+                let data = piece.data;
+                cuts.push((piece, data));
+            }
+            cuts
+        })
+    };
+    let before = queued.len();
+    // The copies that would have gone up without the slots.
+    let unslotted = unfolded(before, |a, b| {
+        let (p, q) = (&queued[a], &queued[b]);
+        p.buffer == q.buffer
+            && can_coalesce_span(p.arena, p.offset, p.at, p.len, p.pieces, q.arena, q.offset, q.at, q.len).is_some()
+    });
+    let mut out = Vec::with_capacity(sent.up.len());
+    let mut bytes = 0;
+    let mut queued = queued.into_iter().enumerate();
+    for up in sent.up {
+        match up {
+            Up::Copy(i) => {
+                if let Some((_, mut q)) = queued.find(|&(k, _)| k == i) {
+                    // Its slot's chunk goes back below (`recycle`): not
+                    // pointed at.
+                    q.slot = 0;
+                    out.push(q);
+                }
+            }
+            Up::Block(block, Piece { buffer, offset, arena, .. }) => {
+                bytes += block.len;
+                out.push(Queued { buffer, offset, arena, at: block.at, len: block.len, pieces: 1, slot: 0 });
+            }
+        }
+    }
+    let pieces_merged = before - (out.len() - sent.made);
+    let (blocks, within, plan_blocks, apart) = (sent.made, sent.within, sent.planned, sent.apart);
+    recycle(slots.chunks, slots.short);
+    for (at, n) in [
+        (M_SENDS, 1),
+        (M_BEFORE, unslotted),
+        (M_AFTER, out.len() as u64),
+        (M_MERGED, pieces_merged as u64),
+        (M_BLOCKS, blocks as u64),
+        (M_BYTES, bytes),
+        (M_APART, apart),
+        (M_NO_SLOT, slots.short.0),
+        (M_NO_UPLOAD, (within - blocks) as u64),
+        (M_US, began.elapsed().as_micros() as u64),
+        (M_OVER, (plan_blocks - within) as u64),
+    ] {
+        MERGE[at].fetch_add(n, Ordering::Relaxed);
+    }
+    out
+}
+
+/// Behind [`line`], with [`coalescing`]: what the sends' merging did.
+fn merge_line(frames: f64) {
+    let c = MERGE.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+    if !coalescing() || c[M_SENDS] == 0.0 {
+        return;
+    }
+    tracing::info!(
+        "the fed graphics heap's merging (LARP_HEAP_COALESCE) per frame: {:.1} sends of {:.1} copies (as without the switch) \
+         sent as {:.1}: {:.1} queued copies that touch or overlap made {:.1} ({:.2} MB put together again from cached memory, \
+         {:.0} microseconds); {:.1} \
+         kept apart for sharing bytes with a copy that has no cached slot, {:.1} small pieces with no cached slot, {:.2} \
+         merged copies with no upload memory, {:.2} past the {} KiB a send",
+        c[M_SENDS],
+        c[M_BEFORE],
+        c[M_AFTER],
+        c[M_MERGED],
+        c[M_BLOCKS],
+        c[M_BYTES] / 1e6,
+        c[M_US],
+        c[M_APART],
+        c[M_NO_SLOT],
+        c[M_NO_UPLOAD],
+        c[M_OVER],
+        MERGED_SEND_MOST >> 10,
+    );
+}
+
 /// No upload memory could be made for a range of the heap: it did not go
 /// up (said once).
 fn no_upload_memory() {
@@ -492,6 +1156,10 @@ fn no_upload_memory() {
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+    // The switches read (and said) first, with no lock held: an announcement
+    // reads them under the feed's lock once the range is set below.
+    coalescing();
+    gap_asked();
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
@@ -1760,6 +2428,7 @@ pub(crate) fn line(frames: f64) {
         n(c[HELD_US]),
         n(c[FAULTED]),
     );
+    merge_line(frames);
     lie_line(frames);
 }
 
@@ -1854,7 +2523,7 @@ fn take_queued_pieces<T>(
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+    let (queued, buffer, slots) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
@@ -1863,9 +2532,12 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         wait_taken();
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let slots = take_slots(&mut feed);
         let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        (queued, heap.shadow.buffer.clone(), slots)
     };
+    // With `LARP_HEAP_COALESCE`, merged with no lock held.
+    let queued = if slots.chunks.is_empty() && slots.short.0 == 0 { queued } else { merged(queued, slots, number) };
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -1878,16 +2550,23 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// copy queued is of an upload buffer of its own (its retirement is the
 /// submission's): those wait for the submission's send.
 pub(crate) fn take_for_pump(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let mut feed = feed();
-    if feed.queued.is_empty() || feed.queued.iter().any(|q| q.arena.is_none()) {
-        return None;
-    }
-    wait_taken();
-    QUEUED.store(false, Ordering::Release);
-    let queued = std::mem::take(&mut feed.queued);
-    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
-    let heap = feed.heap.as_ref()?;
-    Some((queued, heap.shadow.buffer.clone()))
+    let (queued, buffer, slots) = {
+        let mut feed = feed();
+        if feed.queued.is_empty() || feed.queued.iter().any(|q| q.arena.is_none()) {
+            return None;
+        }
+        wait_taken();
+        QUEUED.store(false, Ordering::Release);
+        let queued = std::mem::take(&mut feed.queued);
+        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let slots = take_slots(&mut feed);
+        let heap = feed.heap.as_ref()?;
+        (queued, heap.shadow.buffer.clone(), slots)
+    };
+    // With `LARP_HEAP_COALESCE`, merged with no lock held (a merged copy's
+    // upload memory is an arena's piece).
+    let queued = if slots.chunks.is_empty() && slots.short.0 == 0 { queued } else { merged(queued, slots, number) };
+    Some((queued, buffer))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1895,7 +2574,7 @@ pub(crate) fn take_for_pump(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let (queued, buffer) = {
+    let (queued, buffer, slots) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
@@ -1904,9 +2583,12 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
         wait_taken();
         let queued = std::mem::take(&mut feed.queued);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let slots = take_slots(&mut feed);
         let Some(heap) = &feed.heap else { return };
-        (queued, heap.shadow.buffer.clone())
+        (queued, heap.shadow.buffer.clone(), slots)
     };
+    // With `LARP_HEAP_COALESCE`, merged with no lock held.
+    let queued = if slots.chunks.is_empty() && slots.short.0 == 0 { queued } else { merged(queued, slots, number) };
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -2228,6 +2910,380 @@ mod tests {
         );
         assert!(!feed.flag.load(Ordering::Acquire));
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+    }
+
+    /// A copy of a send for the merge's tests: where it goes, its bytes (a
+    /// slot's, or upload memory's), whether it has a slot.
+    struct Announced {
+        at: u64,
+        bytes: Vec<u8>,
+        slot: bool,
+    }
+
+    /// The byte piece `id` writes at `position` of the card buffer: a hash of
+    /// both, so that a byte from the wrong piece or the wrong offset of the
+    /// right one shows.
+    fn byte_of(id: usize, position: u64) -> u8 {
+        let mut x = (id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ position.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        x ^= x >> 29;
+        x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        (x ^ (x >> 32)) as u8
+    }
+
+    fn announced(id: usize, at: u64, len: u64, slot: bool) -> Announced {
+        Announced { at, bytes: (at..at + len).map(|p| byte_of(id, p)).collect(), slot }
+    }
+
+    /// The card buffer after `copies` (where, bytes), applied in the order
+    /// given: what the copy queue leaves (`crate::host` `trimmed` and
+    /// `copy_runs` keep, of a byte two copies write, the later one's).
+    fn applied(size: usize, copies: &[(u64, &[u8])]) -> Vec<u8> {
+        let mut heap = vec![0u8; size];
+        for &(at, bytes) in copies {
+            heap[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+        }
+        heap
+    }
+
+    /// The send `merge_send` (all of `merged` but the feed's lock and the
+    /// card's memory) makes of `pieces`, with at most `send_most` bytes of
+    /// blocks a send and upload memory for the first `made` of them alone
+    /// (each a buffer filled with 0xEE first, so that a byte no piece wrote
+    /// shows): what goes up, in order, as (where, bytes). Also the plan.
+    fn merged_send_within(
+        pieces: &[Announced],
+        most: u64,
+        send_most: u64,
+        made: usize,
+    ) -> (Vec<(u64, Vec<u8>)>, Plan) {
+        let plan = plan(pieces.len(), |i| (pieces[i].at, pieces[i].bytes.len() as u64, pieces[i].slot), most);
+        let spans: Vec<(u64, u64, usize)> = pieces
+            .iter()
+            .map(|p| (p.at, p.bytes.len() as u64, if p.slot { p.bytes.as_ptr() as usize } else { 0 }))
+            .collect();
+        let mut uploads: Vec<Vec<u8>> = Vec::new();
+        // SAFETY: each slot is its piece's bytes; each upload buffer holds
+        // its block's bytes and stays where it is (its Vec is moved, not its
+        // bytes).
+        let sent = unsafe {
+            merge_send(&spans, most, send_most, |blocks| {
+                let mut cuts = Vec::new();
+                for block in blocks.iter().take(made) {
+                    let mut out = vec![0xEEu8; block.len as usize];
+                    let at = out.as_mut_ptr();
+                    uploads.push(out);
+                    cuts.push((uploads.len() - 1, at));
+                }
+                cuts
+            })
+        };
+        assert_eq!(sent.made, made.min(sent.within));
+        assert_eq!(sent.planned, plan.blocks.len());
+        let send = sent
+            .up
+            .into_iter()
+            .map(|up| match up {
+                Up::Copy(i) => (pieces[i].at, pieces[i].bytes.clone()),
+                Up::Block(block, k) => {
+                    assert_eq!(uploads[k].len() as u64, block.len);
+                    (block.at, uploads[k].clone())
+                }
+            })
+            .collect();
+        (send, plan)
+    }
+
+    /// [`merged_send_within`] with no limit a send.
+    fn merged_send(pieces: &[Announced], most: u64, made: usize) -> (Vec<(u64, Vec<u8>)>, Plan) {
+        merged_send_within(pieces, most, u64::MAX, made)
+    }
+
+    /// The bytes of the card buffer the copies write, as a set.
+    fn covered(size: usize, copies: impl IntoIterator<Item = (u64, usize)>) -> Vec<bool> {
+        let mut set = vec![false; size];
+        for (at, len) in copies {
+            set[at as usize..at as usize + len].fill(true);
+        }
+        set
+    }
+
+    /// Checks one send: the merged send leaves the card buffer as the copies
+    /// queued do, writes exactly the bytes they write, its blocks stay within
+    /// `most`, are apart, and lie in their pieces whole.
+    fn check_send(pieces: &[Announced], size: usize, most: u64, made: usize) -> Plan {
+        let unmerged: Vec<(u64, &[u8])> = pieces.iter().map(|p| (p.at, &p.bytes[..])).collect();
+        let (send, plan) = merged_send(pieces, most, made);
+        let merged: Vec<(u64, &[u8])> = send.iter().map(|(at, b)| (*at, &b[..])).collect();
+        assert_eq!(applied(size, &merged), applied(size, &unmerged), "the merged send leaves other bytes");
+        assert_eq!(
+            covered(size, send.iter().map(|(at, b)| (*at, b.len()))),
+            covered(size, pieces.iter().map(|p| (p.at, p.bytes.len()))),
+            "the merged send writes bytes none of its copies announced"
+        );
+        let mut last_end = 0;
+        for block in &plan.blocks {
+            assert!(block.len <= most.max(1) && block.len > 0);
+            assert!(block.at >= last_end, "blocks overlap");
+            last_end = block.at + block.len;
+            let members = &plan.members[block.from as usize..block.to as usize];
+            assert!(members.windows(2).all(|w| w[0] < w[1]), "members not in the order queued");
+            assert!(members.iter().all(|&m| pieces[m as usize].slot), "a copy with no slot in a block");
+            let inside = covered(size, members.iter().map(|&m| (pieces[m as usize].at, pieces[m as usize].bytes.len())));
+            assert!(inside[block.at as usize..last_end as usize].iter().all(|&b| b), "a block byte no piece of it writes");
+            // A block shares no byte with a copy outside it.
+            for (i, p) in pieces.iter().enumerate() {
+                if !members.contains(&(i as u32)) {
+                    let (a, b) = (p.at, p.at + p.bytes.len() as u64);
+                    assert!(b <= block.at || a >= last_end || !p.slot, "a slotted copy outside a block shares its bytes");
+                    if !p.slot {
+                        assert!(b <= block.at || a >= last_end, "a block shares bytes with a copy with no slot");
+                    }
+                }
+            }
+        }
+        plan
+    }
+
+    #[test]
+    fn merge_joins_touching_overlapping_out_of_order_and_repeated_pieces() {
+        // Touching, queued out of order: one block of both.
+        let p = [announced(1, 10, 10, true), announced(2, 0, 10, true)];
+        let plan = check_send(&p, 64, MERGED_MOST, usize::MAX);
+        assert_eq!(plan.blocks, [Block { at: 0, len: 20, from: 0, to: 2, overlap: false }]);
+        assert_eq!(plan.members, [0, 1]);
+        // Overlapping: the later piece's bytes where both write.
+        let p = [announced(1, 0, 10, true), announced(2, 5, 10, true)];
+        let plan = check_send(&p, 64, MERGED_MOST, usize::MAX);
+        assert_eq!(plan.blocks, [Block { at: 0, len: 15, from: 0, to: 2, overlap: true }]);
+        // The same range twice, and the earlier one queued again after: the
+        // last one queued wins.
+        let p = [announced(1, 8, 8, true), announced(2, 8, 8, true), announced(3, 0, 8, true), announced(4, 8, 8, true)];
+        let plan = check_send(&p, 64, MERGED_MOST, usize::MAX);
+        assert_eq!(plan.blocks.len(), 1);
+        assert_eq!((plan.blocks[0].at, plan.blocks[0].len), (0, 16));
+        let (send, _) = merged_send(&p, MERGED_MOST, usize::MAX);
+        assert_eq!(send.len(), 1);
+        assert_eq!(&send[0].1[8..], &p[3].bytes[..]);
+        // A gap of one byte: never bridged.
+        let p = [announced(1, 0, 10, true), announced(2, 11, 10, true)];
+        let plan = check_send(&p, 64, MERGED_MOST, usize::MAX);
+        assert!(plan.blocks.is_empty());
+        // A lone piece stays as it is.
+        let plan = check_send(&[announced(1, 0, 10, true)], 64, MERGED_MOST, usize::MAX);
+        assert!(plan.blocks.is_empty());
+    }
+
+    #[test]
+    fn merge_keeps_apart_what_shares_bytes_with_a_copy_without_a_slot() {
+        // A large copy (no slot) at 10..20; a small one overlapping it, and
+        // one overlapping that small one (apart through it); one touching
+        // the large copy merges with its own neighbour only.
+        let p = [
+            announced(1, 0, 6, true),
+            announced(2, 10, 10, false),
+            announced(3, 5, 7, true),
+            announced(4, 20, 10, true),
+            announced(5, 30, 10, true),
+        ];
+        let plan = check_send(&p, 64, MERGED_MOST, usize::MAX);
+        assert_eq!(plan.apart, 2);
+        assert_eq!(plan.blocks, [Block { at: 20, len: 20, from: 0, to: 2, overlap: false }]);
+        assert_eq!(plan.members, [3, 4]);
+        // The large copy queued after the small ones that overlap it: they
+        // stay before it, and it wins.
+        let p = [announced(1, 0, 16, true), announced(2, 8, 16, true), announced(3, 4, 12, false), announced(4, 8, 4, true)];
+        let plan = check_send(&p, 64, MERGED_MOST, usize::MAX);
+        assert!(plan.blocks.is_empty());
+        assert_eq!(plan.apart, 3);
+    }
+
+    #[test]
+    fn merge_stays_within_its_size_limit() {
+        // Touching pieces of 32 bytes with blocks of at most 64: joined two
+        // by two, the last one alone.
+        let p: Vec<Announced> = (0..5).map(|i| announced(i + 1, i as u64 * 32, 32, true)).collect();
+        let plan = check_send(&p, 256, 64, usize::MAX);
+        assert_eq!(plan.blocks.iter().map(|b| (b.at, b.len)).collect::<Vec<_>>(), [(0, 64), (64, 64)]);
+        // One group of overlapping pieces longer than the limit: windows.
+        let p: Vec<Announced> = (0..10).map(|i| announced(i + 1, i as u64 * 10, 20, true)).collect();
+        let plan = check_send(&p, 256, 32, usize::MAX);
+        assert_eq!(plan.blocks.iter().map(|b| (b.at, b.len)).collect::<Vec<_>>(), [(0, 32), (32, 32), (64, 32), (96, 14)]);
+        // The default limit: a block's upload memory is an arena's piece.
+        assert!(MERGED_MOST <= 4 << 20);
+        // Blocks without upload memory from the second on: their pieces go up
+        // as they are, the first block after them.
+        for made in 0..=4 {
+            check_send(&p, 256, 32, made);
+        }
+        // A send's limit: the windows above are 32, 32, 32 and 14 bytes; of
+        // 80 bytes the first two fit (64), of 110 all four, of 31 none.
+        let plan = check_send(&p, 256, 32, usize::MAX);
+        assert_eq!(blocks_within(&plan.blocks, 80), 2);
+        assert_eq!(blocks_within(&plan.blocks, 96), 3);
+        assert_eq!(blocks_within(&plan.blocks, 110), 4);
+        assert_eq!(blocks_within(&plan.blocks, 31), 0);
+        // And the send leaves the card buffer as the copies queued would with
+        // those made alone.
+        for most in [0, 31, 32, 80, 96, 110] {
+            check_send(&p, 256, 32, blocks_within(&plan.blocks, most));
+        }
+        // The default: four blocks of the most a block holds fit in a send.
+        let big = [Block { at: 0, len: MERGED_MOST, from: 0, to: 0, overlap: false }; 5];
+        assert_eq!(blocks_within(&big, MERGED_SEND_MOST), 4);
+    }
+
+    #[test]
+    fn merge_send_lays_out_the_upload_memory_and_lists_the_copies_in_order() {
+        // Queued: 0..8, a large copy 100..200 with no slot, 8..16, 4..12
+        // (over the two before it), and 300..308 alone.
+        let p = [
+            announced(1, 0, 8, true),
+            announced(2, 100, 100, false),
+            announced(3, 8, 8, true),
+            announced(4, 4, 8, true),
+            announced(5, 300, 8, true),
+        ];
+        // The block 0..16, written by hand: piece 1's bytes, then piece 4's
+        // over 4..12 (queued last), piece 3's left at 12..16.
+        let block: Vec<u8> = (0..16u64)
+            .map(|at| match at {
+                0..4 => byte_of(1, at),
+                4..12 => byte_of(4, at),
+                _ => byte_of(3, at),
+            })
+            .collect();
+        let expected = vec![(100, p[1].bytes.clone()), (300, p[4].bytes.clone()), (0, block)];
+        let (send, plan) = merged_send_within(&p, MERGED_MOST, MERGED_SEND_MOST, usize::MAX);
+        assert_eq!(send, expected);
+        assert_eq!(plan.blocks, [Block { at: 0, len: 16, from: 0, to: 3, overlap: true }]);
+        assert_eq!(plan.members, [0, 2, 3]);
+        // No upload memory for the block: every copy as queued, in order.
+        let as_queued: Vec<(u64, Vec<u8>)> = p.iter().map(|p| (p.at, p.bytes.clone())).collect();
+        assert_eq!(merged_send_within(&p, MERGED_MOST, MERGED_SEND_MOST, 0).0, as_queued);
+        // A send's limit below the block's 16 bytes: the same, and no upload
+        // memory asked for.
+        let spans: Vec<(u64, u64, usize)> =
+            p.iter().map(|p| (p.at, p.bytes.len() as u64, if p.slot { p.bytes.as_ptr() as usize } else { 0 })).collect();
+        let mut asked = false;
+        // SAFETY: each slot is its piece's bytes; no place is given.
+        let sent = unsafe {
+            merge_send::<()>(&spans, MERGED_MOST, 15, |_| {
+                asked = true;
+                Vec::new()
+            })
+        };
+        assert!(!asked);
+        assert_eq!((sent.planned, sent.within, sent.made), (1, 0, 0));
+        assert!(sent.up.iter().enumerate().all(|(i, up)| matches!(up, Up::Copy(k) if *k == i)));
+        assert_eq!(sent.up.len(), 5);
+    }
+
+    #[test]
+    fn merge_leaves_the_card_buffer_as_the_copies_queued_would() {
+        let mut seed = 0x5EED_1234_ABCD_9876u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..3000 {
+            let size = 512usize;
+            let n = 1 + (next() % 40) as usize;
+            let pieces: Vec<Announced> = (0..n)
+                .map(|id| {
+                    let large = next() % 5 == 0;
+                    let len = if large { 33 + next() % 120 } else { 1 + next() % 32 };
+                    // Packed (case % 3 == 0) or spread out.
+                    let span = if case % 3 == 0 { 160 } else { size as u64 - len };
+                    let at = (next() % span).min(size as u64 - len);
+                    // A small piece with no slot now and then (no chunk free).
+                    announced(id + 1, at, len, !large && next() % 9 != 0)
+                })
+                .collect();
+            let most = [8, 32, 64, MERGED_MOST][case % 4];
+            let made = if case % 5 == 0 { (next() % 4) as usize } else { usize::MAX };
+            check_send(&pieces, size, most, made);
+        }
+    }
+
+    #[test]
+    fn slotted_pieces_fold_only_where_their_slots_follow_in_one_chunk() {
+        // Without slots (the switch off): the fold is decided as it always was.
+        assert!(slots_follow(0, 100, 0, false));
+        // One with a slot after one without, and the other way: apart.
+        assert!(!slots_follow(0, 64, 0x1000, false));
+        assert!(!slots_follow(0x1000, 64, 0, false));
+        // The slot right where the copy's bytes end: folds; a byte past it,
+        // or the first slot of a chunk: not.
+        assert!(slots_follow(0x1000, 64, 0x1040, false));
+        assert!(!slots_follow(0x1000, 64, 0x1041, false));
+        assert!(!slots_follow(0x1000, 64, 0x1040, true));
+        // Slots cut one after the other, from chunks of the scratch's own
+        // (counted as `recycle` counts them; not through `SPENT`, which
+        // another test uses).
+        let chunk = || {
+            CHUNKS.fetch_add(1, Ordering::Relaxed);
+            Chunk::new().expect("a chunk")
+        };
+        let mut scratch = Scratch { used: Vec::new(), room: 0, free: vec![chunk(), chunk()], short: (0, 0) };
+        let a = scratch.cut(64) as usize;
+        assert!(scratch.starts_chunk(a));
+        // 64 bytes: the next slot follows them, as the next upload piece
+        // does (both cut on 16).
+        let b = scratch.cut(100) as usize;
+        assert_eq!(b, a + 64);
+        assert!(slots_follow(a, 64, b, scratch.starts_chunk(b)));
+        // 100 bytes take 112: the next slot is 12 bytes past them.
+        let c = scratch.cut(16) as usize;
+        assert_eq!(c, b + 112);
+        assert!(!slots_follow(b, 100, c, scratch.starts_chunk(c)));
+        // The chunk filled: the next slot is the first of the other one.
+        let mut cut = 64 + 112 + 16;
+        while cut + 4096 <= CHUNK {
+            assert!(!scratch.cut(4096).is_null());
+            cut += 4096;
+        }
+        let d = scratch.cut(4096) as usize;
+        assert!(d != 0 && scratch.starts_chunk(d));
+        assert_eq!(scratch.used.len(), 2);
+    }
+
+    #[test]
+    fn copies_before_count_what_would_go_up_without_slots() {
+        assert_eq!(unfolded(0, |_, _| true), 0);
+        assert_eq!(unfolded(1, |_, _| true), 1);
+        // Copy 2 would have folded into copy 1: three of four.
+        assert_eq!(unfolded(4, |a, b| (a, b) == (1, 2)), 3);
+        assert_eq!(unfolded(4, |_, _| false), 4);
+    }
+
+    #[test]
+    fn slots_are_cut_from_free_chunks_and_counted_short_without_one() {
+        // One chunk made for a send that found none, as `recycle` makes it.
+        recycle(Vec::new(), (1, 100));
+        let mut scratch = Scratch { used: Vec::new(), room: 0, free: Vec::new(), short: (0, 0) };
+        let a = scratch.cut(100);
+        let b = scratch.cut(4096);
+        assert!(!a.is_null() && !b.is_null());
+        // On 16, one after the other in the chunk.
+        assert_eq!(b as usize - a as usize, 112);
+        assert_eq!(scratch.used.len(), 1);
+        // The chunk filled: no other free, the piece counted short.
+        let mut cut = 112 + 4096;
+        while cut + 4096 <= CHUNK {
+            assert!(!scratch.cut(4096).is_null());
+            cut += 4096;
+        }
+        assert!(scratch.cut(4096).is_null());
+        assert_eq!(scratch.short, (1, 4096));
+        // A send takes the chunk (`take_slots`) and gives it back once read;
+        // the next cut finds it.
+        scratch.room = 0;
+        let taken = std::mem::take(&mut scratch.used);
+        recycle(taken, (0, 0));
+        assert!(!scratch.cut(16).is_null());
+        assert_eq!(scratch.used.len(), 1);
     }
 
     #[test]
