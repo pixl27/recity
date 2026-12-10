@@ -16053,15 +16053,16 @@ pub fn vsync_status() -> String {
     }
 }
 
-/// The sync interval of a present ([`VSYNC`]).
+/// The sync interval of a present: frame generation's while it holds its
+/// pictures (`crate::dlssfg::held_interval`), else [`VSYNC`]'s.
 pub(crate) fn present_interval() -> u32 {
-    u32::from(VSYNC.load(Ordering::Relaxed))
+    crate::dlssfg::held_interval().unwrap_or_else(|| u32::from(VSYNC.load(Ordering::Relaxed)))
 }
 
 /// The flags of a present at [`present_interval`]: tearing only at
 /// interval 0, where DXGI takes it ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {
-    if TEARING.load(Ordering::Relaxed) && !VSYNC.load(Ordering::Relaxed) {
+    if TEARING.load(Ordering::Relaxed) && present_interval() == 0 {
         DXGI_PRESENT_ALLOW_TEARING
     } else {
         DXGI_PRESENT(0)

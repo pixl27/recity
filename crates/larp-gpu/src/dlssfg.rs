@@ -844,6 +844,14 @@ static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static LATE: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Since the last pacing line ([`log_pacing`]): presents of ours that took
+/// over 2 ms in the call and the longest (µs); title frames the brake held,
+/// how long in all and the longest (µs).
+static PRESENT_SLOW: AtomicU64 = AtomicU64::new(0);
+static PRESENT_LONGEST_US: AtomicU64 = AtomicU64::new(0);
+static BRAKED: AtomicU64 = AtomicU64::new(0);
+static BRAKED_US: AtomicU64 = AtomicU64::new(0);
+static BRAKED_LONGEST_US: AtomicU64 = AtomicU64::new(0);
 static COPIED: AtomicU64 = AtomicU64::new(0);
 static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 /// Since the start; by generator.
@@ -1287,6 +1295,128 @@ fn lead_after(lead: Duration, took: Duration) -> Duration {
 /// before and a quarter of the last gap (bounded as [`clamp_step`]).
 fn smoothed(interval: Duration, gap: Duration) -> Duration {
     (interval * 3 + clamp_step(gap)) / 4
+}
+
+/// The refreshes each picture of frame generation is held on the screen by
+/// the swap chain (`LARP_FG_SYNC`, 1 to 4; anything else: 0, off, the
+/// default). Held, every picture is presented at that sync interval without
+/// tearing as soon as its frame is queued ([`Presenting::pace_frame`]), and
+/// the screen shows it for at least that many refreshes: at 100 Hz with 2x,
+/// 2 shows each 20 ms, and the title goes at 25 frames a second at most.
+fn held_from(value: Option<&str>) -> u32 {
+    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (1..=4).contains(n)).unwrap_or(0)
+}
+
+fn held_asked() -> u32 {
+    static HELD: OnceLock<u32> = OnceLock::new();
+    *HELD.get_or_init(|| {
+        let refreshes = held_from(std::env::var("LARP_FG_SYNC").ok().as_deref());
+        if refreshes != 0 {
+            tracing::info!(
+                refreshes,
+                brake_extra_ms = brake_asked().map(|extra| extra.as_millis() as u64),
+                "frame generation: each picture held this many refreshes by the swap chain, presented as soon as \
+                 queued (LARP_FG_SYNC; brake: LARP_FG_BRAKE, LARP_FG_BRAKE_MS)"
+            );
+        }
+        refreshes
+    })
+}
+
+/// The sync interval of every present while frame generation runs with its
+/// pictures held ([`held_from`]); none otherwise.
+pub(crate) fn held_interval() -> Option<u32> {
+    let refreshes = held_asked();
+    (refreshes != 0 && generated_each() != 0).then_some(refreshes)
+}
+
+/// The brake on the title while pictures are held (`LARP_FG_BRAKE=on`; off
+/// by default): the title's present waits until the present queue has gone
+/// past every show of ours sent before it ([`brake`]), then the extra time
+/// given here (`LARP_FG_BRAKE_MS`, 0 to 30, default 0).
+fn brake_from(on: Option<&str>, extra_ms: Option<&str>) -> Option<Duration> {
+    let on = on.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true"));
+    let extra = extra_ms.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(30);
+    on.then(|| Duration::from_millis(extra))
+}
+
+fn brake_asked() -> Option<Duration> {
+    static BRAKE: OnceLock<Option<Duration>> = OnceLock::new();
+    *BRAKE.get_or_init(|| {
+        brake_from(std::env::var("LARP_FG_BRAKE").ok().as_deref(), std::env::var("LARP_FG_BRAKE_MS").ok().as_deref())
+    })
+}
+
+/// The longest the brake holds a frame of the title's.
+const BRAKE_MOST: Duration = Duration::from_millis(100);
+
+/// The brake ([`brake_from`]) on a frame of the title's at its present: with
+/// the lock let go, waits until the present line has passed every show of
+/// ours sent so far, then `extra` more, [`BRAKE_MOST`] in all at most; and
+/// takes the lock again. (With two buffers, the line passes the title's
+/// picture of the frame before once its generated one is on the screen.)
+fn brake(
+    presenting: MutexGuard<'static, Option<Presenting>>,
+    extra: Duration,
+) -> MutexGuard<'static, Option<Presenting>> {
+    let found = presenting.as_ref().filter(|p| p.own_queue).map(|p| (p.line.clone(), p.shown));
+    let Some((line, target)) = found else { return presenting };
+    // SAFETY: the present line's fence.
+    let passed = || unsafe { line.GetCompletedValue() } >= target;
+    if passed() {
+        return presenting;
+    }
+    drop(presenting);
+    let started = Instant::now();
+    let until = started + BRAKE_MOST;
+    let mut now = started;
+    while !passed() && now < until {
+        std::thread::sleep(POLL);
+        now = Instant::now();
+    }
+    if let Some(left) = (now + extra).min(until).checked_duration_since(Instant::now()) {
+        std::thread::sleep(left);
+    }
+    let waited = started.elapsed().as_micros() as u64;
+    BRAKED.fetch_add(1, Relaxed);
+    BRAKED_US.fetch_add(waited, Relaxed);
+    BRAKED_LONGEST_US.fetch_max(waited, Relaxed);
+    held(&PRESENTING)
+}
+
+/// A present of ours took `took` in the call ([`log_pacing`]).
+fn note_present(took: Duration) {
+    let us = took.as_micros() as u64;
+    if us > 2000 {
+        PRESENT_SLOW.fetch_add(1, Relaxed);
+    }
+    PRESENT_LONGEST_US.fetch_max(us, Relaxed);
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::{Duration, brake_from, held_from};
+
+    #[test]
+    fn pictures_are_held_one_to_four_refreshes_or_not_at_all() {
+        assert_eq!(held_from(None), 0);
+        assert_eq!(held_from(Some("2")), 2);
+        assert_eq!(held_from(Some(" 1 ")), 1);
+        assert_eq!(held_from(Some("4")), 4);
+        assert_eq!(held_from(Some("0")), 0);
+        assert_eq!(held_from(Some("5")), 0);
+        assert_eq!(held_from(Some("on")), 0);
+    }
+
+    #[test]
+    fn the_brake_is_off_unless_asked_and_its_extra_time_is_bounded() {
+        assert_eq!(brake_from(None, Some("10")), None);
+        assert_eq!(brake_from(Some("off"), None), None);
+        assert_eq!(brake_from(Some("on"), None), Some(Duration::ZERO));
+        assert_eq!(brake_from(Some("1"), Some("10")), Some(Duration::from_millis(10)));
+        assert_eq!(brake_from(Some("ON"), Some("90")), Some(Duration::from_millis(30)));
+        assert_eq!(brake_from(Some("yes"), Some("x")), Some(Duration::ZERO));
+    }
 }
 
 #[cfg(test)]
@@ -1746,7 +1876,9 @@ impl Presenting {
             return None;
         }
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        let called = Instant::now();
         let (presented, value) = host.show_on_present_queue(&own.list, (&self.fence, made_by), &self.swap_chain);
+        note_present(called.elapsed());
         crate::host::presented(presented);
         PRESENTED.fetch_add(1, Relaxed);
         own.shown = value;
@@ -1756,8 +1888,10 @@ impl Presenting {
 
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        let called = Instant::now();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
         crate::host::presented(unsafe { self.swap_chain.Present(crate::host::present_interval(), crate::host::present_flags()) });
+        note_present(called.elapsed());
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -1875,7 +2009,15 @@ impl Presenting {
         // what is left of this one is late.
         let behind = self.frames.len() >= 2 || self.frames.front().is_some_and(|f| made >= f.made_by);
         let step = self.card_interval / (each + 1);
-        match pace(current.next, each, current.base, self.last_shown, step, self.lead, behind, now) {
+        // Held by the swap chain ([`held_from`]): each picture goes at once,
+        // in order; the screen spaces them.
+        let holding = held_interval().is_some();
+        let decision = if holding {
+            Pace::Show(current.next)
+        } else {
+            pace(current.next, each, current.base, self.last_shown, step, self.lead, behind, now)
+        };
+        match decision {
             Pace::Wait(wait) => Some(wait),
             Pace::CatchUp(_) => {
                 self.finish_current(host);
@@ -1887,7 +2029,7 @@ impl Presenting {
                 let _zone = larp_tracy::zone!("frame generation: show a picture");
                 let first = self.show(host, &pictures, set, made_by, shown);
                 self.last_shown = Some(Instant::now());
-                if k > 0 && self.probe.is_none() {
+                if k > 0 && self.probe.is_none() && !holding {
                     // Its picture was made: from now to the window is the
                     // copy and the present.
                     self.probe = first.clone().map(|(fence, value)| (now, fence, value));
@@ -2702,6 +2844,11 @@ pub(crate) fn present(
     if each == 0 {
         return last_by_us;
     }
+    if held_interval().is_some()
+        && let Some(extra) = brake_asked()
+    {
+        presenting = brake(presenting, extra);
+    }
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
     log_pacing(p.card_interval, p.lead);
@@ -3075,7 +3222,16 @@ fn log_pacing(card_interval: Duration, lead: Duration) {
             return;
         }
         let d: Vec<u64> = counts.iter().zip(before).map(|(now, before)| now.saturating_sub(before)).collect();
+        let ms = |us: u64| format!("{:.1}", us as f64 / 1000.0);
+        let braked = BRAKED.swap(0, Relaxed);
+        let braked_us = BRAKED_US.swap(0, Relaxed);
         tracing::info!(
+            held = held_interval().unwrap_or(0),
+            presents_over_2ms = PRESENT_SLOW.swap(0, Relaxed),
+            present_longest_ms = %ms(PRESENT_LONGEST_US.swap(0, Relaxed)),
+            braked,
+            brake_mean_ms = %ms(braked_us.checked_div(braked).unwrap_or(0)),
+            brake_longest_ms = %ms(BRAKED_LONGEST_US.swap(0, Relaxed)),
             seconds = format_args!("{seconds:.1}"),
             title_frames = d[0],
             shown = d[1],
