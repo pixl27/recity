@@ -167,6 +167,18 @@ public partial class MainWindow : Window
     CheckBox MoreSwitch(string key, Func<string, bool> shown, Func<bool, string> set) =>
         Switch(() => shown(c.More(key)), v => { c.SetMore(key, set(v)); Keep(); });
 
+    /// <summary>
+    /// A density of larp's (a part of the title's own number): the file's value lights its segment in any form
+    /// larp reads (`50%`, `0.5`; 100% or 1 is its default, "Jeu"). With `noneTip`, 0 % is offered too.
+    /// </summary>
+    StackPanel Density(string key, string? noneTip)
+    {
+        var offered = noneTip is null ? new[] { "75%", "50%", "25%" } : new[] { "75%", "50%", "25%", "0%" };
+        var choices = new List<(string, string, bool, string)> { ("default", "Jeu", true, "Le nombre du jeu : larp ne touche pas à son code") };
+        foreach (var o in offered) choices.Add((o, o.Replace("%", " %"), true, o == "0%" ? noneTip! : ""));
+        return Seg(() => Choices.DensityShown(c.More(key), offered), v => { c.SetMore(key, v); Keep(); }, null, choices.ToArray());
+    }
+
     void Build()
     {
         Row(RowFps, "Limite d'images", "Ce que le jeu vise. 30 se tient ici (mesuré). À 40, le jeu tombe à 23 fps et casse le rendu.",
@@ -223,6 +235,16 @@ public partial class MainWindow : Window
                 ("full", "Complet", true, "Les textures que le jeu demande"), ("1 level down", "−1 cran", true, ""), ("2 levels down", "−2 crans", true, "")));
         Row(RowVignette, "Vignette", "Les coins assombris de l'image, aussi en visant ou à grande vitesse.",
             MoreSwitch("vignette", v => v != "off", on => on ? "default" : "off"));
+
+        // The world: less of it shown, for shorter frames. "Jeu" is larp's default, the title's own number,
+        // for which larp changes none of the title's code; a file's 100% is the same.
+        Row(RowPedestrians, "Densité des piétons", "Moins de passants dans les rues : le jeu montre moins de monde, pour des images plus courtes. 25 % au moins : une scène peut compter sur un passant. Gain non mesuré ici. Compte au prochain lancement.",
+            Density("pedestrian_density", null));
+        Row(RowTraffic, "Densité de la circulation", "Moins de véhicules, en route et garés : le jeu montre moins de monde, pour des images plus courtes. Gain non mesuré ici. Compte au prochain lancement.",
+            Density("traffic_density", "Plus aucun véhicule : pas essayé en jeu, une scène peut manquer d'une voiture"));
+        Row(RowObjects, "Distance des objets", "Plus bas, les objets passent plus près à un modèle moins détaillé : le jeu montre moins de détails au loin, pour des images plus courtes. Gain non mesuré ici. Compte au prochain lancement.",
+            More("object_detail_distance", null, ("default", "Jeu", true, "La valeur du jeu"), ("0.75", "0,75", true, ""), ("0.5", "0,5", true, ""),
+                ("0.25", "0,25", true, "Le plus court : des objets changent de modèle tout près")));
 
         Row(RowFirstPerson, "Vue à la première personne", "La vue depuis les yeux du personnage, à pied et au volant. F7 la bascule aussi en jeu.",
             MoreSwitch("first_person", v => v == "on", on => on ? "on" : "default"));

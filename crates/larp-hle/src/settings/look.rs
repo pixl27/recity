@@ -87,6 +87,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
             ("look.section.weather", &["weather_fix"]),
+            ("look.section.world", &["pedestrian_density", "traffic_density"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
         ],
@@ -1805,6 +1806,26 @@ mod tests {
         for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
             assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
         }
+    }
+
+    #[test]
+    fn the_display_tab_has_the_world_rows_and_each_is_an_option_with_its_strings() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        let section = display.1.iter().find(|(title, _)| *title == "look.section.world").map(|(_, keys)| *keys);
+        assert_eq!(section, Some(&["pedestrian_density", "traffic_density"][..]));
+        for key in ["pedestrian_density", "traffic_density"] {
+            let s = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"));
+            // On the tested page, or the layout passes it over.
+            assert_eq!(s.page, Page::Picture, "{key}");
+            for text in [format!("setting.{key}.label"), format!("setting.{key}.about")] {
+                assert_ne!(larp_core::i18n::text(&text), text, "{text} has no text");
+            }
+        }
+        for key in ["look.section.world", "setting.start_reason.density"] {
+            assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
+        }
+        // The object detail distance keeps its row on the untested textures tab.
+        assert_eq!(untested_tab("object_detail_distance"), 2);
     }
 
     #[test]

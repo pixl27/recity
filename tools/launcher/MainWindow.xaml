@@ -159,6 +159,18 @@
           <Border Style="{StaticResource CardBox}">
             <StackPanel>
               <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                <TextBlock Text="&#xE707;" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="{StaticResource Sunset}" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                <TextBlock Text="Monde" FontFamily="{StaticResource Display}" FontSize="17" FontWeight="SemiBold"/>
+              </StackPanel>
+              <Grid x:Name="RowPedestrians" Margin="0,0,0,14"/>
+              <Grid x:Name="RowTraffic" Margin="0,0,0,14"/>
+              <Grid x:Name="RowObjects"/>
+            </StackPanel>
+          </Border>
+
+          <Border Style="{StaticResource CardBox}">
+            <StackPanel>
+              <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
                 <TextBlock Text="&#xE909;" FontFamily="{StaticResource Icons}" FontSize="16" Foreground="{StaticResource Sunset}" VerticalAlignment="Center" Margin="0,0,10,0"/>
                 <TextBlock Text="Jeu" FontFamily="{StaticResource Display}" FontSize="17" FontWeight="SemiBold"/>
               </StackPanel>

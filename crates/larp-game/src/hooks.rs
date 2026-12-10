@@ -703,13 +703,22 @@ pub struct SettingsManager {
 
 /// The title's own globals for the world LOD scale and the distance made of
 /// it (`larp_hle::settings` `lod_scale_once`): the scale is a f32 at
-/// +0xa15e200, reset to 1.0 by the LOD start-up (+0x1df5040, `vmovups
-/// [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a subsystem init
-/// (+0x5c7c855), while the layer's `lod_scale` option wanted another value
-/// for the whole session. The hold puts that value back where the title's
-/// per-frame consumer divides by it. The metres global at +0x6b520b0 is
-/// written only by the title's settings apply and never clobbered, so the
-/// hold never writes it.
+/// +0xa15e200. Its writers known: the LOD start-up stores 1.0 (+0x1df5040,
+/// `vmovups [0xa15e200], xmm0` at +0x1df504d), a subsystem init 0.0
+/// (+0x5c7c855), and a third that an independent review found (11/12, a
+/// scan of the executable's RIP-relative accesses only, so there may be
+/// more): +0x2243612 stores `[rsi+0xd4]` there, in code that looks like the
+/// title applying its settings (not the settings manager's apply at
+/// +0x1d70c40). Its readers seen by that review: a getter (+0x45f476, and
+/// +0x45f483 with a `vmaxss`) and the per-frame consumer, which divides by
+/// it (+0x3e579ed). The layer's `object_detail_distance` option (the key
+/// was `lod_scale` before #2309) is the settings block's f32 at +0x524, and
+/// the hold puts the option's value back in the scale whenever it differs.
+/// Not known: what `[rsi+0xd4]` is, so whether the hold restates the
+/// title's own value, overrides another one, or counts the option twice
+/// (once through +0x524, once here); not known until seen in game. The
+/// metres global at +0x6b520b0 is written only by the title's settings
+/// apply and never clobbered (as #1937 found), so the hold never writes it.
 ///
 /// The places and globals are ToLIManl/VIctory-Hydra's (ecbd78be7, "Stage 14"); the code here is ours.
 #[derive(Debug, Clone, Copy)]
@@ -1393,8 +1402,8 @@ pub struct Hooks {
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
     /// The title's world LOD scale and the metres global beside it, which
-    /// the layer's `lod_scale` option holds (`apps/larp` `hooks.rs`
-    /// `lod_scale`).
+    /// the layer's `object_detail_distance` option holds (`apps/larp`
+    /// `hooks.rs` `lod_scale`).
     pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
@@ -1405,6 +1414,9 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    /// The density functions the pedestrian and traffic density options
+    /// scale (`larp_hle::population`).
+    pub population: Option<Population>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2169,6 +2181,36 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    // vodka's table (225e47f8, "larpcity #2563"), with vodka's reading of
+    // each, less its `ped_desired_scale` (see `Population`). Each entry is
+    // compared whole before anything is written; it holds the leaf's load
+    // and its displacement, so the global each reads is compared too.
+    population: Some(Population {
+        // vmovss xmm0, [rip+disp32].
+        ped_density: Function {
+            rva: 0x4ED_4F00,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x09, 0xF0, 0x01],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32].
+        ped_scenario_density: Function {
+            rva: 0xE_9F40,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x3C, 0xB9, 0xCE, 0x06],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32].
+        vehicle_density: Function {
+            rva: 0x513_F300,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x0C, 0x8A, 0x36, 0x05],
+            rip_relative: &[4],
+        },
+        // vmovss xmm0, [rip+disp32].
+        vehicle_parked_density: Function {
+            rva: 0x4F5_66A0,
+            entry: &[0xC5, 0xFA, 0x10, 0x05, 0x78, 0x16, 0x55, 0x05],
+            rip_relative: &[4],
+        },
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2194,6 +2236,38 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// Four functions of the title that each return a f32 in xmm0, which the
+/// pedestrian and traffic density options multiply on return
+/// (`larp_hle::population`). Everything said of them here is vodka's
+/// (225e47f8, whose message cites "larpcity #2563"): the names, that each
+/// is a density multiplier, which ones are pedestrians and which traffic.
+/// Nothing in vodka's tree or ours says how the addresses were found. What
+/// an independent review read in the executable (read-only, 11/12): each is
+/// a leaf that starts by loading a f32 global into xmm0 (`vmovss xmm0,
+/// [rip+disp32]`, the only instruction the detour moves); `ped_density`
+/// then multiplies two globals, `vehicle_density` at least eight, the
+/// parked one ends with a `vminss`; three direct callers of
+/// `vehicle_density` test its result `<= 0`.
+///
+/// Left out: vodka also multiplies `CPedPopulation`'s desired count of
+/// active pedestrians (title+0x40580, a function with a frame). The review
+/// found that it ends with a conditional `vmaxss xmm6, [rax+0xc0]`
+/// (+0x405eb): a floor the title puts under that count in some state.
+/// Multiplied on return, the floor would be cut with the rest, a concrete
+/// way for a scene to lack someone it needs; keeping it would mean reading
+/// the title's object and condition again, so the function is not hooked.
+#[derive(Debug, Clone, Copy)]
+pub struct Population {
+    /// vodka: `CPedPopulation`'s ambient pedestrian density multiplier.
+    pub ped_density: Function,
+    /// vodka: `CPedPopulation`'s scenario pedestrian density multiplier.
+    pub ped_scenario_density: Function,
+    /// vodka: `CVehiclePopulation`'s road vehicle density multiplier.
+    pub vehicle_density: Function,
+    /// vodka: `CVehiclePopulation`'s parked vehicle density multiplier.
+    pub vehicle_parked_density: Function,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

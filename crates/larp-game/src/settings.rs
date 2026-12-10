@@ -86,6 +86,12 @@ pub enum Target {
     /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
     /// 1 on.
     WeatherFix,
+    /// The title's pedestrian density functions' results multiplied by this
+    /// (`larp_hle::population`): [`PEDESTRIAN_DENSITY_LEAST`] to 1.
+    PedestrianDensity,
+    /// The title's vehicle density functions' results multiplied by this
+    /// (`larp_hle::population`): 0 to 1.
+    TrafficDensity,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -123,6 +129,7 @@ impl Target {
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
+            Target::PedestrianDensity | Target::TrafficDensity => Some("100%"),
         }
     }
 
@@ -147,6 +154,8 @@ impl Target {
             | Target::FramePacing
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::PedestrianDensity
+            | Target::TrafficDensity
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -262,6 +271,28 @@ const FOV: &[Choice] = &[
     c("115", 115.0),
     c("120", 120.0),
 ];
+
+/// A part of the title's own number of vehicles; `default` (100%) leaves
+/// the title's code as it is. None at all is offered: three of the title's
+/// callers of the road density test it `<= 0` (an independent review's
+/// reading of the executable), so the title expects it.
+const TRAFFIC_DENSITY: &[Choice] = &[c("0%", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)];
+
+/// The least part of the title's own number of pedestrians the layer asks
+/// for. None at all is not offered: nothing shows the title expects it, and
+/// a scene the title or a script sets up may count on a passer-by or a
+/// scenario's pedestrian (not tried in game).
+pub const PEDESTRIAN_DENSITY_LEAST: f64 = 0.25;
+
+/// A part of the title's own number of pedestrians; `default` (100%) leaves
+/// the title's code as it is.
+const PEDESTRIAN_DENSITY: &[Choice] =
+    &[c("25%", PEDESTRIAN_DENSITY_LEAST), c("50%", 0.5), c("75%", 0.75), c("100%", 1.0)];
+
+/// Why a density takes effect at the next start: the hooks go in before
+/// the title runs, and only for a density below 100%; once in, a change
+/// takes effect at once (`larp_hle::settings` `Opt::when`).
+pub const DENSITY_START: &str = "the title's density functions are hooked at start, and only for a density below 100%";
 
 const fn fov(key: &'static str, label: &'static str, about: &'static str, view: FovView) -> Setting {
     Setting { key, page: Page::Picture, label, about, target: Target::Fov(view), choices: FOV, when: When::Now, env: None }
@@ -648,6 +679,26 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_WEATHER_FIX"),
     },
     Setting {
+        key: "pedestrian_density",
+        page: Page::Picture,
+        label: "Pedestrian density",
+        about: "Experimental, not tried in game here: people on foot in the streets (passers-by and those of the world's scenes) as a part of the title's own number. Less of the world, for shorter frames; the gain is not measured. 100% (default) leaves the title's code as it is. Game build 1.0.2.1 only.",
+        target: Target::PedestrianDensity,
+        choices: PEDESTRIAN_DENSITY,
+        when: When::Start(DENSITY_START),
+        env: Some("LARP_PEDESTRIAN_DENSITY"),
+    },
+    Setting {
+        key: "traffic_density",
+        page: Page::Picture,
+        label: "Traffic density",
+        about: "Experimental, not tried in game here: vehicles on the roads and parked as a part of the title's own number. Less of the world, for shorter frames; the gain is not measured. 100% (default) leaves the title's code as it is. Game build 1.0.2.1 only.",
+        target: Target::TrafficDensity,
+        choices: TRAFFIC_DENSITY,
+        when: When::Start(DENSITY_START),
+        env: Some("LARP_TRAFFIC_DENSITY"),
+    },
+    Setting {
         key: "scaling_mode",
         page: Page::Picture,
         label: "Render scale (title's)",
@@ -896,6 +947,34 @@ mod weather_fix_tests {
         // The layer's own: nothing of it goes into the title's settings block.
         assert!(!s.target.in_block());
         assert!(s.target.layer_default().is_some());
+    }
+}
+
+#[cfg(test)]
+mod density_tests {
+    use super::{DENSITY_START, PEDESTRIAN_DENSITY_LEAST, SETTINGS, Target, When};
+
+    #[test]
+    fn the_densities_are_parts_of_the_titles_number_read_at_start_each_with_a_variable() {
+        // A quarter at a time up to the title's own number, never more;
+        // from none for vehicles, from a quarter for pedestrians.
+        let quarters = [("25%", 0.25), ("50%", 0.5), ("75%", 0.75), ("100%", 1.0)];
+        let with_none = [&[("0%", 0.0)][..], &quarters[..]].concat();
+        for (key, target, var, offered) in [
+            ("pedestrian_density", Target::PedestrianDensity, "LARP_PEDESTRIAN_DENSITY", quarters.to_vec()),
+            ("traffic_density", Target::TrafficDensity, "LARP_TRAFFIC_DENSITY", with_none),
+        ] {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("{key} is no option"));
+            assert_eq!((s.target, s.env), (target, Some(var)));
+            assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), offered, "{key}");
+            // The hooks go in before the title runs, or not at all.
+            assert_eq!(s.when, When::Start(DENSITY_START));
+            // The layer's own: nothing of it in the title's settings block,
+            // and left at default it is the title's own number.
+            assert!(!s.target.in_block());
+            assert_eq!(s.target.layer_default(), Some("100%"));
+        }
+        assert_eq!(PEDESTRIAN_DENSITY_LEAST, 0.25);
     }
 }
 

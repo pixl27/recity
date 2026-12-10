@@ -90,6 +90,9 @@ impl Opt {
             When::Reset if matches!(self.def.target, Target::Upscaler | Target::UpscalerScale) && !larp_gpu::dlss::live() => {
                 When::Start("neither DLSS nor FSR is there, or no hook of the title's frame reset")
             }
+            // A density's hooks go in at start only; once in, they read its
+            // value at every call.
+            When::Start(_) if density_group(self.def.target).is_some_and(crate::population::placed) => When::Now,
             w => w,
         }
     }
@@ -164,11 +167,24 @@ static QUEUED: AtomicBool = AtomicBool::new(false);
 /// made while the title runs takes effect at once, and [`asking`] runs
 /// every frame (the LOD scale's hold rides on it).
 static LIVE: AtomicBool = AtomicBool::new(false);
-/// The world LOD scale the `lod_scale` option asked for, as f32 bits (`0` =
-/// nothing asked): the title's LOD start-up stores 1.0 over it and a
-/// subsystem init 0.0, and its per-frame consumer divides by it, so
-/// [`lod_scale_once`] puts the asked value back.
+/// The world LOD scale the `object_detail_distance` option asked for, as
+/// f32 bits (`0` = nothing asked): the title's LOD start-up stores 1.0 over
+/// it and a subsystem init 0.0, and its per-frame consumer divides by it,
+/// so [`lod_scale_once`] puts the asked value back.
 static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// The title's own world LOD scale as the hold last found it, as f32 bits
+/// (`0` = none seen since the hold was armed): the value the title had
+/// stored where a correction wrote, kept only when it is a usable scale
+/// (above 0, finite; the subsystem init's 0.0 is not one, the per-frame
+/// consumer divides by it). Written back once when the option goes back to
+/// default ([`lod_want`]), so the hold does not leave its value behind.
+static LOD_TITLE: AtomicU32 = AtomicU32::new(0);
+/// The option whose value the world LOD hold keeps: the block's f32 at
+/// +0x524, the object detail distance (`object_detail_distance`, whose key
+/// was `lod_scale` before #2309). Found by its field, not by its key: the
+/// hold first tested the key `"lod_scale"`, which no option had any more
+/// since that rename, so it never armed.
+const LOD_HOLD_FIELD: Target = Target::Field { at: 0x524, kind: Kind::F32 };
 /// Where the title keeps that scale in the image (the table's global; `0`
 /// until `apps/larp` `hooks.rs` `lod_scale` installed it).
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
@@ -332,6 +348,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
+        // Down to the option's least choice (a quarter for pedestrians).
+        Target::PedestrianDensity | Target::TrafficDensity => {
+            density_value(&text, s.choices.iter().map(|c| c.value).fold(1.0, f64::min))
+        }
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -368,6 +388,28 @@ fn nits_value(text: &str, least: f64, most: f64) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(least, most))
 }
 
+/// A density as a variable gives it: a percentage (`40%`, the option's own
+/// texts among them) or a part (`0.4`), from `least` to the title's own
+/// number (1); none for anything else (`50` is neither, and refused).
+fn density_value(text: &str, least: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = match t.strip_suffix('%') {
+        Some(percent) => percent.trim().parse::<f64>().ok()? / 100.0,
+        None => t.parse::<f64>().ok()?,
+    };
+    (v.is_finite() && (least..=1.0).contains(&v)).then_some(v)
+}
+
+/// The group of the title's density functions an option scales, if it is
+/// a density (`crate::population`).
+fn density_group(target: Target) -> Option<crate::population::Group> {
+    match target {
+        Target::PedestrianDensity => Some(crate::population::Group::Pedestrians),
+        Target::TrafficDensity => Some(crate::population::Group::Traffic),
+        _ => None,
+    }
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -401,6 +443,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        Target::PedestrianDensity => crate::population::set(crate::population::Group::Pedestrians, value),
+        Target::TrafficDensity => crate::population::set(crate::population::Group::Traffic, value),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -457,6 +501,8 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::PedestrianDensity => crate::population::status(crate::population::Group::Pedestrians),
+        Target::TrafficDensity => crate::population::status(crate::population::Group::Traffic),
         Target::Language
         | Target::FirstPerson
         | Target::Vignette
@@ -839,10 +885,50 @@ pub fn lod_scale_at(at: usize) {
     LOD_SCALE_AT.store(at, Ordering::Relaxed);
 }
 
-/// The value the `lod_scale` option asks this run for, `None` for the
-/// title's own: as much of it as the hold needs (`0` = nothing asked).
+/// The value the `object_detail_distance` option asks this run for, `None`
+/// for the title's own: as much of it as the hold needs (`0` = nothing
+/// asked). Back to the title's own after a value was held, the hold lets go
+/// and puts the title's own value back once ([`lod_release`]); armed anew,
+/// it forgets the title's value of an earlier hold.
 fn lod_want(want: Option<f64>) {
-    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+    let new = want.map_or(0, |v| (v as f32).to_bits());
+    let held = LOD_WANT.swap(new, Ordering::Relaxed);
+    if held == 0 && new != 0 {
+        LOD_TITLE.store(0, Ordering::Relaxed);
+    }
+    if held == 0 || new != 0 {
+        return;
+    }
+    let title = LOD_TITLE.swap(0, Ordering::Relaxed);
+    if let Some(back) = lod_release(held, title, LOD_SCALE_AT.load(Ordering::Relaxed)) {
+        tracing::info!(
+            "settings: object detail distance back to default: the title's {} put back over the held {}",
+            f32::from_bits(back),
+            f32::from_bits(held)
+        );
+    }
+}
+
+/// Whether `bits`, a f32, can be the title's world LOD scale put back: above
+/// 0 and finite (the per-frame consumer divides by it).
+fn lod_usable(bits: u32) -> bool {
+    let v = f32::from_bits(bits);
+    v.is_finite() && v > 0.0
+}
+
+/// The hold let go: `title`, the title's own value it last replaced, goes
+/// back in the global at `at` if the global still holds the held value
+/// `held`; a value the title stored since stays, and so does everything
+/// when no title value was seen. The value written, when it wrote.
+fn lod_release(held: u32, title: u32, at: usize) -> Option<u32> {
+    if held == 0 || at == 0 || !lod_usable(title) {
+        return None;
+    }
+    // SAFETY: the global the table names, in the image at `at` (as in
+    // `lod_hold`): a f32 aligned as the title stores it, swapped only if it
+    // still holds what the hold wrote.
+    let global = unsafe { AtomicU32::from_ptr(at as *mut u32) };
+    global.compare_exchange(held, title, Ordering::Relaxed, Ordering::Relaxed).ok().map(|_| title)
 }
 
 /// One look at the title's world LOD scale and its correction: the value
@@ -875,10 +961,13 @@ fn lod_say(said: &AtomicU8) -> bool {
     true
 }
 
-/// One hold of the title's world LOD scale: what the `lod_scale` option
-/// asked for is put back whenever the title has replaced it (its LOD
-/// start-up stores 1.0 at +0x1df504d, a subsystem init 0.0 at +0x5c7c855,
-/// and the per-frame consumer divides by it, so 0.0 is worse than 1.0).
+/// One hold of the title's world LOD scale: what the
+/// `object_detail_distance` option asked for is put back whenever the title
+/// has replaced it (its LOD start-up stores 1.0 at +0x1df504d, a subsystem
+/// init 0.0 at +0x5c7c855, a third writer at +0x2243612 a value of its own;
+/// `larp_game::hooks::LodScale`; the per-frame consumer divides by it, so
+/// 0.0 is worse than 1.0). The title's value found, when usable, is kept
+/// for [`lod_release`].
 ///
 /// Called at the entry of the settings manager update's condition, which
 /// the title asks every frame in the world, so the correction lands before
@@ -889,9 +978,12 @@ pub fn lod_scale_once() {
     let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
         return;
     };
+    if lod_usable(was) {
+        LOD_TITLE.store(was, Ordering::Relaxed);
+    }
     if lod_say(&LOD_SAID) {
         tracing::info!(
-            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            "settings: object detail distance put back to {} (the title had stored {})",
             f32::from_bits(want),
             f32::from_bits(was)
         );
@@ -1042,6 +1134,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FramePacing
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::PedestrianDensity
+            | Target::TrafficDensity
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1098,6 +1192,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FramePacing
             | Target::TextureDetail
             | Target::WeatherFix
+            | Target::PedestrianDensity
+            | Target::TrafficDensity
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -1126,7 +1222,7 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     for o in &mut s.opts {
-        if o.def.key == "lod_scale" {
+        if o.def.target == LOD_HOLD_FIELD {
             lod_want(o.written());
         }
         // SAFETY: the caller's block.
@@ -1297,12 +1393,74 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::Ordering;
 
-    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
+    use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, When, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        parse, put, state,
+        LOD_HOLD_FIELD, LOD_SCALE_AT, LOD_TITLE, LOD_WANT, Opt, Pick, State, applying, env, file, get,
+        legacy_ui_size, lod_hold, lod_say, lod_scale_once, lod_want, menu, parse, put, state,
     };
+
+    /// Held by each test that sets [`super::STATE`], which is the process's
+    /// one: two such tests on two threads would apply each other's options.
+    static SETS_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A state with one option, `def` at `pick`, the title not applied yet.
+    fn one_option(def: &'static Setting, pick: Pick) -> State {
+        State {
+            path: PathBuf::new(),
+            file: file::File::parse(""),
+            opts: vec![Opt {
+                def,
+                wanted: pick,
+                running: pick,
+                queued: None,
+                title: None,
+                env: None,
+            }],
+            menu: menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    /// The hold follows an option the table defines: exactly one option is
+    /// the block's f32 at +0x524, and it is the object detail distance. The
+    /// hold used to test the key `lod_scale`, which #2309 had renamed, and
+    /// never armed.
+    #[test]
+    fn the_lod_hold_follows_an_option_of_the_table() {
+        let held: Vec<&str> = SETTINGS.iter().filter(|s| s.target == LOD_HOLD_FIELD).map(|s| s.key).collect();
+        assert_eq!(held, ["object_detail_distance"]);
+        // The old key is a rename now, no option.
+        assert!(SETTINGS.iter().all(|s| s.key != "lod_scale"));
+        assert_eq!(larp_game::settings::renamed_key("lod_scale"), Some("object_detail_distance"));
+    }
+
+    /// The title's apply arms the hold with the option's value (as the f32
+    /// the title stores), and an apply with the option at default asks for
+    /// nothing, so the title's own value is never written.
+    #[test]
+    fn an_apply_with_the_object_detail_distance_set_arms_the_hold() {
+        let _alone = SETS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let def = SETTINGS.iter().find(|s| s.key == "object_detail_distance").expect("setting exists");
+        let half = def.choices.iter().position(|c| c.text == "0.5").expect("0.5 is a choice");
+        let arm = |pick: Pick| {
+            *state() = Some(one_option(def, pick));
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
+            let after = unsafe {
+                put(block, def.target, 1.0);
+                applying(block);
+                get(block, def.target)
+            };
+            *state() = None;
+            (LOD_WANT.swap(0, Ordering::Relaxed), after)
+        };
+        assert_eq!(arm(Some(half)), (0.5f32.to_bits(), Some(0.5)));
+        assert_eq!(arm(None), (0, Some(1.0)));
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1359,13 +1517,67 @@ mod tests {
         assert_eq!(said.load(Ordering::Relaxed), 16);
     }
 
+    /// Back to default in the menu, the hold lets go and puts the title's
+    /// own value back, once, where the global still holds the held one: the
+    /// subsystem init's 0.0 is never the value put back, a value the title
+    /// stored since stays, and with no title value seen nothing is written.
+    #[test]
+    fn the_lod_hold_lets_go_with_the_titles_own_value_back() {
+        let _alone = SETS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        // The title's global, as the hold finds it in the image.
+        static GLOBAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let set = |v: f32| GLOBAL.store(v.to_bits(), Ordering::Relaxed);
+        let global = || f32::from_bits(GLOBAL.load(Ordering::Relaxed));
+        LOD_SCALE_AT.store(GLOBAL.as_ptr() as usize, Ordering::Relaxed);
+
+        // The LOD start-up stored 1.0; the option asks for 0.5.
+        set(1.0);
+        lod_want(Some(0.5));
+        lod_scale_once();
+        assert_eq!(global(), 0.5);
+        // The subsystem init's 0.0 is put right, and not kept as the title's.
+        set(0.0);
+        lod_scale_once();
+        assert_eq!(global(), 0.5);
+        // Back to default: the title's 1.0 goes back, once.
+        lod_want(None);
+        assert_eq!(global(), 1.0);
+        set(0.75);
+        lod_want(None);
+        lod_scale_once();
+        assert_eq!(global(), 0.75, "let go: nothing held, nothing put back again");
+
+        // Held again; the title stores 2.0, corrected; then 1.5, not yet
+        // corrected when the option goes back to default: the 1.5 stays.
+        lod_want(Some(0.5));
+        set(2.0);
+        lod_scale_once();
+        assert_eq!(global(), 0.5);
+        set(1.5);
+        lod_want(None);
+        assert_eq!(global(), 1.5);
+
+        // Held with the title already at the asked value: no correction, so
+        // no title value to put back.
+        set(0.5);
+        lod_want(Some(0.5));
+        lod_scale_once();
+        lod_want(None);
+        assert_eq!(global(), 0.5);
+
+        LOD_SCALE_AT.store(0, Ordering::Relaxed);
+        LOD_WANT.store(0, Ordering::Relaxed);
+        LOD_TITLE.store(0, Ordering::Relaxed);
+    }
+
     /// The title's first [`applying`] of a block holding its own `taa`:
     /// with `taa` at default the block keeps the title's value (nothing of
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
-    /// the title's value is read first. The only test of this module that
-    /// sets [`super::STATE`].
+    /// the title's value is read first. Sets [`super::STATE`], so it holds
+    /// [`SETS_STATE`].
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _alone = SETS_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
@@ -1377,22 +1589,7 @@ mod tests {
         // With `taa` at `pick`: the block's `taa` after the apply, and the
         // title's value as read.
         let apply = |pick: Pick| {
-            *state() = Some(State {
-                path: PathBuf::new(),
-                file: file::File::parse(""),
-                opts: vec![Opt {
-                    def: taa,
-                    wanted: pick,
-                    running: pick,
-                    queued: None,
-                    title: None,
-                    env: None,
-                }],
-                menu: menu::Menu::default(),
-                manager: None,
-                live: false,
-                applied: false,
-            });
+            *state() = Some(one_option(taa, pick));
             let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
             let block = copy.as_mut_ptr().cast::<u8>();
             // SAFETY: our copy, BLOCK_SIZE bytes, on this thread only.
@@ -1490,6 +1687,51 @@ mod tests {
         assert_eq!(from_env("hdr_peak_nits", VAR, "1450"), Some(1450.0));
         assert_eq!(from_env("hdr_peak_nits", VAR, "50"), Some(200.0));
         assert_eq!(from_env("hdr_peak_nits", VAR, "99999"), Some(10_000.0));
+    }
+
+    #[test]
+    fn a_density_variable_takes_a_percentage_or_a_part_up_to_the_titles_own() {
+        const VAR: &str = "LARP_TEST_DENSITY";
+        for key in ["pedestrian_density", "traffic_density"] {
+            assert_eq!(from_env(key, VAR, "50%"), Some(0.5));
+            assert_eq!(from_env(key, VAR, " 40 % "), Some(0.4));
+            assert_eq!(from_env(key, VAR, "0.25"), Some(0.25));
+            assert_eq!(from_env(key, VAR, "100%"), Some(1.0));
+            // A bare 50 is neither a part nor a percentage; above the
+            // title's own number is not offered.
+            for refused in ["50", "150%", "1.5", "-0.1", "NaN", "inf", "half", ""] {
+                assert_eq!(from_env(key, VAR, refused), None, "{key}={refused:?}");
+            }
+        }
+        // No vehicles at all is offered; pedestrians go down to a quarter.
+        assert_eq!(from_env("traffic_density", VAR, "0"), Some(0.0));
+        assert_eq!(from_env("traffic_density", VAR, "10%"), Some(0.1));
+        for refused in ["0", "0%", "10%", "0.2"] {
+            assert_eq!(from_env("pedestrian_density", VAR, refused), None, "pedestrian_density={refused:?}");
+        }
+    }
+
+    /// Unhooked in this run, a density's change waits for the next start,
+    /// which places the hooks (`crate::population::install`). Traffic: the
+    /// population tests flip the pedestrians' hooks only.
+    #[test]
+    fn an_unhooked_density_takes_effect_at_the_next_start() {
+        let def = SETTINGS.iter().find(|s| s.key == "traffic_density").expect("setting exists");
+        let o = Opt { def, wanted: None, running: None, queued: None, title: None, env: None };
+        for live in [false, true] {
+            assert_eq!(o.when(live), When::Start(larp_game::settings::DENSITY_START));
+        }
+    }
+
+    #[test]
+    fn the_world_rows_are_at_default_in_a_new_settings_file() {
+        // No hook placed and no title field written until a player says so.
+        let file = file::File::parse(&file::default_text());
+        for key in ["pedestrian_density", "traffic_density", "object_detail_distance"] {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            let entry = file.entries().find(|e| e.key == key).unwrap_or_else(|| panic!("{key} is not in the file"));
+            assert_eq!(parse(def, entry.value), Some(None), "{key} = {}", entry.value);
+        }
     }
 
     #[test]

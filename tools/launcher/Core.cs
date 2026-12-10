@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -117,11 +118,26 @@ public sealed class Ini
         return (t[..eq].Trim(), value.Trim());
     }
 
-    public string Get(string key)
+    /// <summary>
+    /// The value of the last line of `key` or of one of its `old` names (larp reads a line of an old key as
+    /// one of the current key), "default" where there is none.
+    /// </summary>
+    public string Get(string key, params string[] old)
     {
         for (int i = lines.Count - 1; i >= 0; i--)
-            if (Entry(lines[i]) is { } e && e.key == key) return e.value;
+            if (Entry(lines[i]) is { } e && (e.key == key || old.Contains(e.key))) return e.value;
         return "default";
+    }
+
+    /// <summary>Every line of the old key `old` named `key`, its value and comment kept, as larp saves it.</summary>
+    public void Rename(string old, string key)
+    {
+        for (int i = 0; i < lines.Count; i++)
+            if (Entry(lines[i]) is { } e && e.key == old)
+            {
+                int at = lines[i].IndexOf(old, StringComparison.Ordinal);
+                lines[i] = lines[i][..at] + key + lines[i][(at + old.Length)..];
+            }
     }
 
     public void Set(string key, string value)
@@ -230,14 +246,44 @@ public sealed class Choices
     /// once changed here. So a start changes none of them, a key the file does not have stays out of it, and
     /// a value larp's own menu set that the launcher does not offer (frame_pacing = 3) is kept.
     /// </summary>
-    public static readonly string[] MoreKeys = { "frame_pacing", "upscaler_sharpening", "texture_detail", "vignette", "first_person", "weather_fix" };
+    public static readonly string[] MoreKeys =
+    {
+        "frame_pacing", "upscaler_sharpening", "texture_detail", "vignette", "first_person", "weather_fix",
+        "pedestrian_density", "traffic_density", "object_detail_distance",
+    };
     public static readonly string[] MenuKeys = { "controls", "prompts" };
+    /// <summary>
+    /// A key's name before larp renamed it (#2309): a file not saved by larp's menu since may still have
+    /// `lod_scale = default`, which larp reads as the object detail distance. Read under either name;
+    /// renamed in place before a change here is written, so the line larp reads last is the one written.
+    /// </summary>
+    static readonly Dictionary<string, string> OldKeys = new() { ["object_detail_distance"] = "lod_scale" };
     readonly Dictionary<string, string> more = new();
     readonly HashSet<string> moreChanged = new();
     /// <summary>The frames generated to each of the title's that the file asks for (2x to 6x), kept when it is more than one.</summary>
     string times = "2x";
 
     public string More(string key) => more.TryGetValue(key, out var v) ? v : MenuKeys.Contains(key) ? "auto" : "default";
+
+    /// <summary>
+    /// The choice a density row shows for the file's `value`, in any form larp reads it: a choice's text
+    /// (`50%`, any case) or its part as a number (`0.5`, `1`, `1.0`). `offered` are the row's choices below
+    /// 100%; 100% is larp's default and shows as `default`. Any other value comes back as it is, lighting
+    /// no segment (the file keeps it until a choice is made).
+    /// </summary>
+    public static string DensityShown(string value, params string[] offered)
+    {
+        var v = value.Trim();
+        if (v.Equals("default", StringComparison.OrdinalIgnoreCase)) return "default";
+        bool number = double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out var n);
+        foreach (var choice in offered.Append("100%"))
+        {
+            var part = double.Parse(choice.TrimEnd('%'), CultureInfo.InvariantCulture) / 100;
+            if (v.Equals(choice, StringComparison.OrdinalIgnoreCase) || (number && Math.Abs(n - part) < 1e-4))
+                return choice == "100%" ? "default" : choice;
+        }
+        return value;
+    }
 
     public void SetMore(string key, string value)
     {
@@ -249,7 +295,7 @@ public sealed class Choices
     {
         string V(string key, string fallback) { var v = ini.Get(key); return v == "default" ? fallback : v; }
         var c = Core(ini, V);
-        foreach (var key in MoreKeys) c.more[key] = ini.Get(key);
+        foreach (var key in MoreKeys) c.more[key] = OldKeys.TryGetValue(key, out var old) ? ini.Get(key, old) : ini.Get(key);
         foreach (var key in MenuKeys) c.more[key] = menu.Get(key) ?? "auto";
         var asked = ini.Get("frame_generation");
         if (asked is "3x" or "4x" or "5x" or "6x") c.times = asked;
@@ -286,7 +332,11 @@ public sealed class Choices
         ini.Set("resolution", Res);
         ini.Set("upscaler", Upscaler);
         ini.Set("upscaler_mode", Mode);
-        foreach (var key in MoreKeys.Where(moreChanged.Contains)) ini.Set(key, more[key]);
+        foreach (var key in MoreKeys.Where(moreChanged.Contains))
+        {
+            if (OldKeys.TryGetValue(key, out var old)) ini.Rename(old, key);
+            ini.Set(key, more[key]);
+        }
         ini.Save();
         var menu = MenuFile.Open(MenuFile.Beside(settingsFile));
         foreach (var key in MenuKeys.Where(moreChanged.Contains)) menu.Set(key, more[key] == "auto" ? null : more[key]);
