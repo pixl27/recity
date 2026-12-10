@@ -22,6 +22,8 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use opus_pure::OpusDecoder;
+use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
 
@@ -66,6 +68,104 @@ const RESULT_EVENT: u32 = 8;
 
 /// The longest Opus packet duration at 48 kHz (120 ms).
 const MAX_FRAMES: usize = 5760;
+
+/// A stream's Opus decoder: `opus-pure` (pure Rust, the default) or the
+/// reference libopus 1.5.2 (`LARP_OPUS=lib`, vodka 682324b9; its x86 fast
+/// paths chosen at run time).
+enum Decoder {
+    Lib(larp_opus::Decoder),
+    Pure(OpusDecoder),
+}
+
+/// Whether Opus packets go to libopus (`LARP_OPUS=lib`), read once.
+fn use_libopus() -> bool {
+    static USE: OnceLock<bool> = OnceLock::new();
+    *USE.get_or_init(|| {
+        let on = matches!(std::env::var("LARP_OPUS").as_deref().map(str::trim), Ok("lib") | Ok("libopus") | Ok("1"));
+        tracing::info!(
+            decoder = if on { "libopus 1.5.2" } else { "opus-pure" },
+            "audio decoder: Opus packets decoded with this (LARP_OPUS=lib for libopus, pure for opus-pure)"
+        );
+        on
+    })
+}
+
+impl Decoder {
+    fn new(rate: u32, channels: usize) -> Result<Decoder, String> {
+        if use_libopus() {
+            larp_opus::Decoder::new(rate, channels).map(Decoder::Lib).map_err(|e| format!("libopus {}", e.0))
+        } else {
+            OpusDecoder::new(rate as i32, channels).map(Decoder::Pure).map_err(|e| format!("{e:?}"))
+        }
+    }
+
+    fn channels(&self) -> usize {
+        match self {
+            Decoder::Lib(d) => d.channels(),
+            Decoder::Pure(d) => d.channels(),
+        }
+    }
+
+    fn reset_state(&mut self) {
+        match self {
+            Decoder::Lib(d) => {
+                let _ = d.reset_state();
+            }
+            Decoder::Pure(d) => {
+                let _ = d.reset_state();
+            }
+        }
+    }
+
+    /// The frames decoded per channel, timed (see [`note_decode`]); `None` on a bad packet.
+    fn decode(&mut self, packet: &[u8], max_frames: usize, pcm: &mut [f32]) -> Option<usize> {
+        let started = Instant::now();
+        let decoded = match self {
+            Decoder::Lib(d) => d.decode(packet, max_frames, pcm).ok(),
+            Decoder::Pure(d) => d.decode(packet, max_frames, pcm).ok(),
+        };
+        note_decode(started.elapsed().as_nanos() as u64);
+        decoded
+    }
+}
+
+/// Opus packets decoded and the time spent in the decoder since the last line.
+static DECODED_PACKETS: AtomicU64 = AtomicU64::new(0);
+static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one packet's decoding; about once a minute, a line with the
+/// decoder's share of one core (to compare `LARP_OPUS=lib` with opus-pure).
+fn note_decode(ns: u64) {
+    let packets = DECODED_PACKETS.fetch_add(1, Ordering::Relaxed) + 1;
+    DECODE_NS.fetch_add(ns, Ordering::Relaxed);
+    if packets % 256 != 0 {
+        return;
+    }
+    static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+    let mut since = SINCE.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let Some(from) = *since else {
+        *since = Some(now);
+        DECODED_PACKETS.store(0, Ordering::Relaxed);
+        DECODE_NS.store(0, Ordering::Relaxed);
+        return;
+    };
+    let secs = now.duration_since(from).as_secs_f64();
+    if secs < 60.0 {
+        return;
+    }
+    *since = Some(now);
+    let packets = DECODED_PACKETS.swap(0, Ordering::Relaxed);
+    let ns = DECODE_NS.swap(0, Ordering::Relaxed) as f64;
+    tracing::info!(
+        decoder = if use_libopus() { "libopus" } else { "opus-pure" },
+        packets,
+        seconds = format_args!("{secs:.0}"),
+        us_per_packet = format_args!("{:.1}", ns / 1e3 / packets.max(1) as f64),
+        core_percent = format_args!("{:.2}", ns / 1e9 / secs * 100.0),
+        "audio decoder: Opus decoding time"
+    );
+}
 
 #[repr(C)]
 pub struct ConnectInput {
@@ -574,7 +674,7 @@ fn report(id: &CommandId, process: u32, result: &ApuResult) {
 /// An active stream: its Opus decoder (decoding kinds) and its converter
 /// (converting kinds).
 struct Stream {
-    decoder: Option<OpusDecoder>,
+    decoder: Option<Decoder>,
     converter: Option<Converter>,
 }
 
@@ -586,7 +686,7 @@ impl Stream {
         let channels = channels as usize;
         let decoder = match process {
             CONVERT_PCM => None,
-            _ => Some(OpusDecoder::new(48_000, channels).ok()?),
+            _ => Some(Decoder::new(48_000, channels).ok()?),
         };
         let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
         Some(Stream { decoder, converter })
@@ -596,7 +696,7 @@ impl Stream {
     /// `XApuCommandOptions::Decoder` the decoder only.
     fn reset(&mut self, decoder_only: bool) {
         if let Some(d) = &mut self.decoder {
-            let _ = d.reset_state();
+            d.reset_state();
         }
         if let Some(c) = &mut self.converter
             && !decoder_only
@@ -847,7 +947,7 @@ fn opus_log(connection: usize, stream: usize, frames: Option<u32>) {
 /// Decodes one Opus packet into `pcm`, returning the requested frame slice
 /// (`first_frame..`, at most `max_frames` frames), or `None` on a bad packet.
 fn decode_into_scratch<'a>(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
     packet: &[u8],
     pcm: &'a mut Vec<f32>,
     first_frame: u32,
@@ -858,7 +958,7 @@ fn decode_into_scratch<'a>(
     if pcm.len() < needed {
         pcm.resize(needed, 0.0);
     }
-    let decoded = decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed]).ok()?;
+    let decoded = decoder.decode(packet, MAX_FRAMES, &mut pcm[..needed])?;
     let first = (first_frame as usize).min(decoded);
     let count = (decoded - first).min(max_frames);
     Some(&pcm[first * channels..(first + count) * channels])
@@ -867,7 +967,7 @@ fn decode_into_scratch<'a>(
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(
-    decoder: &mut OpusDecoder,
+    decoder: &mut Decoder,
     options: u32,
     command: &Process,
     pcm: &mut Vec<f32>,
@@ -1498,7 +1598,7 @@ mod tests {
         let mut packet = [0u8; 1500];
         let n = encoder.encode(&tone, 960, &mut packet).unwrap();
 
-        let mut decoder = OpusDecoder::new(48_000, 1).unwrap();
+        let mut decoder = Decoder::Pure(OpusDecoder::new(48_000, 1).unwrap());
         let mut scratch = Vec::new();
         let first_len = decode_into_scratch(&mut decoder, &packet[..n], &mut scratch, 0, 960)
             .expect("first decode")
@@ -1513,6 +1613,137 @@ mod tests {
         assert_eq!(second.len(), 100);
         assert_eq!(scratch.capacity(), cap);
         assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
+    }
+
+    /// A made-up signal of `frames` frames: two notes with harmonics, a
+    /// slow chirp, a little noise and a click every 100 ms, with a silent
+    /// gap; the right channel a delayed, quieter copy.
+    fn test_signal(frames: usize, channels: usize) -> Vec<f32> {
+        let mut seed = 0x1234_5678u32;
+        let mut out = Vec::with_capacity(frames * channels);
+        for i in 0..frames {
+            let t = i as f32 / 48_000.0;
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = (seed >> 8) as f32 / (1 << 24) as f32 - 0.5;
+            let tone = |f: f32| (t * f * std::f32::consts::TAU).sin();
+            let chirp = (t * (200.0 + 900.0 * t) * std::f32::consts::TAU).sin();
+            let click = if i % 4800 < 24 { 0.6 } else { 0.0 };
+            let gap = if (24_000..28_800).contains(&i) { 0.0 } else { 1.0 };
+            let s = gap * (0.25 * tone(220.0) + 0.1 * tone(660.0) + 0.15 * tone(523.25) + 0.15 * chirp + 0.04 * noise + click);
+            out.push(s);
+            if channels == 2 {
+                let j = i.saturating_sub(37);
+                let tj = j as f32 / 48_000.0;
+                out.push(gap * 0.6 * (0.3 * (tj * 220.0 * std::f32::consts::TAU).sin() + 0.2 * chirp) + 0.03 * noise);
+            }
+        }
+        out
+    }
+
+    /// `LARP_OPUS=lib` gives what opus-pure gives: packets of every frame
+    /// length, both channel counts, both encoders and several rates go
+    /// through `decode_into_scratch` as `process` passes them (all frames
+    /// kept, then a slice), with a reset halfway; the frame counts match
+    /// and the samples agree to at least 40 dB.
+    #[test]
+    fn libopus_decodes_as_opus_pure() {
+        let mut worst = f64::INFINITY;
+        for channels in [1usize, 2] {
+            for frame in [120usize, 240, 480, 960, 1920, 2880] {
+                for (bitrate, app) in [
+                    (24_000, larp_opus::Application::Voip),
+                    (64_000, larp_opus::Application::Audio),
+                    (128_000, larp_opus::Application::LowDelay),
+                ] {
+                    for pure_encoder in [false, true] {
+                        // opus-pure's encoder runs at its own rate: once per shape.
+                        if pure_encoder && app != larp_opus::Application::Audio {
+                            continue;
+                        }
+                        let signal = test_signal(48_000, channels);
+                        let mut lib_enc = larp_opus::Encoder::new(48_000, channels, app).unwrap();
+                        lib_enc.set_bitrate(bitrate).unwrap();
+                        let mut pure_enc = OpusEncoder::new(48_000, channels, Application::Audio).unwrap();
+                        let mut lib = Decoder::Lib(larp_opus::Decoder::new(48_000, channels).unwrap());
+                        let mut pure = Decoder::Pure(OpusDecoder::new(48_000, channels).unwrap());
+                        let (mut lib_pcm, mut pure_pcm) = (Vec::new(), Vec::new());
+                        let (mut power, mut error) = (0f64, 0f64);
+                        let mut packet = [0u8; 4000];
+                        let packets = 48_000 / frame;
+                        for p in 0..packets {
+                            let pcm = &signal[p * frame * channels..(p + 1) * frame * channels];
+                            let n = if pure_encoder {
+                                pure_enc.encode(pcm, frame, &mut packet).unwrap()
+                            } else {
+                                lib_enc.encode(pcm, frame, &mut packet).unwrap()
+                            };
+                            if p == packets / 2 {
+                                lib.reset_state();
+                                pure.reset_state();
+                            }
+                            let (first, max) = if p % 7 == 3 { (frame as u32 / 4, frame / 3) } else { (0, frame) };
+                            let a = decode_into_scratch(&mut lib, &packet[..n], &mut lib_pcm, first, max)
+                                .expect("libopus decodes")
+                                .to_vec();
+                            let b = decode_into_scratch(&mut pure, &packet[..n], &mut pure_pcm, first, max)
+                                .expect("opus-pure decodes");
+                            assert_eq!(a.len(), b.len(), "frames, {channels} ch, {frame}-frame packets");
+                            for (&x, &y) in a.iter().zip(b) {
+                                power += f64::from(x) * f64::from(x);
+                                error += (f64::from(x) - f64::from(y)).powi(2);
+                            }
+                        }
+                        let snr = if error == 0.0 { f64::INFINITY } else { 10.0 * (power / error).log10() };
+                        if pure_encoder {
+                            eprintln!("{channels} ch, {frame}-frame packets, opus-pure encoder: {snr:.1} dB");
+                        } else {
+                            eprintln!("{channels} ch, {frame}-frame packets, {bitrate} b/s {app:?}: {snr:.1} dB");
+                        }
+                        worst = worst.min(snr);
+                        assert!(snr >= 40.0, "{channels} ch, {frame}-frame packets, {bitrate} b/s: {snr:.1} dB");
+                    }
+                }
+            }
+        }
+        eprintln!("worst: {worst:.1} dB");
+    }
+
+    /// Time to decode the same packets with each decoder (run by hand:
+    /// `cargo test --release -p larp-hle opus_decoders_speed -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn opus_decoders_speed() {
+        for (channels, frame, bitrate) in [(2usize, 960usize, 64_000), (2, 960, 128_000), (1, 960, 32_000), (2, 480, 96_000)] {
+            let seconds = 20;
+            let signal = test_signal(48_000 * seconds, channels);
+            let mut enc = larp_opus::Encoder::new(48_000, channels, larp_opus::Application::Audio).unwrap();
+            enc.set_bitrate(bitrate).unwrap();
+            let mut packets = Vec::new();
+            let mut packet = [0u8; 4000];
+            for pcm in signal.chunks_exact(frame * channels) {
+                let n = enc.encode(pcm, frame, &mut packet).unwrap();
+                packets.push(packet[..n].to_vec());
+            }
+            let time = |mut d: Decoder| {
+                let mut pcm = Vec::new();
+                let mut best = f64::INFINITY;
+                for _ in 0..5 {
+                    d.reset_state();
+                    let started = Instant::now();
+                    for p in &packets {
+                        std::hint::black_box(decode_into_scratch(&mut d, p, &mut pcm, 0, frame).unwrap());
+                    }
+                    best = best.min(started.elapsed().as_secs_f64());
+                }
+                best * 1e6 / packets.len() as f64
+            };
+            let lib = time(Decoder::Lib(larp_opus::Decoder::new(48_000, channels).unwrap()));
+            let pure = time(Decoder::Pure(OpusDecoder::new(48_000, channels).unwrap()));
+            eprintln!(
+                "{channels} ch, {frame}-frame packets, {bitrate} b/s: libopus {lib:.2} us a packet, opus-pure {pure:.2} us ({:.2}x)",
+                pure / lib
+            );
+        }
     }
 
     /// On our threads the results come out as on the title's thread: the

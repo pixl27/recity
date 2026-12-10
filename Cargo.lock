@@ -285,6 +285,7 @@ dependencies = [
  "larp-game",
  "larp-gpu",
  "larp-loader",
+ "larp-opus",
  "larp-pe",
  "larp-tracy",
  "opus-pure",
@@ -307,6 +308,13 @@ dependencies = [
  "thiserror",
  "tracing",
  "windows-sys",
+]
+
+[[package]]
+name = "larp-opus"
+version = "0.1.0"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
