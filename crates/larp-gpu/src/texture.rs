@@ -406,6 +406,13 @@ pub(crate) struct Part {
 /// (said once).
 pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            threads = larp_formats::texture::detile_threads(),
+            "texture: mips of 16 MiB or more detiled on this many threads (LARP_DETILE_THREADS, 1 to 4)"
+        );
+    });
     for p in parts {
         let f = p.footprint.Footprint;
         let pitch = f.RowPitch as usize;

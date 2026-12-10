@@ -954,37 +954,162 @@ impl Layout {
         let tile_rows = (m.height as usize).div_ceil(bh);
         let tile_cols = (m.width as usize).div_ceil(bw);
 
-        for z in 0..depth {
+        // One row of macro-tiles (`by`) of depth slice `z`. `dst_at`: the
+        // linear offset `dst` starts at when it is a band of the linear
+        // memory (detiling by bands); 0 otherwise.
+        let tile_row = |src: &[u8], dst: &mut [u8], dst_at: usize, z: u32, by: usize| {
             let (s, inner) = self.split(first + z);
             let base = (u64::from(s) * self.slice_size + m.offset) as usize;
             let z_off = table.axes[2][inner as usize] as usize;
             let linear_z = z as usize * depth_pitch;
+            let y0 = by * bh;
+            let tile_h = (m.height as usize - y0).min(bh);
+            let tile_row_base = base + ((by * blocks_per_row) << block_log2);
+            for bx in 0..tile_cols {
+                let x0 = bx * bw;
+                let tile_w = (m.width as usize - x0).min(bw);
+                let block_start = tile_row_base + (bx << block_log2);
+                let lin_base = linear_z + y0 * row_pitch + x0 * n - dst_at;
+                let block = BlockCopy {
+                    block_start,
+                    block_bytes,
+                    lin_base,
+                    row_pitch,
+                    elem_bytes: n,
+                    z_off,
+                    table,
+                };
+                copy_block::<DETILE>(src, dst, &block, tile_w, tile_h, block_log2);
+            }
+        };
 
-            for by in 0..tile_rows {
-                let y0 = by * bh;
-                let tile_h = (m.height as usize - y0).min(bh);
-                let tile_row_base = base + ((by * blocks_per_row) << block_log2);
-
-                for bx in 0..tile_cols {
-                    let x0 = bx * bw;
-                    let tile_w = (m.width as usize - x0).min(bw);
-                    let block_start = tile_row_base + (bx << block_log2);
-                    let lin_base = linear_z + y0 * row_pitch + x0 * n;
-
-                    let block = BlockCopy {
-                        block_start,
-                        block_bytes,
-                        lin_base,
-                        row_pitch,
-                        elem_bytes: n,
-                        z_off,
-                        table,
-                    };
-                    copy_block::<DETILE>(src, dst, &block, tile_w, tile_h, block_log2);
+        // A large mip is detiled by bands of tile rows on several threads
+        // (`LARP_DETILE_THREADS`, vodka bcda79bd, larpcity #3635): each band
+        // writes its own part of the linear memory, which holds its tile
+        // rows' linear rows whole when the depth slices follow each other.
+        let units = depth as usize * tile_rows;
+        let total = depth as usize * m.height as usize * bytes;
+        let ordered = depth == 1 || depth_pitch >= slice_len;
+        let wanted = if DETILE && ordered && units >= 8 && total >= band_min_bytes() {
+            detile_threads().min(total / (2 << 20)).max(band_floor()).min(units)
+        } else {
+            1
+        };
+        let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
+        let workers = 1 + helpers.0;
+        if workers <= 1 {
+            for u in 0..units {
+                tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
+            }
+            return Ok(());
+        }
+        // Where unit `u` (a tile row of a slice) starts in the linear memory.
+        let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
+        let per_band = units.div_ceil(workers);
+        #[cfg(test)]
+        TEST_BANDED.with(|n| n.set(n.get() + 1));
+        let tile_row = &tile_row;
+        std::thread::scope(|scope| {
+            let mut rest = &mut dst[..need];
+            let mut at = 0usize;
+            let mut u0 = 0usize;
+            while u0 < units {
+                let u1 = (u0 + per_band).min(units);
+                let band_end = if u1 < units { unit_at(u1) } else { need };
+                let (band, tail) = std::mem::take(&mut rest).split_at_mut(band_end - at);
+                rest = tail;
+                let band_start = at;
+                at = band_end;
+                let mut run = move || {
+                    for u in u0..u1 {
+                        tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
+                    }
+                };
+                if u1 < units {
+                    scope.spawn(run);
+                } else {
+                    run();
                 }
+                u0 = u1;
+            }
+        });
+        drop(helpers);
+        Ok(())
+    }
+}
+
+/// `LARP_DETILE_THREADS`: the threads a mip of [`band_min_bytes`] or more is
+/// detiled on, 1 (the default: one, the caller's) to 4. Read once.
+pub fn detile_threads() -> usize {
+    #[cfg(test)]
+    if let Some((threads, _)) = TEST_BANDS.get() {
+        return threads;
+    }
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("LARP_DETILE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(1).clamp(1, 4)
+    })
+}
+
+/// The smallest mip detiled by bands: 16 MiB (vodka's), one of 4096x4096
+/// 8-bit block-compressed texels; at most a band per 2 MiB of it.
+fn band_min_bytes() -> usize {
+    #[cfg(test)]
+    if let Some((_, min)) = TEST_BANDS.get() {
+        return min;
+    }
+    16 << 20
+}
+
+/// Tests: bands even for small mips (the per-2-MiB cap lifted).
+fn band_floor() -> usize {
+    #[cfg(test)]
+    if let Some((threads, _)) = TEST_BANDS.get() {
+        return threads;
+    }
+    1
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's (threads, smallest mip in bytes) for detiling by bands.
+    static TEST_BANDS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    /// Detiles this thread did by bands.
+    static TEST_BANDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Helper threads of every large detile at once: at most 3.
+const DETILE_HELPERS: usize = 3;
+static DETILE_HELPERS_BUSY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Helper threads taken from [`DETILE_HELPERS_BUSY`], given back on drop.
+struct Helpers<'a>(usize, &'a std::sync::atomic::AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    fn take(busy: &'a std::sync::atomic::AtomicUsize, want: usize) -> Self {
+        use std::sync::atomic::Ordering;
+        if want == 0 {
+            return Helpers(0, busy);
+        }
+        let mut now = busy.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
             }
         }
-        Ok(())
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 }
 
@@ -2272,6 +2397,93 @@ mod tests {
 
     #[test]
     fn detile_and_tile_match_reference_walk() {
+        match_reference_walk_cases();
+    }
+
+    /// The same cases detiled by bands on 4 threads, at every size: the
+    /// bytes (padding and what lies around included) are the reference's.
+    #[test]
+    fn detile_by_bands_matches_reference_walk() {
+        TEST_BANDS.set(Some((4, 0)));
+        match_reference_walk_cases();
+        TEST_BANDS.set(None);
+        let banded = TEST_BANDED.get();
+        eprintln!("detiled by bands: {banded}");
+        assert!(banded > 100, "only {banded} detiles went by bands");
+    }
+
+    /// Mips of 16 MiB at the default threshold, detiled by bands (2D, and
+    /// 3D slices one after the other), with and without row padding: the
+    /// bytes are the serial walk's.
+    #[test]
+    fn large_mips_detiled_by_bands_as_in_one_thread() {
+        let cases = [
+            desc(Dimension::Tex2d, [2048, 2048, 1], 1, 4, 1, Swizzle::SW_64KB_S),
+            desc(Dimension::Tex2d, [4096, 4096, 1], 1, 16, 4, Swizzle::SW_64KB_D),
+            desc(Dimension::Tex3d, [256, 256, 64], 1, 4, 1, Swizzle::SW_64KB_S),
+        ];
+        for d in cases {
+            let l = Layout::new(&d).expect("valid layout");
+            let m = &l.mips[0];
+            let mut tiled = vec![0u8; l.size as usize];
+            fill_pattern(&mut tiled, 0x5eed);
+            for extra in [0usize, 64] {
+                let row_pitch = m.width as usize * d.element_bytes as usize + extra;
+                let depth_pitch = row_pitch * m.height as usize;
+                let len = depth_pitch * m.depth as usize;
+                let mut serial = vec![0xAAu8; len];
+                TEST_BANDS.set(Some((1, usize::MAX)));
+                l.detile(&tiled, 0, 0, &mut serial, row_pitch, depth_pitch).unwrap();
+                // Default threshold; 4 threads asked. Another test may hold
+                // the helpers: again until this one went by bands.
+                for tries in 0.. {
+                    assert!(tries < 200, "{d:?}: never detiled by bands");
+                    let mut banded = vec![0xAAu8; len];
+                    TEST_BANDS.set(Some((4, 16 << 20)));
+                    let before = TEST_BANDED.get();
+                    l.detile(&tiled, 0, 0, &mut banded, row_pitch, depth_pitch).unwrap();
+                    TEST_BANDS.set(None);
+                    assert_same_bytes(&banded, &serial, &format!("{d:?} extra pitch {extra}"));
+                    if TEST_BANDED.get() > before {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn detile_helpers_are_bounded_across_callers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let busy = AtomicUsize::new(0);
+        let a = Helpers::take(&busy, 3);
+        assert_eq!(a.0, 3);
+        let b = Helpers::take(&busy, 3);
+        assert_eq!(b.0, 0);
+        drop(a);
+        let c = Helpers::take(&busy, 2);
+        let d = Helpers::take(&busy, 3);
+        assert_eq!((c.0, d.0), (2, 1));
+        drop((b, c, d));
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        let h = Helpers::take(&busy, 3);
+                        peak.fetch_max(busy.load(Ordering::SeqCst), Ordering::SeqCst);
+                        drop(h);
+                    }
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= DETILE_HELPERS);
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+    }
+
+    fn match_reference_walk_cases() {
         const SHAPES_2D: [[u32; 2]; 10] = [
             [1, 1],
             [2, 3],
