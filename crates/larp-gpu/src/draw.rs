@@ -39,7 +39,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -47,7 +47,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -382,7 +382,9 @@ pub(crate) struct State {
     /// The host list's last uses of its textures (`HostList::uses_key`)
     /// and the depth view's use when the targets were last noted as used:
     /// while both are the same they are not noted again
-    /// ([`State::targets_used`]). Dropped whenever the targets are set.
+    /// ([`State::targets_used`]). Dropped whenever the targets are set on
+    /// the host list (not when the title sets those that stand,
+    /// [`State::targets_stand`]: the same textures in the same states).
     targets_noted: Option<((u64, u64), u32)>,
     /// The title's primitive topology (the host's may differ).
     topology: u32,
@@ -400,6 +402,14 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// The host copies the host list was given those views of when they
+    /// were last set on it ([`State::targets_viewed`]), one per target view
+    /// that had one, and the depth view's: a record names the title's
+    /// texture by its address, which a texture made after that one is
+    /// released can have too ([`State::targets_stand`]). Held until the
+    /// state is cleared: the host views stay views of live copies.
+    target_copies: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    depth_copy: Option<std::sync::Arc<crate::resource::HostTexture>>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
@@ -1733,17 +1743,65 @@ pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
 /// list, and draws that found both as recorded ([`State::input_buffers`]).
 #[cfg(feature = "diagnostics")]
 static INPUT_SETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// The title's sets of render targets set on the host list, and those that
+/// named the targets set last, which the host list had ([`State::set_targets`]).
+#[cfg(feature = "diagnostics")]
+static TARGET_SETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
-/// The diagnostics report's line of [`INPUT_SETS`].
+/// The diagnostics report's line of [`INPUT_SETS`] and [`TARGET_SETS`].
 #[cfg(feature = "diagnostics")]
 pub(crate) fn input_report(frames: f64) {
     let n = |k: usize| INPUT_SETS[k].swap(0, Ordering::Relaxed) as f64 / frames;
+    let t = |k: usize| TARGET_SETS[k].swap(0, Ordering::Relaxed) as f64 / frames;
     tracing::debug!(
         "vertex and index buffers per frame: draws that recorded them on their host list {:.0}, draws that found them as \
-         recorded {:.0}",
+         recorded {:.0}; the title's sets of render targets per frame: set on the host list {:.0}, the ones set last \
+         left standing {:.0} (LARP_STATE_DEDUP)",
         n(0),
-        n(1)
+        n(1),
+        t(0),
+        t(1)
     );
+}
+
+/// Whether the title's sets of what the host list has already are left
+/// out (`LARP_STATE_DEDUP`, on unless `0` or `off`): render targets
+/// ([`State::set_targets`]), vertex and index buffers
+/// ([`State::set_vertex_buffers`]), and the use notes of vertex and index
+/// buffers that stand ([`State::input_buffers`]). From vodka (a6ec2224,
+/// 2d1dc514, 9ac7af7c), each checked against what resets our draw state.
+fn state_dedup() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::enabled_by_default("LARP_STATE_DEDUP");
+        tracing::info!(
+            on,
+            "draw state: the title's sets of the render targets and the vertex and index buffers the host list has \
+             already are left out (LARP_STATE_DEDUP=0: all recorded)"
+        );
+        on
+    })
+}
+
+/// Whether two render target records are the same view: every field equal
+/// (the resource, the tag and the description).
+fn same_record(a: &crate::descriptor::RtvRecord, b: &crate::descriptor::RtvRecord) -> bool {
+    a == b
+}
+
+/// Whether render target record `now` stands for the view the host list was
+/// given for record `then`, which was of host copy `held`: the same record,
+/// and the texture it names has `held` as its host copy now (`copy_now`,
+/// asked only for the same record, which makes nothing). A title texture
+/// released and another created at its address has the same address in its
+/// records and another host copy.
+fn same_target<T>(
+    now: &crate::descriptor::RtvRecord,
+    then: &crate::descriptor::RtvRecord,
+    held: &std::sync::Arc<T>,
+    copy_now: impl FnOnce() -> Option<std::sync::Arc<T>>,
+) -> bool {
+    same_record(now, then) && copy_now().is_some_and(|copy| std::sync::Arc::ptr_eq(&copy, held))
 }
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
@@ -2911,6 +2969,8 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            target_copies,
+            depth_copy,
             viewports,
             scissors,
             hud_scissors,
@@ -2973,6 +3033,8 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        target_copies.reuse();
+        *depth_copy = None;
         viewports.reuse();
         scissors.reuse();
         hud_scissors.reuse();
@@ -3270,36 +3332,77 @@ impl State {
         }
     }
 
+    /// The vertex buffers from slot `start` on. The recording on the host
+    /// list ([`InputKey`]) is dropped only where a view changes
+    /// ([`state_dedup`]): one the title sets again as it was still stands,
+    /// and everything else that moves what the host list has drops the
+    /// recording itself (a reset, a cut, a foreign recording, a pass of
+    /// ours, the rectangles' own buffers) or is in its key (the list's
+    /// refreshes, the changes, the frame).
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
+        let mut changed = !state_dedup();
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
+            if let Some(slot) = self.vertex.get_mut(start as usize + i)
+                && *slot != *v
+            {
                 *slot = *v;
+                changed = true;
             }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
+        let mut changed = !state_dedup();
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+            if *slot != VertexView::default() {
+                *slot = VertexView::default();
+                changed = true;
+            }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
+    /// The index buffer; its recording dropped as for
+    /// [`State::set_vertex_buffers`].
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let view = view.copied().unwrap_or_default();
+        if self.index != view || !state_dedup() {
+            self.index = view;
+            self.input_index = None;
+        }
     }
 
-    /// Render targets and depth, set on the host list at once.
+    /// Render targets and depth, set on the host list at once, unless they
+    /// are the ones set last and the host list has them
+    /// ([`State::targets_stand`]).
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
         if crate::host::host().is_none() {
             return;
         }
+        let depth_view = crate::descriptor::dsv_record(depth);
+        if depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+            crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+        }
+        let stands = state_dedup() && self.targets_stand(handles, depth_view.as_ref());
+        #[cfg(feature = "diagnostics")]
+        TARGET_SETS[usize::from(stands)].fetch_add(1, Ordering::Relaxed);
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
+        if stands {
+            // (What `targets_viewed` notes for a captured frame.)
+            #[cfg(feature = "diagnostics")]
+            for record in self.target_views.iter().chain(&self.depth_view) {
+                crate::capture::note_target(record.resource);
+            }
+            return;
+        }
         self.target_views.clear();
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
@@ -3310,11 +3413,41 @@ impl State {
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
-        if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
-            crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
-        }
+        self.depth_view = depth_view;
         self.targets_viewed(list);
+    }
+
+    /// Whether `handles` and `depth` name the very views the targets were
+    /// set with last, each of which had its host copy then: the host list
+    /// has them set. [`State::targets_viewed`] set them, and whatever set
+    /// other targets on the host list since set the title's again before
+    /// any draw: a cut ([`State::replay`]), a recording not of ours
+    /// ([`State::after_foreign`]), the pass that draws a depth plane's twin
+    /// (at the next draw's bind, `HostList::pass_state_left`); a reset or a
+    /// submission clears the state (`targets_set`). Each record must also
+    /// name the host copy the host list was given its view of
+    /// ([`same_target`]): a record names the title's texture by its address,
+    /// and a texture the title creates where a released one was is another
+    /// host copy. With the same records and copies the host views are the
+    /// same, and the targets' depth state and zone key stay as they are.
+    fn targets_stand(&self, handles: &[u64], depth: Option<&crate::descriptor::RtvRecord>) -> bool {
+        if !self.targets_set
+            || handles.len() != self.target_views.len()
+            || self.target_copies.len() != self.target_views.len()
+            || self.depth_view.is_some() != self.depth_copy.is_some()
+        {
+            return false;
+        }
+        let made = |r: &crate::descriptor::RtvRecord| crate::resource::host_copy_made(r.resource);
+        let same_depth = match (depth, self.depth_view.as_ref(), self.depth_copy.as_ref()) {
+            (None, None, _) => true,
+            (Some(now), Some(then), Some(held)) => same_target(now, then, held, || made(now)),
+            _ => false,
+        };
+        same_depth
+            && handles.iter().zip(&self.target_views).zip(&self.target_copies).all(|((&h, then), held)| {
+                crate::descriptor::rtv_record(h).is_some_and(|now| same_target(&now, then, held, || made(&now)))
+            })
     }
 
     /// The targets the title set last, set on `list`: host views of the
@@ -3327,10 +3460,13 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        self.target_copies.clear();
+        self.depth_copy = None;
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         for record in &self.target_views {
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            // (Held for `targets_stand`: the copy these views are of.)
+            let Some(copy) = crate::resource::host_copy(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -3348,17 +3484,20 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            rtvs.push(host.rtv(rtvs.len() as u32, Some(&copy.texture), record.desc().as_ref()));
+            self.target_copies.push(copy);
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            let copy = crate::resource::host_copy(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            self.depth_state = depth_state(&copy.texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            let dsv = host.dsv(&copy.texture, record.depth_desc().as_ref());
+            self.depth_copy = Some(copy);
+            Some(dsv)
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -3739,10 +3878,16 @@ impl State {
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
         let index_stands = !indexed || self.input_index == Some(index_key);
-        // What stands: its copies' use noted.
+        // What stands: its copies' use noted. With `state_dedup`, only that
+        // of a buffer object's copy (a write lock may have opened since): a
+        // recording stands within the frame it was made in (its key), whose
+        // refresh asked the copy's place for that frame already, and a
+        // window's use is noted by the tenth of a second (vodka 9ac7af7c).
+        // Diagnostics builds note every use (the buffer objects' rings).
+        let every = cfg!(feature = "diagnostics") || !state_dedup();
         for (index, shadow, address, len) in &self.input_copies {
             let (stands, who) = if *index { (indexed && index_stands, Who::Index) } else { (vertex_stands, Who::Vertex) };
-            if stands {
+            if stands && (every || shadow.uploaded()) {
                 shadow.used_by(list, *address, *len, Ask::sized(who, *len));
             }
         }
@@ -8559,6 +8704,113 @@ fn rects_eq(a: &[RECT], b: &[RECT]) -> bool {
 #[cfg(test)]
 mod fixed_state_tests {
     use super::*;
+
+    /// `LARP_STATE_DEDUP` is not set in the tests: on.
+    #[test]
+    fn a_vertex_or_index_buffer_set_again_as_it_was_keeps_its_recording() {
+        let mut state = State::default();
+        let key: InputKey = ((1, 2), 3, 4, 0b11);
+        let a = VertexView { address: 0x1000, size: 0x300, stride: 12 };
+        let b = VertexView { address: 0x2000, size: 0x300, stride: 12 };
+        state.set_vertex_buffers(0, &[a, b]);
+        state.input_vertex = Some(key);
+        // The same views: the recording stands.
+        state.set_vertex_buffers(0, &[a, b]);
+        state.set_vertex_buffers(1, &[b]);
+        assert_eq!(state.input_vertex, Some(key));
+        // A change of address, size or stride drops it.
+        for other in [
+            VertexView { address: 0x2010, ..b },
+            VertexView { size: 0x200, ..b },
+            VertexView { stride: 16, ..b },
+        ] {
+            state.input_vertex = Some(key);
+            state.set_vertex_buffers(1, &[other]);
+            assert_eq!(state.input_vertex, None, "{other:?}");
+            state.set_vertex_buffers(1, &[b]);
+        }
+        // Clearing slots already empty keeps it; clearing a bound one drops it.
+        state.input_vertex = Some(key);
+        state.clear_vertex_buffers(2, 30);
+        assert_eq!(state.input_vertex, Some(key));
+        state.clear_vertex_buffers(1, 1);
+        assert_eq!(state.input_vertex, None);
+        assert_eq!(state.vertex[1], VertexView::default());
+        // Past the 32 slots: nothing changes.
+        state.input_vertex = Some(key);
+        state.set_vertex_buffers(40, &[a]);
+        assert_eq!(state.input_vertex, Some(key));
+
+        let index = IndexView { address: 0x3000, size: 0x600, format: 42 };
+        state.set_index_buffer(Some(&index));
+        state.input_index = Some(key);
+        state.set_index_buffer(Some(&index));
+        assert_eq!(state.input_index, Some(key));
+        state.set_index_buffer(Some(&IndexView { format: 57, ..index }));
+        assert_eq!(state.input_index, None);
+        state.input_index = Some(key);
+        state.set_index_buffer(None);
+        assert_eq!(state.input_index, None);
+        assert_eq!(state.index, IndexView::default());
+    }
+
+    #[test]
+    fn render_target_records_are_the_same_only_word_for_word() {
+        use crate::descriptor::RtvRecord;
+        let record = |words: [u64; 5]| {
+            // SAFETY: two u32, an address and six u32: any bits are a record.
+            unsafe { std::mem::transmute::<[u64; 5], RtvRecord>(words) }
+        };
+        let words = [0x5654_5276_0000_0001, 0x7ff6_1234_5000, 0x1c, 0x4, 0];
+        assert!(same_record(&record(words), &record(words)));
+        for i in 0..5 {
+            let mut other = words;
+            other[i] ^= 1 << 40;
+            assert!(!same_record(&record(words), &record(other)), "word {i}");
+        }
+    }
+
+    /// A record stands for the view set last only with the host copy that
+    /// view was of: a texture created at a released one's address has the
+    /// same records and another copy.
+    #[test]
+    fn a_target_stands_only_with_the_host_copy_it_was_set_with() {
+        use crate::descriptor::RtvRecord;
+        use std::sync::Arc;
+        let record = |words: [u64; 5]| {
+            // SAFETY: two u32, an address and six u32: any bits are a record.
+            unsafe { std::mem::transmute::<[u64; 5], RtvRecord>(words) }
+        };
+        let words = [0x5654_5276_0000_0001, 0x7ff6_1234_5000, 0x1c, 0x4, 0];
+        let (now, then) = (record(words), record(words));
+        let held = Arc::new(7_u32);
+        assert!(same_target(&now, &then, &held, || Some(held.clone())), "same record, same copy");
+        let other = Arc::new(7_u32);
+        assert!(!same_target(&now, &then, &held, || Some(other.clone())), "same record, a new copy at that address");
+        assert!(!same_target(&now, &then, &held, || None), "same record, no copy now");
+        let mut moved = words;
+        moved[1] += 0x1000;
+        let mut asked = false;
+        assert!(
+            !same_target(&record(moved), &then, &held, || {
+                asked = true;
+                Some(held.clone())
+            }),
+            "another record"
+        );
+        assert!(!asked, "a copy is looked up only for the same record");
+    }
+
+    /// No targets set, or a list's state cleared: nothing stands.
+    #[test]
+    fn targets_stand_only_once_set() {
+        let mut state = State::default();
+        assert!(!state.targets_stand(&[], None));
+        state.targets_set = true;
+        assert!(state.targets_stand(&[], None), "none set, none asked");
+        state.clear();
+        assert!(!state.targets_stand(&[], None));
+    }
 
     #[test]
     fn f32_array_eq_is_bitwise_exact() {

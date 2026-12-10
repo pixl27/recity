@@ -190,6 +190,9 @@ pub fn run(
         }
     }
     let _pad_release = PadReleaseGuard;
+    // The PC kept awake and the display on until `run` returns (this thread
+    // waits for the title meanwhile).
+    let _awake = KeepAwake::start();
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
     // The settings file before the hooks that read it.
@@ -269,6 +272,9 @@ pub fn run(
     // The gameplay camera's field of view (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
+    // Pedestrian and traffic density (F10, build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::population::install(&hash, image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -312,6 +318,67 @@ pub fn run(
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
+}
+
+/// The PC kept awake and the display on while this lives, for the thread
+/// that made it (`SetThreadExecutionState`), released when it is dropped;
+/// the system lets the request go too when the thread or process ends.
+/// Windows counts no pad input as use: playing with a pad alone, the
+/// display blanked and the PC slept at their idle timeouts mid-game (vodka
+/// f12cd372). `LARP_KEEP_AWAKE=0` (or `off`) leaves them to the system.
+struct KeepAwake;
+
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+
+unsafe extern "system" {
+    fn SetThreadExecutionState(flags: u32) -> u32;
+}
+
+impl KeepAwake {
+    fn start() -> Option<KeepAwake> {
+        if !keep_awake_on(std::env::var("LARP_KEEP_AWAKE").ok().as_deref()) {
+            tracing::info!("power: the PC may sleep and the display blank while the title runs (LARP_KEEP_AWAKE=0)");
+            return None;
+        }
+        // SAFETY: documented flags; it sets this thread's request alone.
+        let before = unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
+        if before == 0 {
+            tracing::warn!("power: the PC could not be kept awake while the title runs");
+            return None;
+        }
+        tracing::info!("power: the PC kept awake and the display on while the title runs (LARP_KEEP_AWAKE=0 turns it off)");
+        Some(KeepAwake)
+    }
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        // SAFETY: as in `start`: this thread's request, back to none.
+        unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    }
+}
+
+/// `LARP_KEEP_AWAKE`: on unless `0`, `off`, `false` or `no`.
+fn keep_awake_on(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[cfg(test)]
+mod keep_awake_tests {
+    use super::keep_awake_on;
+
+    #[test]
+    fn kept_awake_unless_turned_off() {
+        assert!(keep_awake_on(None));
+        assert!(keep_awake_on(Some("1")));
+        assert!(keep_awake_on(Some("")));
+        assert!(!keep_awake_on(Some("0")));
+        assert!(!keep_awake_on(Some("0 ")));
+        assert!(!keep_awake_on(Some("Off")));
+        assert!(!keep_awake_on(Some("no")));
+    }
 }
 
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,

@@ -26,13 +26,25 @@
 //!
 //! `LARP_DRIVER_CACHE_TRIM`: seconds between looks, 0 for none (default
 //! [`DEFAULT_EVERY`]).
+//!
+//! A look passes over the process's address space a whole allocation at a
+//! time ([`find`]), on a thread at idle priority: the title reserves memory
+//! in allocations of thousands of regions, and a walk region by region held
+//! the address space's lock against its own `VirtualProtect`s (vodka's
+//! measure: some 80 s and 35 % kernel time a look, under 50 ms this way).
+//! `LARP_DRIVER_CACHE_SCAN=0`: the walk region by region ([`find_walk`]) at
+//! normal priority, as before.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_EVERY: u64 = 60;
 /// Looks for views not yet taken out, then the thread ends.
 const LOOKS: u32 = 5;
 const PIECE: usize = 64 << 20;
+const PAGE: usize = 4096;
+/// The smallest view [`find`] names: the driver's cache files are views of
+/// gigabytes, and asking a view's file name is a lookup in the kernel.
+const MIN_VIEW: usize = 4 << 20;
 
 /// Seconds between looks, 0 for none.
 fn every() -> u64 {
@@ -59,18 +71,44 @@ pub(crate) fn second() {
             );
             return;
         }
+        let fast = crate::enabled_by_default("LARP_DRIVER_CACHE_SCAN");
+        if fast {
+            tracing::info!(
+                min_view_mib = MIN_VIEW >> 20,
+                "driver shader cache: looks pass over whole allocations at idle priority (LARP_DRIVER_CACHE_SCAN=0 \
+                 walks every region as before)"
+            );
+        } else {
+            tracing::info!("driver shader cache: looks walk every region at normal priority (LARP_DRIVER_CACHE_SCAN=0)");
+        }
         let _ = std::thread::Builder::new()
             .name("larp driver cache trim".into())
-            .spawn(move || run(every));
+            .spawn(move || run(every, fast));
     });
 }
 
-fn run(every: u64) {
+fn run(every: u64, fast: bool) {
+    if fast {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
+        };
+        // Below every thread of the title's and ours: the looks can wait.
+        // SAFETY: a plain call on our own thread's pseudo handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) };
+    }
     let mut done = Vec::new();
-    for _ in 0..LOOKS {
+    for look in 1..=LOOKS {
         std::thread::sleep(Duration::from_secs(every));
-        let views = fresh(find(), &done);
+        let began = Instant::now();
+        let found = if fast { find() } else { find_walk() };
+        let look_ms = began.elapsed().as_millis() as u64;
+        let views = fresh(found, &done);
         if views.is_empty() {
+            tracing::info!(
+                look,
+                look_ms,
+                "driver shader cache: no view not taken out already"
+            );
             continue;
         }
         let before = working_set();
@@ -81,7 +119,8 @@ fn run(every: u64) {
         done.extend(views.iter().map(|v| v.0));
         let mb = |b: u64| b >> 20;
         tracing::info!(
-            "driver shader cache: {} views of {} MB taken out of the working set once; the working set {} -> {} MB",
+            "driver shader cache: {} views of {} MB taken out of the working set once; the working set {} -> {} MB \
+             (look {look}, found in {look_ms} ms)",
             views.len(),
             mb(views.iter().map(|v| v.1 as u64).sum()),
             mb(before),
@@ -97,6 +136,136 @@ fn fresh(found: Vec<(usize, usize)>, done: &[usize]) -> Vec<(usize, usize)> {
 
 /// The views of the driver's shader cache in the process: base and length.
 fn find() -> Vec<(usize, usize)> {
+    find_by(is_driver_cache, MIN_VIEW, Duration::from_millis(1))
+}
+
+/// The address space's regions at `at`, or `None` past its end.
+fn query(at: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain data filled in by the query.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    (unsafe { VirtualQuery(at as *const _, &mut m, size_of_val(&m)) } != 0).then_some(m)
+}
+
+/// The file a view at `at` shows, as the system names it; `None` for no
+/// file, or a name longer than the buffer.
+fn mapped_path(at: usize) -> Option<String> {
+    use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut name = [0u16; 1024];
+    // SAFETY: our own process; `name` holds that many characters.
+    let n = unsafe {
+        K32GetMappedFileNameW(
+            GetCurrentProcess(),
+            at as *const _,
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    (n > 0 && (n as usize) < name.len()).then(|| String::from_utf16_lossy(&name[..n as usize]))
+}
+
+/// The end of the allocation whose base is `alloc_base`, from `from` (an
+/// address at or past its first region): the queries go out by doubling
+/// steps from 64 KiB while they land in it, then halve the step between the
+/// last address in it and the first out of it, so an allocation of tens of
+/// thousands of regions costs some tens of queries, not one each. An
+/// allocation is one range of addresses, so every address between its base
+/// and one in it is in it too (vodka 8d16ed31).
+fn skip_allocation(alloc_base: usize, from: usize) -> usize {
+    let within = |at: usize| query(at).filter(|m| m.AllocationBase as usize == alloc_base);
+    let mut lo = from;
+    let mut step = 64usize << 10;
+    let mut hi = None;
+    while let Some(probe) = lo.checked_add(step) {
+        if let Some(m) = within(probe) {
+            lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            step = step.saturating_mul(2).min(1 << 30);
+        } else {
+            hi = Some(probe);
+            break;
+        }
+    }
+    let Some(mut hi) = hi else {
+        return lo;
+    };
+    // `lo` is the end of a region of it (or `from`), `hi` an address out of it.
+    while lo < hi {
+        let mid = (lo + (hi - lo) / 2) & !(PAGE - 1);
+        if mid <= lo {
+            if let Some(m) = within(lo) {
+                lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+            }
+            break;
+        }
+        if let Some(m) = within(mid) {
+            lo = (m.BaseAddress as usize).saturating_add(m.RegionSize);
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// The views of at least `min` bytes whose file `wanted` names: base and
+/// length. Each allocation is passed over whole ([`skip_allocation`]); a
+/// view's file is asked at its first region; `pause` every 128 steps.
+fn find_by(wanted: impl Fn(&str) -> bool, min: usize, pause: Duration) -> Vec<(usize, usize)> {
+    use windows_sys::Win32::System::Memory::MEM_MAPPED;
+    let mut views = Vec::new();
+    let mut at = 0usize;
+    let mut steps = 0u32;
+    while let Some(m) = query(at) {
+        let base = m.BaseAddress as usize;
+        let alloc = m.AllocationBase as usize;
+        let mut next = base.checked_add(m.RegionSize);
+        if m.Type == MEM_MAPPED && alloc == base {
+            // A view's length first: its first region can be a page of
+            // another protection, smaller than the floor.
+            let len = view_len(base);
+            if len >= min && mapped_path(base).is_some_and(|p| wanted(&p)) {
+                views.push((base, len));
+            }
+            if len > 0 {
+                next = base.checked_add(len);
+            }
+        } else if alloc != 0 {
+            // The rest of the allocation (free memory has none).
+            let end = skip_allocation(alloc, base.saturating_add(m.RegionSize));
+            if end > base {
+                next = Some(end);
+            }
+        }
+        steps = steps.wrapping_add(1);
+        if steps.is_multiple_of(128) && !pause.is_zero() {
+            std::thread::sleep(pause);
+        }
+        match next {
+            Some(n) if n > at => at = n,
+            _ => break,
+        }
+    }
+    views
+}
+
+/// The length of the view at `base` ([`skip_allocation`]); 0 if no view
+/// starts there.
+fn view_len(base: usize) -> usize {
+    let Some(m) = query(base).filter(|m| m.AllocationBase as usize == base) else {
+        return 0;
+    };
+    skip_allocation(base, (m.BaseAddress as usize).saturating_add(m.RegionSize))
+        .saturating_sub(base)
+}
+
+/// [`find`] as it was, region by region (`LARP_DRIVER_CACHE_SCAN=0`).
+fn find_walk() -> Vec<(usize, usize)> {
+    find_walk_by(is_driver_cache)
+}
+
+/// [`find_walk`] of the views whose file `wanted` names.
+fn find_walk_by(wanted: impl Fn(&str) -> bool) -> Vec<(usize, usize)> {
     use windows_sys::Win32::System::Memory::{MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery};
     use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -122,8 +291,8 @@ fn find() -> Vec<(usize, usize)> {
                     name.len() as u32,
                 )
             };
-            if n > 0 && is_driver_cache(&String::from_utf16_lossy(&name[..n as usize])) {
-                views.push((base, view_len(base)));
+            if n > 0 && wanted(&String::from_utf16_lossy(&name[..n as usize])) {
+                views.push((base, view_len_walk(base)));
             }
         }
         match base.checked_add(m.RegionSize) {
@@ -135,8 +304,8 @@ fn find() -> Vec<(usize, usize)> {
 }
 
 /// The length of the view at `base`: its regions while they share it as
-/// their allocation base.
-fn view_len(base: usize) -> usize {
+/// their allocation base, one by one ([`find_walk`]).
+fn view_len_walk(base: usize) -> usize {
     use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut at = base;
     loop {
@@ -258,6 +427,7 @@ mod tests {
             let base = view as usize;
             assert_eq!(resident(base), LEN / 4096);
             assert_eq!(view_len(base), LEN);
+            assert_eq!(view_len_walk(base), LEN);
             take_out(base, LEN, Duration::ZERO);
             assert!(
                 resident(base) < LEN / 4096 / 8,
@@ -271,6 +441,143 @@ mod tests {
             );
             UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view.cast() });
             CloseHandle(section);
+        }
+    }
+
+    /// A reservation split into a region a page by alternate protections
+    /// is passed over to its end, from wherever in it the pass starts.
+    #[test]
+    fn an_allocation_of_many_regions_is_passed_over_whole() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree,
+        };
+        // Not a multiple of the first step (64 KiB), nor of a power of two.
+        const LEN: usize = (8 << 20) + 3 * 64 * 1024 + 5 * PAGE;
+        // SAFETY: a reservation of ours, committed a page at a time and
+        // released here; nothing reads or writes it.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            assert_ne!(base, 0);
+            // Every other page committed, in turn read-write and read-only:
+            // a region a page.
+            for (i, at) in (base..base + LEN).step_by(2 * PAGE).enumerate() {
+                let protect = if i % 2 == 0 {
+                    PAGE_READWRITE
+                } else {
+                    PAGE_READONLY
+                };
+                assert!(!VirtualAlloc(at as *const _, PAGE, MEM_COMMIT, protect).is_null());
+            }
+            let regions = {
+                let (mut n, mut at) = (0, base);
+                while let Some(m) = query(at).filter(|m| m.AllocationBase as usize == base) {
+                    n += 1;
+                    at = m.BaseAddress as usize + m.RegionSize;
+                }
+                assert_eq!(at, base + LEN, "the walk's own end");
+                n
+            };
+            assert!(regions >= LEN / PAGE - 1, "{regions} regions");
+            for from in [
+                base + PAGE,
+                base + 2 * PAGE,
+                base + LEN / 2,
+                base + LEN - PAGE,
+                base + LEN,
+            ] {
+                assert_eq!(
+                    skip_allocation(base, from),
+                    base + LEN,
+                    "from {:#x}",
+                    from - base
+                );
+            }
+            VirtualFree(base as *mut _, 0, MEM_RELEASE);
+        }
+    }
+
+    /// The pass over whole allocations finds a file's view as the walk
+    /// does, whatever its first region, and leaves out views under the floor.
+    #[test]
+    fn the_pass_finds_the_views_the_walk_finds() {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+            PAGE_PROTECTION_FLAGS, PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile, VirtualProtect,
+        };
+        const BIG: usize = 6 << 20;
+        const SMALL: usize = 1 << 20;
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let names = [
+            format!("larp-drivercache-big-{pid}.bin"),
+            format!("larp-drivercache-small-{pid}.bin"),
+        ];
+        let mut mapped = Vec::new();
+        for (name, len) in names.iter().zip([BIG, SMALL]) {
+            let path = dir.join(name);
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&path)
+                .expect("a file in the temporary folder");
+            file.set_len(len as u64).expect("its length");
+            // SAFETY: a mapping and a view of our own file, unmapped and
+            // closed below; nothing reads or writes the view.
+            unsafe {
+                let section = CreateFileMappingW(
+                    file.as_raw_handle() as _,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    0,
+                    0,
+                    std::ptr::null(),
+                );
+                assert!(!section.is_null());
+                let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, len).Value as usize;
+                assert_ne!(view, 0);
+                // Its first page another protection: a first region of 4 KiB.
+                let mut old: PAGE_PROTECTION_FLAGS = 0;
+                assert_ne!(
+                    VirtualProtect(view as *const _, PAGE, PAGE_READONLY, &mut old),
+                    0
+                );
+                mapped.push((path, file, section, view, len));
+            }
+        }
+        let ours = |p: &str| {
+            let p = p.to_ascii_lowercase();
+            names.iter().any(|n| p.ends_with(&n.to_ascii_lowercase()))
+        };
+        let (big, small) = ((mapped[0].3, BIG), (mapped[1].3, SMALL));
+        let mut walked = find_walk_by(ours);
+        walked.sort_unstable();
+        let mut both = vec![big, small];
+        both.sort_unstable();
+        assert_eq!(walked, both);
+        assert_eq!(
+            find_by(ours, 0, Duration::ZERO)
+                .iter()
+                .filter(|&v| both.contains(v))
+                .count(),
+            2
+        );
+        let found = find_by(ours, MIN_VIEW, Duration::ZERO);
+        assert_eq!(found, vec![big]);
+        for (path, file, section, view, _) in mapped {
+            // SAFETY: the view and mapping made above, no longer used.
+            unsafe {
+                UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: view as *mut _,
+                });
+                CloseHandle(section);
+            }
+            drop(file);
+            let _ = std::fs::remove_file(path);
         }
     }
 }

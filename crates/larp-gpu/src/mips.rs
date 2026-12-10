@@ -575,7 +575,17 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
+        None => {
+            let hosted = shape.as_deref().and_then(Hosted::for_handle);
+            // Made while its bytes are read and detiled, not after: the
+            // drain that records the upload finds it made (vodka 0208882f).
+            if let Some(hosted) = &hosted
+                && made_ahead_first()
+            {
+                made_ahead(hosted);
+            }
+            (hosted, false, None)
+        }
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -1128,6 +1138,28 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+}
+
+/// Whether a handle's own texture is given to be made ahead as soon as its
+/// change opens ([`open_change`]) or the loaded texture is handed out
+/// ([`hand_out_loaded`]), while its bytes are read and detiled: some 5-20 ms
+/// more for the texture thread before the drain needs it (vodka 0208882f,
+/// LarpCity #3092). A change dropped before the making leaves nothing made
+/// (`make_early`); one dropped after frees its texture with it. At most
+/// [`EARLY_MOST`] undrained all the same. `LARP_MIPS_EARLY_AHEAD=0`: given
+/// only once the detile has queued its upload, as before.
+fn made_ahead_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::enabled_by_default("LARP_MIPS_EARLY_AHEAD");
+        tracing::info!(
+            on,
+            undrained_most = EARLY_MOST,
+            "mips: handles' textures made ahead from the opening of their change, not after their detile \
+             (LARP_MIPS_EARLY_AHEAD=0 turns it off)"
+        );
+        on
+    })
 }
 
 /// Has `hosted`'s host texture made ahead of the drain that records its
@@ -2163,6 +2195,11 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     if let (Some(shape), Some(hosted)) = (&shape, &hosted)
         && has_bytes
     {
+        // Made while it is detiled ([`open_change`]); one with no bytes is
+        // never shown, and not made.
+        if made_ahead_first() {
+            made_ahead(hosted);
+        }
         let loading = record.loaded.as_mut().expect("new loaded record");
         record.shown = Some((0, shape.clone(), hosted.clone()));
         let snapshot = if deferred_detile() { Snapshot::reserve(bytes) } else { None };

@@ -1606,6 +1606,8 @@ pub fn wait_until_all_made() {
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
+        commit_waits = COMMIT_WAITS.load(Ordering::Relaxed),
+        commit_wait_ms = COMMIT_WAIT_NS.load(Ordering::Relaxed) / 1_000_000,
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
     if keep_world_load() {
@@ -1697,6 +1699,8 @@ fn progress() {
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
+                        commit_waits = COMMIT_WAITS.load(Ordering::Relaxed),
+                        commit_wait_s = format_args!("{:.1}", secs(&COMMIT_WAIT_NS)),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     if quad_prewarm() {
@@ -1899,17 +1903,31 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_from(worker, true)
+    }
+
+    /// Like [`Queue::pop`], but only a pipeline a draw asked for: what a
+    /// worker waiting for commit headroom still makes ([`commit_wait`]).
+    fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_from(worker, false)
+    }
+
+    fn pop_from(&mut self, worker: usize, queued_too: bool) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| self.pop_graphics())?;
+        let p = if queued_too {
+            // A queued entry can have been asked for since, and claimed.
+            requested
+                .or_else(|| {
+                    std::iter::from_fn(|| self.compute_queued.pop_front())
+                        .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+                })
+                .or_else(|| self.pop_graphics())?
+        } else {
+            requested?
+        };
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -1978,6 +1996,10 @@ fn start(p: &Arc<Pending>, priority: u8) {
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        if priority == REQUESTED {
+            // A worker the commit guard holds takes it as a free one would.
+            ASKED.notify_all();
+        }
     }
 }
 
@@ -2087,6 +2109,162 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
 
+/// Workers that never wait for commit headroom ([`commit_wait`]): a bulk
+/// build goes on with them however low it runs.
+const COMMIT_SPARES: usize = 2;
+
+/// How often a worker looks at the commit headroom in a bulk build: before
+/// every this many pipelines, and before the next one after a wait.
+const COMMIT_CHECK_EVERY: u32 = 16;
+
+/// A wait ends once the headroom is this much over the floor.
+const COMMIT_RESUME_OVER: u64 = 2 << 30;
+
+const COMMIT_STEP: Duration = Duration::from_millis(100);
+
+/// The longest one wait lasts: then the worker makes one pipeline and looks
+/// again, so a PC whose headroom stays under the floor builds slower, never
+/// not at all (vodka's wait had no end).
+const COMMIT_WAIT_MOST: Duration = Duration::from_secs(5);
+
+/// Waits [`commit_wait`] made since the start, and their time in ns.
+static COMMIT_WAITS: AtomicU64 = AtomicU64::new(0);
+static COMMIT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
+
+/// A bulk build: the title held at its menu ([`holding_input`]) or standing
+/// in [`wait_until_all_made`]. In play no worker waits for headroom.
+fn bulk_building() -> bool {
+    holding_input() || AT_PHASES.load(Ordering::Relaxed)
+}
+
+/// The commit headroom under which workers past [`COMMIT_SPARES`] wait in a
+/// bulk build ([`commit_wait`]), in bytes; 0: they never wait. Each worker
+/// a driver compile runs on holds some 400-600 MB, and a warm-up with 8 of
+/// them ended in a lost device with the memory gone (vodka #129).
+/// `LARP_COMMIT_GUARD_MB=<n>`, 0 turns it off; 4096 unset.
+fn commit_floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let text = std::env::var("LARP_COMMIT_GUARD_MB").ok();
+        let floor = commit_floor_of(text.as_deref());
+        if let Some(t) = text.as_deref()
+            && t.trim().parse::<u64>().is_err()
+        {
+            tracing::warn!(value = t, "pipelines: LARP_COMMIT_GUARD_MB is not a number of MiB; 4096 kept");
+        }
+        if floor == 0 {
+            tracing::info!("pipelines: workers never wait for commit headroom (LARP_COMMIT_GUARD_MB=0)");
+        } else {
+            tracing::info!(
+                floor_mib = floor >> 20,
+                resume_mib = (floor + COMMIT_RESUME_OVER) >> 20,
+                spares = COMMIT_SPARES,
+                longest_wait_ms = COMMIT_WAIT_MOST.as_millis() as u64,
+                "pipelines: in a bulk build, workers past the spares wait while Windows commit headroom is under \
+                 the floor, draws' pipelines aside (LARP_COMMIT_GUARD_MB=0 turns it off)"
+            );
+        }
+        floor
+    })
+}
+
+/// [`commit_floor`] of the variable's text, in bytes.
+fn commit_floor_of(text: Option<&str>) -> u64 {
+    const DEFAULT_MB: u64 = 4096;
+    let mb = text.and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(DEFAULT_MB);
+    // (Kept within a terabyte: no overflow of the shift or of the resume sum.)
+    mb.min(1 << 20) << 20
+}
+
+/// Whether worker `worker` waits before it takes another pipeline: one past
+/// the spares, in a bulk build, with the headroom read and under `floor`.
+fn commit_short(worker: usize, bulk: bool, floor: u64, headroom: Option<u64>) -> bool {
+    floor != 0 && bulk && worker >= COMMIT_SPARES && headroom.is_some_and(|h| h < floor)
+}
+
+/// Whether a wait ends: the bulk build is over, the headroom is back
+/// [`COMMIT_RESUME_OVER`] past the floor (or cannot be read), or it lasted
+/// [`COMMIT_WAIT_MOST`].
+fn commit_wait_over(bulk: bool, floor: u64, headroom: Option<u64>, waited: Duration) -> bool {
+    !bulk || headroom.is_none_or(|h| h >= floor.saturating_add(COMMIT_RESUME_OVER)) || waited >= COMMIT_WAIT_MOST
+}
+
+/// Before worker `worker` takes its next pipeline ([`next`]): in a bulk build
+/// with the commit headroom under [`commit_floor`], it is held
+/// ([`hold_for_commit`]) until [`commit_wait_over`], asked every
+/// [`COMMIT_STEP`]. It looks before it takes one, so it never waits holding a
+/// pipeline, and the hold is of the queued (bulk) ones only: a pipeline a draw
+/// asks for is taken at once, whatever the headroom (returned, to make now).
+/// `checks` counts its pipelines between looks.
+fn commit_wait(worker: usize, checks: &mut u32) -> Option<Arc<Pending>> {
+    let floor = commit_floor();
+    if floor == 0 || worker < COMMIT_SPARES || !bulk_building() {
+        return None;
+    }
+    let n = *checks;
+    *checks = n.wrapping_add(1);
+    if !n.is_multiple_of(COMMIT_CHECK_EVERY) {
+        return None;
+    }
+    let headroom = SystemCommit::sample().map(|c| c.headroom());
+    if !commit_short(worker, true, floor, headroom) {
+        return None;
+    }
+    if COMMIT_WAITS.fetch_add(1, Ordering::Relaxed) == 0 {
+        tracing::warn!(
+            worker,
+            headroom_mib = headroom.unwrap_or(0) >> 20,
+            floor_mib = floor >> 20,
+            "pipelines: Windows commit headroom under the floor in a bulk build; workers past the spares wait \
+             (each wait 5 s at most, draws' pipelines still made)"
+        );
+    }
+    let began = Instant::now();
+    let asked = hold_for_commit(&QUEUE, &ASKED, worker, COMMIT_STEP, || {
+        let headroom = SystemCommit::sample().map(|c| c.headroom());
+        commit_wait_over(bulk_building(), floor, headroom, began.elapsed())
+    });
+    COMMIT_WAIT_NS.fetch_add(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    // Looks again before its next pipeline.
+    *checks = 0;
+    asked
+}
+
+/// Notified at every ask of a draw ([`start`] with [`REQUESTED`]), under the
+/// queue's lock: workers held by the commit guard wait on it. Not
+/// [`AVAILABLE`]: its one wake for a queued pipeline must reach a worker free
+/// to take any, not a held one that would let it go by.
+static ASKED: Condvar = Condvar::new();
+
+/// Holds worker `worker` until `over` says the hold ends (asked after each
+/// wake, and at least every `step`). What it holds back is the queued
+/// pipelines alone: one a draw asked for is taken at once, on the wake of its
+/// ask (`asked`, with `queue`'s lock), and returned to be made now. `over`
+/// is asked without the lock.
+fn hold_for_commit(
+    queue: &Mutex<Queue>,
+    asked: &Condvar,
+    worker: usize,
+    step: Duration,
+    mut over: impl FnMut() -> bool,
+) -> Option<Arc<Pending>> {
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(p) = q.pop_requested(worker) {
+            return Some(p);
+        }
+        q = asked.wait_timeout(q, step).unwrap_or_else(|e| e.into_inner()).0;
+        if let Some(p) = q.pop_requested(worker) {
+            return Some(p);
+        }
+        drop(q);
+        if over() {
+            return None;
+        }
+        q = queue.lock().unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// The pipeline workers' stack size, if not the default (2 MiB).
 ///
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
@@ -2125,14 +2303,18 @@ fn workers() -> bool {
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
+                    let mut commit_checks = 0u32;
                     loop {
-                        if leaves(i, steady, holding_input()) {
+                        // Before it takes one: a pipeline a draw asked for
+                        // while it waited is made, whether or not it leaves.
+                        let drawn = commit_wait(i, &mut commit_checks);
+                        if drawn.is_none() && leaves(i, steady, holding_input()) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let p = drawn.unwrap_or_else(|| next(i));
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2822,6 +3004,96 @@ mod tests {
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn a_worker_waiting_for_commit_headroom_takes_only_what_a_draw_asked_for() {
+        let mut queue = Queue::new();
+        let [c, v, asked, claimed] =
+            [pending("compute", "c"), pending("vertex", "v"), pending("vertex", "asked"), pending("vertex", "claimed")];
+        for p in [&c, &v, &asked, &claimed] {
+            queue.push(p, QUEUED);
+        }
+        assert!(queue.pop_requested(2).is_none());
+        // Nothing taken: both lanes still hold theirs.
+        assert_eq!(c.queue_state.load(Ordering::Relaxed), QUEUED);
+        queue.push(&claimed, REQUESTED);
+        queue.push(&asked, REQUESTED);
+        // One a title thread claimed meanwhile is passed over.
+        claimed.queue_state.store(MAKING, Ordering::Relaxed);
+        let p = queue.pop_requested(2).expect("the one a draw asked for");
+        assert_eq!(p.shaders[0].hash, "asked");
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
+        assert!(queue.pop_requested(2).is_none());
+        assert_eq!(drained(&mut queue), ["c", "v"]);
+    }
+
+    #[test]
+    fn the_commit_guard_holds_queued_pipelines_never_asked_ones() {
+        let queue = Arc::new(Mutex::new(Queue::new()));
+        let asked = Arc::new(Condvar::new());
+        let bulk = pending("vertex", "bulk");
+        queue.lock().unwrap().push(&bulk, QUEUED);
+        // A queued one is held until the hold is over.
+        let mut looks = 0;
+        let held = hold_for_commit(&queue, &asked, 2, Duration::from_millis(1), || {
+            looks += 1;
+            looks == 3
+        });
+        assert!(held.is_none());
+        assert_eq!(looks, 3);
+        assert_eq!(bulk.queue_state.load(Ordering::Relaxed), QUEUED);
+        // One a draw asks for while the worker is held is taken at its ask,
+        // not at the next step (60 s here), and the hold never ends otherwise.
+        let draw = pending("pixel", "draw");
+        let asker = {
+            let (queue, asked, draw) = (queue.clone(), asked.clone(), draw.clone());
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                queue.lock().unwrap().push(&draw, REQUESTED);
+                asked.notify_all();
+            })
+        };
+        let began = Instant::now();
+        let taken = hold_for_commit(&queue, &asked, 2, Duration::from_secs(60), || false).expect("the asked one");
+        assert!(began.elapsed() < Duration::from_secs(10), "{:?}", began.elapsed());
+        assert_eq!(taken.shaders[0].hash, "draw");
+        assert_eq!(taken.queue_state.load(Ordering::Relaxed), MAKING);
+        asker.join().unwrap();
+        // One asked for before the hold begins: taken with no wait at all.
+        let early = pending("pixel", "early");
+        queue.lock().unwrap().push(&early, REQUESTED);
+        let taken = hold_for_commit(&queue, &asked, 3, Duration::from_secs(60), || false).expect("the asked one");
+        assert_eq!(taken.shaders[0].hash, "early");
+        assert_eq!(bulk.queue_state.load(Ordering::Relaxed), QUEUED);
+    }
+
+    #[test]
+    fn commit_guard_floor_and_waits() {
+        const GIB: u64 = 1 << 30;
+        // Unset: 4 GiB; a number of MiB; 0 off; a word keeps the default.
+        assert_eq!(commit_floor_of(None), 4 * GIB);
+        assert_eq!(commit_floor_of(Some(" 2048 ")), 2 * GIB);
+        assert_eq!(commit_floor_of(Some("0")), 0);
+        assert_eq!(commit_floor_of(Some("lots")), 4 * GIB);
+        assert_eq!(commit_floor_of(Some("-1")), 4 * GIB);
+        assert_eq!(commit_floor_of(Some("99999999999")), 1 << 40);
+        // Only workers past the first two, only in a bulk build, only under the floor.
+        let floor = 4 * GIB;
+        assert!(commit_short(2, true, floor, Some(3 * GIB)));
+        assert!(!commit_short(1, true, floor, Some(3 * GIB)));
+        assert!(!commit_short(2, false, floor, Some(3 * GIB)));
+        assert!(!commit_short(2, true, floor, Some(4 * GIB)));
+        assert!(!commit_short(2, true, floor, None));
+        assert!(!commit_short(2, true, 0, Some(0)));
+        // A wait ends 2 GiB over the floor, with the bulk build, or after 5 s.
+        let ms = Duration::from_millis;
+        assert!(!commit_wait_over(true, floor, Some(5 * GIB), ms(100)));
+        assert!(commit_wait_over(true, floor, Some(6 * GIB), ms(100)));
+        assert!(commit_wait_over(false, floor, Some(GIB), ms(100)));
+        assert!(commit_wait_over(true, floor, None, ms(100)));
+        assert!(!commit_wait_over(true, floor, Some(GIB), ms(4_900)));
+        assert!(commit_wait_over(true, floor, Some(GIB), ms(5_000)));
     }
 
     #[test]

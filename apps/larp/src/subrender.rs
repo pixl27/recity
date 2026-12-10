@@ -250,6 +250,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn workers_asked_are_brought_within_the_build_and_the_most() {
+        // The build has 5; with room for 8, unset runs 8.
+        assert_eq!(BUILT, 5);
+        assert_eq!(asked_of(None, 8), Some(8));
+        assert_eq!(asked_of(Some("6"), 8), Some(6));
+        assert_eq!(asked_of(Some(" 8 "), 8), Some(8));
+        assert_eq!(asked_of(Some("5"), 8), None);
+        assert_eq!(asked_of(Some("2"), 8), None);
+        assert_eq!(asked_of(Some("12"), 8), Some(8));
+        assert_eq!(asked_of(Some("many"), 8), Some(8));
+        // No room for more: the build's own, whatever is asked.
+        assert_eq!(asked_of(None, 5), None);
+        assert_eq!(asked_of(Some("7"), 5), None);
+        assert_eq!(asked_of(Some("x"), 5), None);
+    }
+
+    #[test]
     fn clearing_reused_record_preserves_cached_cells() {
         let entry = 0x1234_5680;
         let cells: [&AtomicU64; 6] = std::array::from_fn(|n| {
@@ -750,15 +767,31 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 /// The recording threads to run, if more than the build's: what
 /// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
-    };
+    asked_of(std::env::var("LARP_SUBRENDER_WORKERS").ok().as_deref(), most)
+}
+
+/// [`asked`] for the switch's text. A number outside `BUILT..=most` is
+/// brought to the nearer end, and what is no number leaves the default
+/// (`most`): before, any of them kept the build's own count, so asking for
+/// more threads than there are gave fewer (vodka f12cd372).
+fn asked_of(text: Option<&str>, most: usize) -> Option<usize> {
+    let more = (most > BUILT).then_some(most);
+    let Some(text) = text else { return more };
     match text.trim().parse::<usize>() {
-        Ok(n) if n == BUILT => None,
-        Ok(n) if (BUILT + 1..=most).contains(&n) => Some(n),
-        _ => {
-            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not {BUILT} to {most}; the title keeps its {BUILT}");
+        Ok(n) if n <= BUILT => {
+            if n < BUILT {
+                tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is below {BUILT}; the title keeps its {BUILT}");
+            }
             None
+        }
+        Ok(n) if n > most => {
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is more than {most}; {most} are run");
+            more
+        }
+        Ok(n) => Some(n),
+        Err(_) => {
+            tracing::warn!("recording threads: LARP_SUBRENDER_WORKERS={text} is not a number ({BUILT} to {most}); {most} are run");
+            more
         }
     }
 }

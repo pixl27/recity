@@ -3,10 +3,13 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
+/// How long one sleep of the fence wait lasts at most, in milliseconds
+/// ([`fence_wait_ms`]), set when the wait is installed.
+static FENCE_WAIT_MS: AtomicU32 = AtomicU32::new(FENCE_WAIT_MS_DEFAULT);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static FAST_HITS: AtomicU64 = AtomicU64::new(0);
 static SPIN_HITS: AtomicU64 = AtomicU64::new(0);
@@ -24,6 +27,12 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
         return;
     };
     DEFAULT_COMPARE.store(base + hook.default_compare, Ordering::Relaxed);
+    let text = std::env::var("LARP_FENCE_WAIT_MS").ok();
+    let ms = fence_wait_ms(text.as_deref());
+    if let Some(text) = text.as_deref().filter(|t| t.trim().parse::<u32>().ok() != Some(ms)) {
+        tracing::warn!("hook: LARP_FENCE_WAIT_MS={text} is not a number of 1 to 100; the title fence wait sleeps {ms} ms at most");
+    }
+    FENCE_WAIT_MS.store(ms, Ordering::Relaxed);
     let f = hook.wait;
     // SAFETY: this build's entry and signature are known, and the title
     // has not started yet.
@@ -32,8 +41,47 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
             base + f.rva, f.entry, f.rip_relative, fence_wait_detour as *const () as usize, &FENCE_WAIT_ORIG,
         )
     } {
-        Ok(()) => tracing::info!("hook: installed title fence wait"),
+        Ok(()) => tracing::info!(ms, "hook: installed title fence wait; one sleep lasts this long at most (LARP_FENCE_WAIT_MS)"),
         Err(error) => tracing::warn!(%error, "hook: could not install title fence wait"),
+    }
+}
+
+/// [`fence_wait_ms`] when `LARP_FENCE_WAIT_MS` is unset or not a number: the
+/// time-out the wait always had.
+const FENCE_WAIT_MS_DEFAULT: u32 = 1;
+
+/// The longest sleep of the fence wait in milliseconds: `LARP_FENCE_WAIT_MS`,
+/// 1 to 100 (a number outside is brought to the nearer end), else
+/// [`FENCE_WAIT_MS_DEFAULT`]. The sleep ends when the fence value changes and
+/// its address is woken (`larp_gpu` `fence::set`, and since this port the
+/// bottom-of-pipe writes, `queue::Written::write`); the time-out ends the
+/// others. vodka v0.5.1 (f57e5a41, citing LarpCity #5602) raised it to
+/// 25 ms; 33 of our 73 run logs have 1 to 17 waits ended by the time-out
+/// with the fence reached (`timeout_hits`), each of which could be a hitch
+/// of up to 25 ms there, so 1 ms stays the default. Whether those came from
+/// the race of a store with its wake or from a write that woke nobody is not
+/// established.
+fn fence_wait_ms(text: Option<&str>) -> u32 {
+    text.and_then(|t| t.trim().parse::<u64>().ok())
+        .map_or(FENCE_WAIT_MS_DEFAULT, |ms| ms.clamp(1, 100) as u32)
+}
+
+#[cfg(test)]
+mod fence_wait_tests {
+    use super::fence_wait_ms;
+
+    #[test]
+    fn the_sleep_is_1_ms_unless_asked_and_stays_within_1_to_100() {
+        assert_eq!(fence_wait_ms(None), 1);
+        assert_eq!(fence_wait_ms(Some("25")), 25);
+        assert_eq!(fence_wait_ms(Some(" 40 ")), 40);
+        assert_eq!(fence_wait_ms(Some("100")), 100);
+        assert_eq!(fence_wait_ms(Some("0")), 1);
+        assert_eq!(fence_wait_ms(Some("5000")), 100);
+        assert_eq!(fence_wait_ms(Some("99999999999999999999")), 1);
+        assert_eq!(fence_wait_ms(Some("soon")), 1);
+        assert_eq!(fence_wait_ms(Some("-3")), 1);
+        assert_eq!(fence_wait_ms(Some("")), 1);
     }
 }
 
@@ -94,9 +142,11 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    let sleep_ms = FENCE_WAIT_MS.load(Ordering::Relaxed);
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
-        let woken = unsafe { larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, 1) };
+        let woken =
+            unsafe { larp_hle::wait_on_address(addr as *const c_void, (&raw const observed).cast(), 8, sleep_ms) };
         observed = value.load(Ordering::Acquire);
         if observed == u64::MAX {
             return fallback();
@@ -3010,7 +3060,7 @@ pub fn settings(blake3_hex: &str, base: usize) {
     larp_hle::settings::hooked(m, live);
 }
 
-/// Holds the title's world LOD scale at the value the layer's `lod_scale`
+/// Holds the title's world LOD scale at the value the layer's `object_detail_distance`
 /// option asked for, in the image at `base`, if it is a build we have them
 /// for (`larp_game::hooks::LodScale`). The title's LOD start-up stores 1.0
 /// into it (+0x1df504d) and a subsystem init stores 0.0 (+0x5c7c855), and

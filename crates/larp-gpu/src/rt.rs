@@ -1832,8 +1832,9 @@ fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)
 /// them runs (a chunk is mapped before the first build into it: mapping a tile into an
 /// acceleration structure invalidates its contents). Else refused, counted, and the record at
 /// `dest` ends (the title's structure there is not built); refused too where no heap memory can
-/// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line.
-fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
+/// be had for the span (counted by `crate::sparse`). `what`: the kind of call, for the line;
+/// `top`: a top level's ([`refused_larger`]).
+fn placed(dest: u64, need: u64, what: &'static str, top: bool) -> Option<(ID3D12Resource, Option<Arc<Span>>)> {
     let refuse = |why: Option<usize>| {
         if let Some(why) = why {
             C[why].fetch_add(1, Ordering::Relaxed);
@@ -1855,6 +1856,7 @@ fn placed(dest: u64, need: u64, what: &'static str) -> Option<(ID3D12Resource, O
                      (the first 8 are said)"
                 );
             }
+            refused_larger(top);
             refuse(Some(C_LARGER))
         }
         Some((block, _, None)) => Some((block, None)),
@@ -2307,7 +2309,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
                 None if job.flags & 0x20 != 0 => (job.info.ResultDataMaxSizeInBytes, "an update with no structure, a full build"),
                 None => (job.info.ResultDataMaxSizeInBytes, "a build"),
             };
-            let Some((block, span)) = placed(dest, need, what) else { continue };
+            let Some((block, span)) = placed(dest, need, what, job.top) else { continue };
             let Some(scratch) = title_scratch(dest, scratches[i as usize], &ordered_scratches) else { continue };
             job.block = Some(block);
             job.span = span.map(|s| (s, need));
@@ -2488,15 +2490,16 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 n
             })
             .flatten();
-        (compact, compact.unwrap_or(from.size))
+        (compact, compact.unwrap_or(from.size), from.top)
     });
-    let Some((compact, size)) = sized else {
+    let Some((compact, size, top)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
         return;
     };
     // At the destination, in its block, when it fits the range the title gave it.
-    let Some((block, span)) = placed(dest, size, if compact.is_some() { "a compaction copy" } else { "a copy" }) else {
+    let what = if compact.is_some() { "a compaction copy" } else { "a copy" };
+    let Some((block, span)) = placed(dest, size, what, top) else {
         return;
     };
     let done = crate::list::with_recording(list as crate::object::This, |l, state| {
@@ -2876,29 +2879,86 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
 }
 
-/// Whether top levels and bottom levels that take no updates are built for fast tracing
-/// (`LARP_RT_FAST_TRACE`, on unless `0` or `off`).
-fn fast_trace_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var("LARP_RT_FAST_TRACE").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+/// Which structures are built for fast tracing ([`fast_trace_flags`], `LARP_RT_FAST_TRACE`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FastTrace {
+    /// None: the title's flags throughout (`0`, `off`).
+    Off,
+    /// Top levels only (`tlas`, `top`). vodka f12cd372 (its #66, sunlight through walls
+    /// indoors) found static bottom levels built for fast tracing some 1.47 times larger on
+    /// NVIDIA, and builds and copies of them refused for the range the title gave
+    /// ([`refused_larger`] counts ours).
+    TopOnly,
+    /// Top levels and bottom levels that take no updates (unset, or any other value).
+    All,
 }
 
-/// The host's build flags for the title's `flags`: with [`fast_trace_on`], a top level and a
-/// bottom level without ALLOW_UPDATE prefer fast tracing (in place of fast building, the two
-/// exclusive). Made the same way for the prebuild that sizes a structure, its build and its
-/// updates (all through [`host_inputs`]), so the sizes the title is told are the ones the
-/// builds take. A bottom-level update (PERFORM_UPDATE) keeps the title's flags even without
-/// ALLOW_UPDATE: D3D12 lets an update drop ALLOW_UPDATE, but its other flags "must match the
-/// flags in the source acceleration structure", which was built with ALLOW_UPDATE and so
-/// kept fast building. A top level's build and updates are all swapped, so they match.
+/// [`FastTrace`] of `LARP_RT_FAST_TRACE`, said once.
+fn fast_trace_mode() -> FastTrace {
+    static MODE: OnceLock<FastTrace> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = fast_trace_mode_of(std::env::var("LARP_RT_FAST_TRACE").ok().as_deref());
+        tracing::info!(
+            ?mode,
+            "host ray tracing: structures built for fast tracing (LARP_RT_FAST_TRACE: tlas = top levels only, \
+             0 = none, else top levels and bottom levels that take no updates)"
+        );
+        mode
+    })
+}
+
+/// [`FastTrace`] of the variable's text: `0` and `off` as they always were, `tlas` or `top`
+/// in any case, anything else all.
+fn fast_trace_mode_of(text: Option<&str>) -> FastTrace {
+    match text.map(str::trim) {
+        Some("0" | "off") => FastTrace::Off,
+        Some(t) if t.eq_ignore_ascii_case("tlas") || t.eq_ignore_ascii_case("top") => FastTrace::TopOnly,
+        _ => FastTrace::All,
+    }
+}
+
+/// Builds and copies refused for a host size larger than the range the title gave
+/// ([`placed`], and a build's span in [`record_jobs`]): bottom levels, top levels.
+static REFUSED_LARGER: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// One more refused for its size ([`REFUSED_LARGER`]), said at the 1st, 2nd, 4th, 8th... of
+/// either level: the per-frame report that counts them is a debug line, and the warning of
+/// [`placed`] says only its first 8.
+fn refused_larger(top: bool) {
+    let n = REFUSED_LARGER[usize::from(top)].fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            bottom_levels = REFUSED_LARGER[0].load(Ordering::Relaxed),
+            top_levels = REFUSED_LARGER[1].load(Ordering::Relaxed),
+            fast_trace = ?fast_trace_mode(),
+            "host ray tracing: structures refused so far, their host size larger than the range the title gave \
+             (said at 1, 2, 4, 8... of a level; LARP_RT_FAST_TRACE=tlas builds bottom levels with the title's flags)"
+        );
+    }
+}
+
+/// The host's build flags for the title's `flags` ([`fast_trace_mode`]): a top level and,
+/// unless only top levels are, a bottom level without ALLOW_UPDATE prefer fast tracing (in
+/// place of fast building, the two exclusive). Made the same way for the prebuild that sizes a
+/// structure, its build and its updates (all through [`host_inputs`]), so the sizes the title
+/// is told are the ones the builds take. A bottom-level update (PERFORM_UPDATE) keeps the
+/// title's flags even without ALLOW_UPDATE: D3D12 lets an update drop ALLOW_UPDATE, but its
+/// other flags "must match the flags in the source acceleration structure", which was built
+/// with ALLOW_UPDATE and so kept fast building. A top level's build and updates are all
+/// swapped, so they match.
 fn fast_trace_flags(top: bool, flags: u32) -> u32 {
-    with_fast_trace(fast_trace_on(), top, flags)
+    with_fast_trace(fast_trace_mode(), top, flags)
 }
 
-fn with_fast_trace(on: bool, top: bool, flags: u32) -> u32 {
+fn with_fast_trace(mode: FastTrace, top: bool, flags: u32) -> u32 {
     let allow_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
     let perform_update = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE.0 as u32;
-    if on && (top || flags & (allow_update | perform_update) == 0) {
+    let promoted = match mode {
+        FastTrace::Off => false,
+        FastTrace::TopOnly => top,
+        FastTrace::All => top || flags & (allow_update | perform_update) == 0,
+    };
+    if promoted {
         let fast_build = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD.0 as u32;
         let fast_trace = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE.0 as u32;
         (flags & !fast_build) | fast_trace
@@ -2909,37 +2969,69 @@ fn with_fast_trace(on: bool, top: bool, flags: u32) -> u32 {
 
 #[cfg(test)]
 mod fast_trace_tests {
-    use super::with_fast_trace;
+    use super::{FastTrace, fast_trace_mode_of, with_fast_trace};
+
+    const ALLOW_UPDATE: u32 = 0x1;
+    const ALLOW_COMPACTION: u32 = 0x2;
+    const FAST_TRACE: u32 = 0x4;
+    const FAST_BUILD: u32 = 0x8;
+    const PERFORM_UPDATE: u32 = 0x20;
 
     #[test]
     fn fast_trace_replaces_fast_build_for_tops_and_static_bottoms_only() {
-        const ALLOW_UPDATE: u32 = 0x1;
-        const ALLOW_COMPACTION: u32 = 0x2;
-        const FAST_TRACE: u32 = 0x4;
-        const FAST_BUILD: u32 = 0x8;
-        const PERFORM_UPDATE: u32 = 0x20;
+        const ALL: FastTrace = FastTrace::All;
         // a static bottom level
-        assert_eq!(with_fast_trace(true, false, FAST_BUILD | ALLOW_COMPACTION), FAST_TRACE | ALLOW_COMPACTION);
+        assert_eq!(with_fast_trace(ALL, false, FAST_BUILD | ALLOW_COMPACTION), FAST_TRACE | ALLOW_COMPACTION);
         // an updatable bottom level, its build and its update: unchanged
-        assert_eq!(with_fast_trace(true, false, ALLOW_UPDATE | FAST_BUILD), ALLOW_UPDATE | FAST_BUILD);
+        assert_eq!(with_fast_trace(ALL, false, ALLOW_UPDATE | FAST_BUILD), ALLOW_UPDATE | FAST_BUILD);
         assert_eq!(
-            with_fast_trace(true, false, ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE),
+            with_fast_trace(ALL, false, ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE),
             ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE
         );
         // an update that drops ALLOW_UPDATE (its source had it, so kept fast building): unchanged
-        assert_eq!(with_fast_trace(true, false, FAST_BUILD | PERFORM_UPDATE), FAST_BUILD | PERFORM_UPDATE);
+        assert_eq!(with_fast_trace(ALL, false, FAST_BUILD | PERFORM_UPDATE), FAST_BUILD | PERFORM_UPDATE);
         assert_eq!(
-            with_fast_trace(true, false, FAST_BUILD | ALLOW_COMPACTION | PERFORM_UPDATE),
+            with_fast_trace(ALL, false, FAST_BUILD | ALLOW_COMPACTION | PERFORM_UPDATE),
             FAST_BUILD | ALLOW_COMPACTION | PERFORM_UPDATE
         );
         // a top level, its build and its update the same way
-        assert_eq!(with_fast_trace(true, true, ALLOW_UPDATE | FAST_BUILD), ALLOW_UPDATE | FAST_TRACE);
+        assert_eq!(with_fast_trace(ALL, true, ALLOW_UPDATE | FAST_BUILD), ALLOW_UPDATE | FAST_TRACE);
         assert_eq!(
-            with_fast_trace(true, true, ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE),
+            with_fast_trace(ALL, true, ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE),
             ALLOW_UPDATE | FAST_TRACE | PERFORM_UPDATE
         );
         // off: the title's flags
-        assert_eq!(with_fast_trace(false, true, FAST_BUILD), FAST_BUILD);
+        assert_eq!(with_fast_trace(FastTrace::Off, true, FAST_BUILD), FAST_BUILD);
+        assert_eq!(with_fast_trace(FastTrace::Off, false, FAST_BUILD), FAST_BUILD);
+    }
+
+    #[test]
+    fn top_levels_only_leave_every_bottom_level_its_flags() {
+        const TOP: FastTrace = FastTrace::TopOnly;
+        assert_eq!(with_fast_trace(TOP, false, FAST_BUILD | ALLOW_COMPACTION), FAST_BUILD | ALLOW_COMPACTION);
+        assert_eq!(with_fast_trace(TOP, false, ALLOW_COMPACTION), ALLOW_COMPACTION);
+        assert_eq!(with_fast_trace(TOP, false, FAST_BUILD | PERFORM_UPDATE), FAST_BUILD | PERFORM_UPDATE);
+        assert_eq!(with_fast_trace(TOP, true, ALLOW_UPDATE | FAST_BUILD), ALLOW_UPDATE | FAST_TRACE);
+        assert_eq!(
+            with_fast_trace(TOP, true, ALLOW_UPDATE | FAST_BUILD | PERFORM_UPDATE),
+            ALLOW_UPDATE | FAST_TRACE | PERFORM_UPDATE
+        );
+    }
+
+    #[test]
+    fn the_variable_keeps_its_values_and_adds_top_levels_only() {
+        // What it meant before: off for `0` and `off` (as written), all else on.
+        assert_eq!(fast_trace_mode_of(None), FastTrace::All);
+        assert_eq!(fast_trace_mode_of(Some("0")), FastTrace::Off);
+        assert_eq!(fast_trace_mode_of(Some(" off ")), FastTrace::Off);
+        assert_eq!(fast_trace_mode_of(Some("1")), FastTrace::All);
+        assert_eq!(fast_trace_mode_of(Some("OFF")), FastTrace::All);
+        assert_eq!(fast_trace_mode_of(Some("all")), FastTrace::All);
+        assert_eq!(fast_trace_mode_of(Some("blas")), FastTrace::All);
+        // New: top levels only.
+        assert_eq!(fast_trace_mode_of(Some("tlas")), FastTrace::TopOnly);
+        assert_eq!(fast_trace_mode_of(Some(" TLAS")), FastTrace::TopOnly);
+        assert_eq!(fast_trace_mode_of(Some("top")), FastTrace::TopOnly);
     }
 }
 
@@ -3586,6 +3678,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 let writes = if updating { m.get(&job.dest).map_or(full, |s| s.size) } else { full };
                 if writes > *spanned {
                     C[C_LARGER].fetch_add(1, Ordering::Relaxed);
+                    refused_larger(job.top);
                     gone(m, job.dest);
                     continue;
                 }

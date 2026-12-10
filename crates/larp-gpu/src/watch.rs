@@ -1080,6 +1080,58 @@ fn block_stripe(block: usize) -> usize {
     (block / STRIPE_BLOCKS) & (BLOCK_STRIPES - 1)
 }
 
+/// One more turn of a wait for another thread's step (a protection call, a
+/// journal note), `turns` the ones before: 64 spins, then yields to the
+/// 256th turn, then sleeps of 50 µs. A wait that only spun kept its core from a thread
+/// it waited for that had been preempted, on a 6-core PC whose title
+/// threads keep every core busy (vodka a89d025b). Once asleep a wait lasts
+/// at least the timer's step; the steps waited for take microseconds, so
+/// the spins and yields end nearly all. `LARP_GUARD_BACKOFF=0`: spins
+/// only, as before.
+#[inline]
+fn backoff(turns: &mut u32) {
+    let n = *turns;
+    *turns = n.saturating_add(1);
+    match backoff_step(n) {
+        Backoff::Spin => std::hint::spin_loop(),
+        Backoff::Yield => std::thread::yield_now(),
+        Backoff::Sleep => std::thread::sleep(std::time::Duration::from_micros(50)),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Backoff {
+    Spin,
+    Yield,
+    Sleep,
+}
+
+/// What [`backoff`]'s turn `n` does (the switch read only past the spins).
+fn backoff_step(n: u32) -> Backoff {
+    backoff_step_with(n, || {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = crate::enabled_by_default("LARP_GUARD_BACKOFF");
+            tracing::info!(
+                on,
+                "guards: waits for another thread's protection call or journal note spin 64 turns, yield to the \
+                 256th, then sleep 50 us a turn (LARP_GUARD_BACKOFF=0: spin only)"
+            );
+            on
+        })
+    })
+}
+
+fn backoff_step_with(n: u32, on: impl FnOnce() -> bool) -> Backoff {
+    if n < 64 || !on() {
+        Backoff::Spin
+    } else if n < 256 {
+        Backoff::Yield
+    } else {
+        Backoff::Sleep
+    }
+}
+
 /// Waits until all off-lock `VirtualProtect(PAGE_READWRITE)` calls in flight
 /// on stripes overlapping `[from, to)` blocks have finished.
 fn wait_off_lock_open_range(from: usize, to: usize) {
@@ -1090,16 +1142,18 @@ fn wait_off_lock_open_range(from: usize, to: usize) {
     let s1 = (to - 1) / STRIPE_BLOCKS;
     if s1 - s0 + 1 >= BLOCK_STRIPES {
         for slot in &OFF_LOCK_OPEN {
+            let mut turns = 0;
             while slot.load(Ordering::Acquire) != 0 {
-                std::hint::spin_loop();
+                backoff(&mut turns);
             }
         }
         return;
     }
     for s in s0..=s1 {
         let slot = &OFF_LOCK_OPEN[s & (BLOCK_STRIPES - 1)];
+        let mut turns = 0;
         while slot.load(Ordering::Acquire) != 0 {
-            std::hint::spin_loop();
+            backoff(&mut turns);
         }
     }
 }
@@ -1474,8 +1528,9 @@ fn pending_journal_notes_zero(first_page: usize, last_page: usize) -> bool {
 }
 
 fn wait_pending_journal_notes(first_page: usize, last_page: usize) {
+    let mut turns = 0;
     while !pending_journal_notes_zero(first_page, last_page) {
-        std::hint::spin_loop();
+        backoff(&mut turns);
     }
 }
 
@@ -3247,6 +3302,23 @@ mod watch_tests {
 
     /// Serializes tests that touch `AHEAD` state or install/exercise `MEM_MAPPED` views.
     static WATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_wait_spins_then_yields_then_sleeps_unless_the_backoff_is_off() {
+        let steps = |on: bool| (0..400).map(|n| backoff_step_with(n, || on)).collect::<Vec<_>>();
+        let on = steps(true);
+        assert!(on[..64].iter().all(|&s| s == Backoff::Spin));
+        assert!(on[64..256].iter().all(|&s| s == Backoff::Yield));
+        assert!(on[256..].iter().all(|&s| s == Backoff::Sleep));
+        assert!(steps(false).iter().all(|&s| s == Backoff::Spin));
+        // The switch is not asked during the spins.
+        assert_eq!(backoff_step_with(63, || panic!("asked")), Backoff::Spin);
+        // A long wait's count stops at the top, still sleeping.
+        let mut turns = u32::MAX - 1;
+        backoff(&mut turns);
+        assert_eq!(turns, u32::MAX);
+        assert_eq!(backoff_step_with(turns, || true), Backoff::Sleep);
+    }
 
     struct MappedView {
         mapping: windows_sys::Win32::Foundation::HANDLE,

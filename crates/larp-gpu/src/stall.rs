@@ -332,8 +332,12 @@ pub(crate) fn start() {
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
-                        stacks("still no frame");
+                    // At the first report: the title's own watchdog ends
+                    // the process after 30 s without its heartbeat, before
+                    // a second report at three times `LARP_STALL_S` (vodka
+                    // 968eb932, its #122).
+                    if said == 1 {
+                        stacks("no frame begun");
                     }
                 }
             }
@@ -351,11 +355,12 @@ pub(crate) fn stacks_with(dump: fn()) {
 }
 
 /// Every thread's stack, once per run: where each thread waits during a
-/// stall (at a lock of ours, the title's, or in the system). At the second
-/// report of a stall, three times `LARP_STALL_S` without a frame: a
-/// title that has stopped for good says nothing else, and no debugger
-/// attaches from outside under Proton. `LARP_STACKS` (diagnostics
-/// builds) prints them at set times instead.
+/// stall (at a lock of ours, the title's, or in the system). At the first
+/// report of a stall, `LARP_STALL_S` without a frame: a title that has
+/// stopped for good says nothing else, no debugger attaches from outside
+/// under Proton, and the title's watchdog may end the process before the
+/// second. `LARP_STACKS` (diagnostics builds) prints them at set times
+/// instead.
 fn stacks(why: &str) {
     static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let Some(dump) = STACKS.get() else { return };

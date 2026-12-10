@@ -363,7 +363,7 @@ fn flush_denormals() -> bool {
         let keep = std::env::var("LARP_DENORMALS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("keep"));
         tracing::info!(
             flush = !keep,
-            "title threads: denormal floats flushed to zero (LARP_DENORMALS=keep keeps them)"
+            "title and audio threads: denormal floats flushed to zero (LARP_DENORMALS=keep keeps them)"
         );
         !keep
     })

@@ -1124,6 +1124,26 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        // A title thread may sleep on this word: the title has a fence's
+        // value word by its address (`crate::fence` `gpu_address`), which it
+        // can name in a bottom-of-pipe write, and the detour of its fence
+        // wait (`hooks::fence_wait`) sleeps on those 8 bytes with
+        // WaitOnAddress. `crate::fence::set` wakes them after its store; a
+        // value written here did not, and its waiter saw it only at its
+        // time-out. (Whether the title writes a fence this way is not
+        // established.) Woken the same way: each aligned 8 bytes the store
+        // touches (two for an unaligned store across them), and the store's
+        // own address if not aligned. With no thread waiting a wake costs
+        // some 2 ns (measured on this PC, 2026-12-11).
+        let word = (at as usize) & !7;
+        let last = (at as usize + bytes - 1) & !7;
+        crate::fence::wake_address(word as *const std::ffi::c_void);
+        if last != word {
+            crate::fence::wake_address(last as *const std::ffi::c_void);
+        }
+        if at as usize != word {
+            crate::fence::wake_address(at.cast_const().cast());
+        }
         // Into a live piece's system copy: the piece does not see it
         // (counted).
         #[cfg(feature = "diagnostics")]
@@ -1960,5 +1980,37 @@ mod tests {
         let asked = Instant::now();
         assert_eq!(suspend(std::ptr::null_mut()), S_OK);
         assert!(asked.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A bottom-of-pipe write wakes a thread asleep on the 8 bytes it
+    /// stores into, as `crate::fence::set` does (the title's fence wait,
+    /// `hooks::fence_wait`, sleeps on a fence's value word that way): the
+    /// sleeper is back long before its time-out. A 4-byte write into the
+    /// upper half wakes the word too.
+    #[test]
+    fn a_bottom_of_pipe_write_wakes_a_thread_asleep_on_its_word() {
+        use std::sync::atomic::AtomicU64;
+        use std::time::{Duration, Instant};
+        const SLEEP_MS: u32 = 3_000;
+        for (offset, bytes, value) in [(0_usize, 8_usize, 5_u64), (4, 4, 7)] {
+            let word: &'static AtomicU64 = Box::leak(Box::new(AtomicU64::new(0)));
+            let at = word.as_ptr() as usize;
+            let sleeper = std::thread::spawn(move || {
+                let seen = 0_u64;
+                let asked = Instant::now();
+                // SAFETY: a leaked aligned qword and a local of the same size.
+                let woken =
+                    unsafe { crate::fence::wait_on_address(at as *const _, (&raw const seen).cast(), 8, SLEEP_MS) };
+                (woken, asked.elapsed())
+            });
+            // Asleep by then on any machine this runs on; a write before the
+            // sleep would end it at once and prove nothing, never fail.
+            std::thread::sleep(Duration::from_millis(200));
+            Written::Value(value).write((at + offset) as *mut u8, bytes);
+            let (woken, took) = sleeper.join().unwrap();
+            assert!(woken, "{bytes}-byte write at +{offset}: the sleep ran to its time-out");
+            assert!(took < Duration::from_millis(u64::from(SLEEP_MS) / 2), "{bytes}-byte write at +{offset}: {took:?}");
+            assert_eq!(word.load(std::sync::atomic::Ordering::Acquire), value << (8 * offset));
+        }
     }
 }

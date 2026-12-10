@@ -215,6 +215,11 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                         };
                         // SAFETY: this thread's own pseudo handle.
                         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                        // Denormal floats flushed as on the title's threads
+                        // (`LARP_DENORMALS=keep` keeps them): a reverb's
+                        // decaying tail is made of them, and each costs a
+                        // microcode assist (vodka 43d60e81).
+                        super::placement::console_float_mode();
                         while let Ok(job) = rx.recv() {
                             run(job);
                         }
