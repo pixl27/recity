@@ -294,7 +294,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // The refreshes, 1 to 4, or off (`off` or `0`).
+        // The refreshes, 1 to 4, `auto` (5: `larp_gpu::dlssfg::PACING_AUTO`), or off (`off` or `0`).
         Target::FramePacing => match text.trim() {
             "0" => Some(0.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),

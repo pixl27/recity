@@ -1299,29 +1299,58 @@ fn smoothed(interval: Duration, gap: Duration) -> Duration {
 
 /// The refreshes each picture of frame generation is held on the screen by
 /// the swap chain (the `frame_pacing` option, `LARP_FG_SYNC`: 1 to 4; 0 as
-/// made, the default). Held, every picture is presented at that sync
-/// interval without tearing as soon as its frame is queued
+/// made, the default; `auto`: [`Even`]). Held, every picture is presented at
+/// that sync interval without tearing as soon as its frame is queued
 /// ([`Presenting::pace_frame`]), the screen shows it for at least that many
 /// refreshes, and the title waits for the screen ([`brake`]): at 100 Hz with
 /// 2x, 2 shows each 20 ms, and the title goes at 25 frames a second at most.
 static HELD: AtomicU32 = AtomicU32::new(0);
 
-/// Asks for frame generation's pictures held `refreshes` refreshes each
-/// (anything but 1 to 4: as made); taken at the next present.
+/// The `frame_pacing` option's value for even pacing ([`Even`]): `auto`.
+pub const PACING_AUTO: u32 = 5;
+
+/// Even pacing is asked for ([`ask_held`] with [`PACING_AUTO`]); the
+/// refreshes a picture stays within a frame, as last chosen, for how many
+/// frames in a row another count has been wanted ([`within_next`]), and the
+/// title's time between frames it is chosen from, in microseconds
+/// ([`frame_mean`]; 0: none yet).
+static EVEN_ASKED: AtomicBool = AtomicBool::new(false);
+static EVEN_WITHIN: AtomicU32 = AtomicU32::new(1);
+static EVEN_STREAK: AtomicU32 = AtomicU32::new(0);
+static EVEN_FRAME_US: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for frame generation's pictures held `refreshes` refreshes each,
+/// the title waiting for the screen (1 to 4), or for even pacing with the
+/// title running free ([`PACING_AUTO`]); anything else: as made. Taken at
+/// the next present.
 pub fn ask_held(refreshes: u32) {
+    let even = refreshes == PACING_AUTO;
     let refreshes = if (1..=4).contains(&refreshes) { refreshes } else { 0 };
-    if HELD.swap(refreshes, Relaxed) != refreshes {
+    let was_even = EVEN_ASKED.swap(even, Relaxed);
+    if HELD.swap(refreshes, Relaxed) != refreshes || was_even != even {
         tracing::info!(
             refreshes,
+            even,
             brake_extra_ms = brake_asked().map(|extra| extra.as_millis() as u64),
             "frame generation: each picture held this many refreshes by the swap chain (0: as made), presented as \
-             soon as queued, the title braked (LARP_FG_BRAKE=off lets it run; LARP_FG_BRAKE_MS)"
+             soon as queued, the title braked (LARP_FG_BRAKE=off lets it run; LARP_FG_BRAKE_MS); or even: the \
+             screen holds each generated picture, the title's present is timed, the title runs free"
         );
     }
 }
 
 /// How the pacing stands, for the menu.
 pub fn held_status() -> String {
+    if let Some(even) = even() {
+        return match (generated_each(), REFRESH_HZ.load(Relaxed)) {
+            (0, _) => "auto: generated pictures will be held by the screen once frame generation runs".to_owned(),
+            (_, 0) => "auto: the screen's refresh rate is not known; each picture goes when its copy has run".to_owned(),
+            (_, hz) => format!(
+                "auto: each generated picture held {} refreshes of {hz} Hz; the title runs free",
+                even.within
+            ),
+        };
+    }
     match (HELD.load(Relaxed), generated_each()) {
         (0, _) => "off: each picture goes when made".to_owned(),
         (n, 0) => format!("each picture will be held {n} refreshes once frame generation runs"),
@@ -1333,7 +1362,213 @@ pub fn held_status() -> String {
 /// pictures held ([`HELD`]); none otherwise.
 pub(crate) fn held_interval() -> Option<u32> {
     let refreshes = HELD.load(Relaxed);
-    (refreshes != 0 && generated_each() != 0).then_some(refreshes)
+    (refreshes != 0 && generated_each() != 0 && even().is_none()).then_some(refreshes)
+}
+
+/// Frame generation's pictures spaced by the screen while the title runs
+/// free (the `frame_pacing` option's `auto`; `LARP_FG_EVEN` to fix its
+/// refreshes for a bench): within a frame, each picture is presented at sync
+/// interval `within` (the screen shows it that many refreshes after the one
+/// before, whenever its copy got through the card), and a frame's first at
+/// `across` after the frame before's last (fewer: what the title is ahead by
+/// is made up there). Each goes to the present queue once the copy of the
+/// one before has run ([`pace_even`]), so no present of ours waits in the
+/// call and the title is not braked.
+///
+/// What the screen does with a sync interval (bench of 10/12, runs ev1 and
+/// ev1o): it is how long the present's OWN picture stays before the next
+/// may replace it, counted from when it was shown if the next present is
+/// made after that, but from when it was asked for if the next is made
+/// while it still waits (a picture presented long before it is made has
+/// used its time up by then). So a frame's pictures but the last carry
+/// `within` and the last `across`, and each picture after a frame's first
+/// is copied into its buffer at once but presented only when that copy has
+/// run ([`Staged`]): the copy waits on the card for the buffer, which the
+/// screen lets go when the picture before is shown.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Even {
+    within: u32,
+    across: u32,
+}
+
+impl Even {
+    /// The sync interval of a picture: the `last` of its frame or not.
+    fn interval(self, last: bool) -> u32 {
+        if last { self.across } else { self.within }
+    }
+}
+
+/// A picture copied into the swap chain's buffer under even pacing and not
+/// presented yet: the present line's value behind its copy, the sync
+/// interval to present it at, when the pacer found the copy run, and how
+/// long after that it is presented ([`staged_delay`]).
+struct Staged {
+    copied: u64,
+    interval: u32,
+    ran: Option<Instant>,
+    delay: Duration,
+}
+
+/// The screen's refresh rate in Hz as last read (0: not known), read again
+/// every ten seconds ([`log_pacing`]).
+static REFRESH_HZ: AtomicU32 = AtomicU32::new(0);
+
+/// From the copy of a picture held back having run to the middle of the
+/// time its present may be made in, less what [`staged_delay`] adds in
+/// refreshes, as measured here (bench of 10/12, run ev3, 4 500 frames): the
+/// copy runs about 3 ms after the picture before is shown, the pacer finds
+/// it and wakes from its wait about 2.3 ms late in all, and a present shows
+/// at the refresh that comes at least 2.7 ms after it (with a wait of one
+/// refresh less 1 ms, presents made 9 to 17 ms after the picture before
+/// showed 20 ms after it, later ones 30 ms).
+const STAGED_LEAD: Duration = Duration::from_millis(8);
+
+/// How long after its copy has run a picture held back under even pacing
+/// is presented, for the picture before it to stay `within` refreshes of
+/// `refresh_hz`: the copy runs when the screen lets go of the buffer, which
+/// is when the picture before is shown, and a present shows at the end of
+/// the `within` if it is made in the last refresh of them; the wait aims at
+/// the middle of that refresh: one refresh fewer than `within` and half a
+/// refresh, less [`STAGED_LEAD`]. None where the refresh is not known:
+/// presented at once.
+/// (Bench of 10/12, runs ev1o and ev2: left to the sync interval alone, the
+/// screen counts a picture's refreshes from the refresh nearest to when its
+/// copy ran, so half the pictures stayed one refresh short.)
+fn staged_delay(within: u32, refresh_hz: u32) -> Duration {
+    if within == 0 || refresh_hz == 0 {
+        return Duration::ZERO;
+    }
+    let refresh = Duration::from_secs(1) / refresh_hz;
+    (refresh * (within - 1) + refresh / 2).saturating_sub(STAGED_LEAD)
+}
+
+/// [`staged_delay`], or `LARP_FG_EVEN_DELAY_MS` (0 to 40) for a bench.
+fn staged_delay_now(within: u32) -> Duration {
+    static FIXED: OnceLock<Option<Duration>> = OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| {
+        let ms = std::env::var("LARP_FG_EVEN_DELAY_MS").ok()?.trim().parse::<f64>().ok()?;
+        (0.0..=40.0).contains(&ms).then(|| Duration::from_secs_f64(ms / 1000.0))
+    });
+    fixed.unwrap_or_else(|| staged_delay(within, REFRESH_HZ.load(Relaxed)))
+}
+
+/// How a picture goes to the present queue ([`Presenting::show`]).
+#[derive(Clone, Copy)]
+enum Sent {
+    /// Copied and presented, at this sync interval if one is given.
+    Present(Option<u32>),
+    /// Copied only: presented later ([`Presenting::present_staged`]).
+    Copy,
+}
+
+/// `LARP_FG_EVEN`: `on` for 2 refreshes within a frame and 1 across;
+/// `<within>` (1 to 4) with one fewer across (1 at least);
+/// `<within>,<across>`. Anything else: off.
+fn even_from(text: Option<&str>) -> Option<Even> {
+    let text = text?.trim().to_ascii_lowercase();
+    let parts: Vec<&str> = text.split(',').map(str::trim).collect();
+    let number = |s: &str| s.parse::<u32>().ok().filter(|n| (1..=4).contains(n));
+    let (within, across) = match parts.as_slice() {
+        ["on"] => (2, 1),
+        [within] => {
+            let within = number(within)?;
+            (within, within.saturating_sub(1).max(1))
+        }
+        [within, across] => (number(within)?, number(across)?),
+        _ => return None,
+    };
+    Some(Even { within, across })
+}
+
+/// Even pacing as it stands: what `LARP_FG_EVEN` fixes, or where the option
+/// asks for it the refreshes last chosen ([`within_next`]) within a frame
+/// and one fewer across (one at least).
+fn even() -> Option<Even> {
+    static FIXED: OnceLock<Option<Even>> = OnceLock::new();
+    let fixed = *FIXED.get_or_init(|| {
+        let even = even_from(std::env::var("LARP_FG_EVEN").ok().as_deref());
+        if let Some(even) = even {
+            tracing::info!(
+                within = even.within,
+                across = even.across,
+                "frame generation: even pacing (LARP_FG_EVEN): a frame's pictures held `within` refreshes and its \
+                 last `across` at least, each sent once the copy of the one before has run; the title is not braked"
+            );
+        }
+        even
+    });
+    if fixed.is_some() {
+        return fixed;
+    }
+    EVEN_ASKED.load(Relaxed).then(|| {
+        let within = EVEN_WITHIN.load(Relaxed).clamp(1, 4);
+        Even { within, across: within.saturating_sub(1).max(1) }
+    })
+}
+
+/// The refreshes a picture is wanted to stay within a frame under even
+/// pacing, for a title whose frames come every `frame` with `each`
+/// generated pictures on a screen of `refresh_hz`: the most (1 to 4) at
+/// which the screen can still show frames faster than the title makes them,
+/// by a tenth of a refresh at least: `each` pictures at that many refreshes
+/// and the title's own at one fewer (one at least) take less than a frame.
+/// So a title that is ahead is always caught up with; were the title ever
+/// held to the screen's pace, its frames would come at exactly what the
+/// screen can show, and one refresh fewer would be wanted: the choice cannot
+/// hold itself up. None where the refresh is not known.
+/// (26 frames a second with 2x at 100 Hz: 2, as up to 32; 20 a second: 2;
+/// 16.7: 3.)
+fn within_for(frame: Duration, each: u32, refresh_hz: u32) -> Option<u32> {
+    if refresh_hz == 0 {
+        return None;
+    }
+    let room = frame.as_secs_f64() * f64::from(refresh_hz) - 0.1;
+    let takes = |within: u32| f64::from(within * each + within.saturating_sub(1).max(1));
+    Some((1..=4).rev().find(|&within| takes(within) <= room).unwrap_or(1))
+}
+
+/// The title's time between frames the refreshes are chosen from, in
+/// microseconds: an eighth of the way from `mean` to the last `step` (the
+/// step itself where none was kept). A 26 a second title's frames take 32
+/// to 44 ms: a few short ones in a row are not a faster title.
+fn frame_mean(mean: u32, step: Duration) -> u32 {
+    let step = u32::try_from(step.as_micros()).unwrap_or(u32::MAX);
+    if mean == 0 {
+        return step.max(1);
+    }
+    let moved = i64::from(mean) + (i64::from(step) - i64::from(mean)) / 8;
+    u32::try_from(moved).unwrap_or(u32::MAX).max(1)
+}
+
+/// The refreshes chosen ([`EVEN_WITHIN`]) and the frames in a row another
+/// count has been wanted, after a frame that wants `wanted`: fewer are
+/// taken after 8 such frames in a row (too many is what makes the title's
+/// frames queue up), more only after 60 (a few long frames, or a loading
+/// screen's, do not move it).
+fn within_next(was: u32, wanted: u32, streak: u32) -> (u32, u32) {
+    if wanted == was {
+        return (was, 0);
+    }
+    let streak = streak + 1;
+    let needed = if wanted < was { 8 } else { 60 };
+    if streak >= needed { (wanted, 0) } else { (was, streak) }
+}
+
+/// What the pacer does next with picture `next` of a frame of `each`
+/// generated ones under even pacing ([`Even`]): nothing until the copy of
+/// the picture sent before has run on the card (`sent_done`: its buffer was
+/// free, so the picture before that one is on the screen and at most one
+/// present waits: ours does not wait in the call); then the picture, at its
+/// interval. With two more frames waiting, the generated pictures left of
+/// this one are let go.
+fn pace_even(next: u32, each: u32, waiting: usize, sent_done: bool) -> Pace {
+    if !sent_done {
+        return Pace::Wait(POLL);
+    }
+    if waiting >= 2 && next >= 1 && next < each {
+        return Pace::CatchUp(each - next);
+    }
+    Pace::Show(next)
 }
 
 /// The time the brake adds after the present line has passed, unless
@@ -1418,6 +1653,139 @@ mod held_tests {
         assert_eq!(brake_from(None, Some("0")), Some(Duration::ZERO));
         assert_eq!(brake_from(Some("1"), Some("20")), Some(Duration::from_millis(20)));
         assert_eq!(brake_from(None, Some("90")), Some(Duration::from_millis(30)));
+    }
+}
+
+#[cfg(test)]
+mod even_tests {
+    use super::*;
+
+    #[test]
+    fn the_variable_names_the_refreshes_within_a_frame_and_across_two() {
+        let even = |within, across| Some(Even { within, across });
+        assert_eq!(even_from(None), None);
+        assert_eq!(even_from(Some("")), None);
+        assert_eq!(even_from(Some("off")), None);
+        assert_eq!(even_from(Some("0")), None);
+        assert_eq!(even_from(Some("5")), None);
+        assert_eq!(even_from(Some("on")), even(2, 1));
+        assert_eq!(even_from(Some(" 2 ")), even(2, 1));
+        assert_eq!(even_from(Some("1")), even(1, 1));
+        assert_eq!(even_from(Some("3")), even(3, 2));
+        assert_eq!(even_from(Some("2,2")), even(2, 2));
+        assert_eq!(even_from(Some("2,0")), None);
+        assert_eq!(even_from(Some("2,1,1")), None);
+    }
+
+    #[test]
+    fn a_frames_last_picture_carries_the_interval_across_and_the_others_the_one_within() {
+        let even = Even { within: 2, across: 1 };
+        // 2x: the generated picture stays two refreshes, then the title's one at least.
+        assert_eq!(even.interval(false), 2);
+        assert_eq!(even.interval(true), 1);
+    }
+
+    #[test]
+    fn a_picture_held_back_is_presented_in_the_last_refresh_of_the_one_before() {
+        // 100 Hz, two refreshes: the middle of the second is 15 ms after the picture before is shown; the
+        // present is made 7 ms after the copy has run.
+        assert_eq!(staged_delay(2, 100), Duration::from_millis(7));
+        assert_eq!(staged_delay(3, 100), Duration::from_millis(17));
+        // One refresh at 100 Hz: half a refresh is under the lead, so at once.
+        assert_eq!(staged_delay(1, 100), Duration::ZERO);
+        // 50 Hz, one refresh: 10 ms to the middle, less the lead.
+        assert_eq!(staged_delay(1, 50), Duration::from_millis(2));
+        // A refresh rate not known: at once.
+        assert_eq!(staged_delay(2, 0), Duration::ZERO);
+        // Never negative at a very fast screen.
+        assert_eq!(staged_delay(2, 2000), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_refreshes_wanted_leave_the_screen_faster_than_the_title() {
+        let ms = |n: f64| Duration::from_secs_f64(n / 1000.0);
+        // 26 frames a second with 2x at 100 Hz: two refreshes (20 ms and 10 at least: 30 of 38.5 ms).
+        assert_eq!(within_for(ms(38.5), 1, 100), Some(2));
+        // Up to 32 a second; at 33 the 30 ms no longer fit with a tenth of a refresh to spare.
+        assert_eq!(within_for(ms(33.3), 1, 100), Some(2));
+        assert_eq!(within_for(ms(31.25), 1, 100), Some(2));
+        assert_eq!(within_for(ms(30.3), 1, 100), Some(1));
+        // 20 a second: three refreshes would take 50 ms of 50; two.
+        assert_eq!(within_for(ms(50.0), 1, 100), Some(2));
+        assert_eq!(within_for(ms(60.0), 1, 100), Some(3));
+        // A loading screen's long frames want four, the most.
+        assert_eq!(within_for(ms(87.3), 1, 100), Some(4));
+        assert_eq!(within_for(ms(400.0), 1, 100), Some(4));
+        // At 60 Hz the same title's pictures stay one refresh (two would take 50 ms).
+        assert_eq!(within_for(ms(38.5), 1, 60), Some(1));
+        // 3x at 100 Hz, 26 a second: two pictures at one refresh and the title's own.
+        assert_eq!(within_for(ms(38.5), 2, 100), Some(1));
+        // Never under one, and nothing where the refresh is not known.
+        assert_eq!(within_for(ms(5.0), 1, 100), Some(1));
+        assert_eq!(within_for(ms(38.5), 1, 0), None);
+    }
+
+    #[test]
+    fn held_to_the_screens_pace_the_title_would_want_one_refresh_fewer() {
+        // What the screen can show at `within` refreshes, as the time between the title's frames: fewer wanted.
+        for (within, each) in [(2u32, 1u32), (3, 1), (4, 1), (2, 2), (3, 3)] {
+            let takes = within * each + (within - 1).max(1);
+            let frame = Duration::from_secs(1) * takes / 100;
+            assert!(within_for(frame, each, 100).unwrap() < within, "{within} refreshes with {each} generated");
+        }
+    }
+
+    #[test]
+    fn the_time_between_frames_moves_an_eighth_of_the_way() {
+        let ms = |n: u64| Duration::from_millis(n);
+        // None kept: the step itself.
+        assert_eq!(frame_mean(0, ms(38)), 38_000);
+        assert_eq!(frame_mean(40_000, ms(32)), 39_000);
+        assert_eq!(frame_mean(32_000, ms(40)), 33_000);
+        assert_eq!(frame_mean(38_000, ms(38)), 38_000);
+        // Four short frames of a 26 a second title do not reach what one refresh fewer takes (30.3 ms).
+        let after = (0..4).fold(38_500, |mean, _| frame_mean(mean, ms(30)));
+        assert!(after > 33_000, "{after}");
+        // A loading screen's frames are left behind within a second of play.
+        let after = (0..26).fold(160_000, |mean, _| frame_mean(mean, ms(38)));
+        assert!(after < 50_000, "{after}");
+    }
+
+    #[test]
+    fn fewer_refreshes_are_taken_after_eight_frames_and_more_only_after_two_seconds() {
+        assert_eq!(within_next(2, 2, 0), (2, 0));
+        assert_eq!(within_next(2, 2, 17), (2, 0));
+        // Down after 8 frames in a row.
+        assert_eq!(within_next(4, 2, 0), (4, 1));
+        assert_eq!(within_next(4, 2, 6), (4, 7));
+        assert_eq!(within_next(4, 2, 7), (2, 0));
+        // Up after 60.
+        assert_eq!(within_next(2, 4, 0), (2, 1));
+        assert_eq!(within_next(2, 4, 58), (2, 59));
+        assert_eq!(within_next(2, 4, 59), (4, 0));
+    }
+
+    #[test]
+    fn a_picture_waits_for_the_copy_of_the_one_before_and_then_goes() {
+        assert_eq!(pace_even(0, 1, 0, false), Pace::Wait(POLL));
+        assert_eq!(pace_even(1, 1, 0, false), Pace::Wait(POLL));
+        assert_eq!(pace_even(0, 1, 0, true), Pace::Show(0));
+        assert_eq!(pace_even(1, 1, 0, true), Pace::Show(1));
+        // One more frame waiting is made up by the interval across, not by letting pictures go.
+        assert_eq!(pace_even(0, 1, 1, true), Pace::Show(0));
+        assert_eq!(pace_even(1, 1, 1, true), Pace::Show(1));
+    }
+
+    #[test]
+    fn with_two_more_frames_waiting_the_generated_pictures_left_are_let_go() {
+        // 2x: only the title's picture is left after the first.
+        assert_eq!(pace_even(1, 1, 2, true), Pace::Show(1));
+        // 3x: the second generated picture is let go, never the first nor the title's.
+        assert_eq!(pace_even(0, 2, 2, true), Pace::Show(0));
+        assert_eq!(pace_even(1, 2, 2, true), Pace::CatchUp(1));
+        assert_eq!(pace_even(2, 2, 2, true), Pace::Show(2));
+        // Not before the copy sent has run.
+        assert_eq!(pace_even(1, 2, 2, false), Pace::Wait(POLL));
     }
 }
 
@@ -1555,6 +1923,8 @@ struct Presenting {
     /// The time between the title's last two presents.
     step: Duration,
     failures: u32,
+    /// Even pacing: the picture in the swap chain's buffer, to present.
+    staged: Option<Staged>,
 }
 
 /// A list of ours that shows a picture from the present queue, and the
@@ -1656,6 +2026,7 @@ impl Presenting {
             anew: true,
             step: Duration::from_micros(33_333),
             failures: 0,
+            staged: None,
         })
     }
 
@@ -1767,6 +2138,7 @@ impl Presenting {
         set: usize,
         made_by: u64,
         shown: Shown,
+        send: Sent,
     ) -> Option<(ID3D12Fence, u64)> {
         let source = match shown {
             Shown::Kept => &pictures.kept,
@@ -1819,7 +2191,7 @@ impl Presenting {
             }
         };
         let done = if self.own_queue {
-            self.show_from_present_queue(host, made_by, |list| record(list, &mut panel)).map(|value| {
+            self.show_from_present_queue(host, made_by, send, |list| record(list, &mut panel)).map(|value| {
                 self.released[set] = value;
                 (self.line.clone(), value)
             })
@@ -1839,12 +2211,13 @@ impl Presenting {
     /// Records with `record` into a show list of ours whose last run has
     /// finished (a new one if none has), and sends it to the present queue,
     /// where it waits on the card until our fence has `made_by`, with the
-    /// present behind it: the present line's value behind both; none if
-    /// nothing was sent.
+    /// present behind it, or without one ([`Sent`]): the present line's
+    /// value behind what was sent; none if nothing was.
     fn show_from_present_queue(
         &mut self,
         host: &Host,
         made_by: u64,
+        send: Sent,
         record: impl FnOnce(&ID3D12GraphicsCommandList),
     ) -> Option<u64> {
         // SAFETY: the present line's fence.
@@ -1877,15 +2250,42 @@ impl Presenting {
             tracing::warn!(error = %e, "frame generation: a list to show from the present queue was not recorded");
             return None;
         }
-        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let called = Instant::now();
-        let (presented, value) = host.show_on_present_queue(&own.list, (&self.fence, made_by), &self.swap_chain);
-        note_present(called.elapsed());
-        crate::host::presented(presented);
-        PRESENTED.fetch_add(1, Relaxed);
+        let value = match send {
+            Sent::Present(interval) => {
+                let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+                let called = Instant::now();
+                let (presented, value) =
+                    host.show_on_present_queue(&own.list, (&self.fence, made_by), &self.swap_chain, interval);
+                note_present(called.elapsed());
+                crate::host::presented(presented);
+                PRESENTED.fetch_add(1, Relaxed);
+                value
+            }
+            Sent::Copy => host.copy_on_present_queue(&own.list, (&self.fence, made_by)),
+        };
         own.shown = value;
         self.shown = value;
         Some(value)
+    }
+
+    /// The picture copied into the swap chain's buffer and not presented
+    /// yet ([`Staged`]) is presented, if there is one.
+    fn present_staged(&mut self, host: &Host) {
+        let Some(staged) = self.staged.take() else { return };
+        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        let called = Instant::now();
+        let (presented, value) = host.present_on_present_queue(&self.swap_chain, staged.interval);
+        note_present(called.elapsed());
+        crate::host::presented(presented);
+        PRESENTED.fetch_add(1, Relaxed);
+        self.shown = value;
+        self.last_shown = Some(Instant::now());
+    }
+
+    /// Even pacing ([`Even`]), which is for pictures shown from the present
+    /// queue.
+    fn even(&self) -> Option<Even> {
+        if self.own_queue { even() } else { None }
     }
 
     fn present(&self) {
@@ -1900,13 +2300,16 @@ impl Presenting {
     /// The frame being shown is let go of: the title's picture is shown now
     /// if it was not yet (late), and the generated ones left are not.
     fn finish_current(&mut self, host: &Host) {
+        // (What waits in the buffer goes first: the pictures stay in order.)
+        self.present_staged(host);
         let Some(Current { frame, next, .. }) = self.current.take() else { return };
         if next > frame.each {
             return;
         }
         DROPPED.fetch_add(u64::from(frame.each.saturating_sub(next)), Relaxed);
         LATE.fetch_add(1, Relaxed);
-        self.show(host, &frame.pictures, frame.set, frame.made_by, Shown::Kept);
+        let interval = self.even().map(|even| even.interval(true));
+        self.show(host, &frame.pictures, frame.set, frame.made_by, Shown::Kept, Sent::Present(interval));
         self.last_shown = Some(Instant::now());
     }
 
@@ -1984,6 +2387,26 @@ impl Presenting {
     /// [`Self::pace_once`] for the frames.
     fn pace_frame(&mut self, host: &Host) -> Option<Duration> {
         self.land();
+        // Even pacing: the picture copied into the buffer is presented once
+        // its copy has run (the picture before it is on the screen by then).
+        if let Some(staged) = &mut self.staged {
+            let ran = match staged.ran {
+                Some(ran) => ran,
+                None => {
+                    // SAFETY: the present line's fence.
+                    if unsafe { self.line.GetCompletedValue() } < staged.copied {
+                        return Some(POLL);
+                    }
+                    *staged.ran.insert(Instant::now())
+                }
+            };
+            if let Some(left) = (ran + staged.delay).checked_duration_since(Instant::now())
+                && !left.is_zero()
+            {
+                return Some(left);
+            }
+            self.present_staged(host);
+        }
         if self.current.is_none() {
             let frame = self.frames.pop_front()?;
             self.current = Some(Current::of(frame));
@@ -2014,8 +2437,13 @@ impl Presenting {
         // Held by the swap chain ([`held_from`]): each picture goes at once,
         // in order; the screen spaces them.
         let holding = held_interval().is_some();
+        let even = if self.own_queue { even() } else { None };
         let decision = if holding {
             Pace::Show(current.next)
+        } else if even.is_some() {
+            // SAFETY: the present line's fence.
+            let sent_done = unsafe { self.line.GetCompletedValue() } >= self.shown;
+            pace_even(current.next, each, self.frames.len(), sent_done)
         } else {
             pace(current.next, each, current.base, self.last_shown, step, self.lead, behind, now)
         };
@@ -2029,9 +2457,20 @@ impl Presenting {
                 let (pictures, set, made_by) = (current.frame.pictures.clone(), current.frame.set, current.frame.made_by);
                 let shown = if k < each { Shown::Generated(k as usize) } else { Shown::Kept };
                 let _zone = larp_tracy::zone!("frame generation: show a picture");
-                let first = self.show(host, &pictures, set, made_by, shown);
+                // Even pacing: a frame's first picture is presented with its
+                // copy (it shows when it is made); the others are copied now
+                // and presented when the copy has run.
+                let (send, staged) = match even.map(|even| (even.interval(k >= each), even.within)) {
+                    None => (Sent::Present(None), None),
+                    Some((interval, _)) if k == 0 => (Sent::Present(Some(interval)), None),
+                    Some(staged) => (Sent::Copy, Some(staged)),
+                };
+                let first = self.show(host, &pictures, set, made_by, shown, send);
+                if let (Some((interval, within)), Some((_, copied))) = (staged, &first) {
+                    self.staged = Some(Staged { copied: *copied, interval, ran: None, delay: staged_delay_now(within) });
+                }
                 self.last_shown = Some(Instant::now());
-                if k > 0 && self.probe.is_none() && !holding {
+                if k > 0 && self.probe.is_none() && !holding && even.is_none() {
                     // Its picture was made: from now to the window is the
                     // copy and the present.
                     self.probe = first.clone().map(|(fence, value)| (now, fence, value));
@@ -2873,6 +3312,17 @@ pub(crate) fn present(
         // not double the next frame's steps.
         let step = clamp_step(p.step);
         p.interval = (p.interval + step) / 2;
+        // Even pacing: the refreshes a picture stays follow the title's rate,
+        // once a frame.
+        let mean = frame_mean(EVEN_FRAME_US.load(Relaxed), step);
+        EVEN_FRAME_US.store(mean, Relaxed);
+        if EVEN_ASKED.load(Relaxed)
+            && let Some(wanted) = within_for(Duration::from_micros(u64::from(mean)), each, REFRESH_HZ.load(Relaxed))
+        {
+            let (within, streak) = within_next(EVEN_WITHIN.load(Relaxed), wanted, EVEN_STREAK.load(Relaxed));
+            EVEN_WITHIN.store(within, Relaxed);
+            EVEN_STREAK.store(streak, Relaxed);
+        }
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is. From the present
@@ -3218,17 +3668,24 @@ fn log_pacing(card_interval: Duration, lead: Duration) {
     ];
     let now = Instant::now();
     let mut last = held(&LAST);
+    if last.is_none() {
+        REFRESH_HZ.store(crate::hwinfo::refresh_hz(), Relaxed);
+    }
     if let Some((at, before)) = *last {
         let seconds = now.duration_since(at).as_secs_f64();
         if seconds < 10.0 {
             return;
         }
+        REFRESH_HZ.store(crate::hwinfo::refresh_hz(), Relaxed);
         let d: Vec<u64> = counts.iter().zip(before).map(|(now, before)| now.saturating_sub(before)).collect();
         let ms = |us: u64| format!("{:.1}", us as f64 / 1000.0);
         let braked = BRAKED.swap(0, Relaxed);
         let braked_us = BRAKED_US.swap(0, Relaxed);
         tracing::info!(
             held = held_interval().unwrap_or(0),
+            even = even().map_or(0, |even| even.within * 10 + even.across),
+            refresh_hz = REFRESH_HZ.load(Relaxed),
+            staged_delay_ms = %ms(even().map_or(0, |even| staged_delay_now(even.within).as_micros() as u64)),
             presents_over_2ms = PRESENT_SLOW.swap(0, Relaxed),
             present_longest_ms = %ms(PRESENT_LONGEST_US.swap(0, Relaxed)),
             braked,
@@ -3279,6 +3736,8 @@ pub(crate) fn before_resize() {
     let Some(p) = presenting.as_mut() else { return };
     let left = p.current.take().map_or(0, |c| (c.frame.each + 1).saturating_sub(c.next))
         + p.frames.drain(..).map(|f| f.each + 1).sum::<u32>();
+    // (A picture copied into a buffer and not presented goes with them.)
+    let left = left + u32::from(p.staged.take().is_some());
     DROPPED.fetch_add(u64::from(left), Relaxed);
     p.last_made = None;
     p.anew = true;

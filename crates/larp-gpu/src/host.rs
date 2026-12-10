@@ -16097,12 +16097,20 @@ impl Host {
     /// current buffer) to the present queue behind `after` (a fence and the
     /// value the list's inputs are ready at), presents, and signals the
     /// present line's fence behind it: the present's result and that value.
+    /// With `interval`, the present is at that sync interval without
+    /// tearing (frame generation's even pacing); without, as every present
+    /// ([`present_interval`]).
     pub(crate) fn show_on_present_queue(
         &self,
         list: &ID3D12GraphicsCommandList,
         after: (&ID3D12Fence, u64),
         swap_chain: &IDXGISwapChain3,
+        interval: Option<u32>,
     ) -> (windows::core::HRESULT, u64) {
+        let (interval, flags) = match interval {
+            Some(n) if n > 0 => (n, DXGI_PRESENT(0)),
+            _ => (present_interval(), present_flags()),
+        };
         let mut line = self.present_line.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: our queue, a closed list, the caller's fence and our swap
         // chain, made on this queue.
@@ -16111,7 +16119,40 @@ impl Host {
             if let Ok(list) = list.cast::<ID3D12CommandList>() {
                 self.present_queue.ExecuteCommandLists(&[Some(list)]);
             }
-            let presented = swap_chain.Present(present_interval(), present_flags());
+            let presented = swap_chain.Present(interval, flags);
+            line.value += 1;
+            let _ = self.present_queue.Signal(&line.fence, line.value);
+            (presented, line.value)
+        }
+    }
+
+    /// The first half of [`Self::show_on_present_queue`] alone: `list` goes
+    /// to the present queue behind `after`, and the present line's fence is
+    /// signalled behind it (that value); nothing is presented
+    /// ([`Self::present_on_present_queue`] does, later).
+    pub(crate) fn copy_on_present_queue(&self, list: &ID3D12GraphicsCommandList, after: (&ID3D12Fence, u64)) -> u64 {
+        let mut line = self.present_line.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: our queue, a closed list and the caller's fence.
+        unsafe {
+            let _ = self.present_queue.Wait(after.0, after.1);
+            if let Ok(list) = list.cast::<ID3D12CommandList>() {
+                self.present_queue.ExecuteCommandLists(&[Some(list)]);
+            }
+            line.value += 1;
+            let _ = self.present_queue.Signal(&line.fence, line.value);
+            line.value
+        }
+    }
+
+    /// Presents what [`Self::copy_on_present_queue`] put in the swap chain's
+    /// current buffer, at sync interval `interval` without tearing, and
+    /// signals the present line's fence behind it: the present's result and
+    /// that value.
+    pub(crate) fn present_on_present_queue(&self, swap_chain: &IDXGISwapChain3, interval: u32) -> (windows::core::HRESULT, u64) {
+        let mut line = self.present_line.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: our swap chain, made on this queue, and our fence.
+        unsafe {
+            let presented = swap_chain.Present(interval.max(1), DXGI_PRESENT(0));
             line.value += 1;
             let _ = self.present_queue.Signal(&line.fence, line.value);
             (presented, line.value)

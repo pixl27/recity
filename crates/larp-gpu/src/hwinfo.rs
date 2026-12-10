@@ -203,6 +203,18 @@ fn mode() -> Option<(u32, u32, u32)> {
     (mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0).then_some((mode.dmPelsWidth, mode.dmPelsHeight, hz))
 }
 
+/// The primary display's refresh rate now, in Hz (0 when not known): one
+/// call to the system, cheap enough for every few seconds.
+#[cfg(windows)]
+pub(crate) fn refresh_hz() -> u32 {
+    mode().map_or(0, |(_, _, hz)| hz)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn refresh_hz() -> u32 {
+    0
+}
+
 /// This PC. Cheap enough for a start (one DXGI factory), and never fails:
 /// what cannot be read is left at "not known".
 #[cfg(windows)]

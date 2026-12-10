@@ -336,7 +336,7 @@
         "setting.frame_generation.label": "Génération d'images",
         "setting.frame_generator.about": "Générateur d'images intermédiaires : NVIDIA DLSS ou AMD FSR. Compatible avec les deux upscalers.",
         "setting.frame_generator.label": "Générateur d'images",
-        "setting.frame_pacing.about": "Sur un écran à fréquence fixe : désactivé envoie chaque image dès qu'elle est prête (les rafraîchissements en font des durées inégales) ; 1 à 4 tient chaque image autant de rafraîchissements et le jeu attend l'écran : mouvement régulier, images affichées un peu plus tard, jeu limité à fréquence / (rafraîchissements x images) images par seconde (2 à 100 Hz en 2x : 20 ms chacune, 25 i/s).",
+        "setting.frame_pacing.about": "Sur un écran à fréquence fixe : désactivé envoie chaque image dès qu'elle est prête (les rafraîchissements en font des durées inégales) ; auto fait tenir chaque image générée par l'écran un nombre entier de rafraîchissements, choisi d'après le rythme du jeu, et le jeu tourne librement : mouvement plus régulier, rien n'est affiché plus tard, aucune image perdue ; 1 à 4 tient chaque image autant de rafraîchissements et le jeu attend l'écran : mouvement le plus régulier, images affichées un peu plus tard, jeu limité à fréquence / (rafraîchissements x images) images par seconde (2 à 100 Hz en 2x : 20 ms chacune, 25 i/s).",
         "setting.frame_pacing.label": "Images générées tenues (rafraîchissements)",
         "setting.frame_rate.about": "Images par seconde visées : définit l'intervalle d'image et le pas minimal de l'horloge du jeu.",
         "setting.frame_rate.label": "Limite d'IPS",

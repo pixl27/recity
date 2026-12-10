@@ -334,7 +334,7 @@
         "setting.frame_generation.label": "Generación de fotogramas",
         "setting.frame_generator.about": "Elige DLSS de NVIDIA, FSR de AMD, MVFG de LARP (hasta 6× en cualquier GPU) o DittoSR (con frame_gen=1 en su archivo .ini). Puedes combinar cualquier generador con cualquier escalador compatible.",
         "setting.frame_generator.label": "Generador de fotogramas",
-        "setting.frame_pacing.about": "En una pantalla de frecuencia fija: desactivado envía cada imagen al estar lista (los refrescos la convierten en duraciones desiguales); de 1 a 4 retiene cada imagen ese número de refrescos y el juego espera a la pantalla: movimiento regular, imágenes algo más tardías, el juego como mucho a frecuencia / (refrescos x imágenes) FPS (2 a 100 Hz con 2x: 20 ms cada una, 25 FPS).",
+        "setting.frame_pacing.about": "En una pantalla de frecuencia fija: desactivado envía cada imagen al estar lista (los refrescos la convierten en duraciones desiguales); auto hace que la pantalla retenga cada imagen generada un número entero de refrescos, elegido según el ritmo del juego, y el juego corre libre: movimiento más regular, nada se muestra más tarde, ninguna imagen perdida; de 1 a 4 retiene cada imagen ese número de refrescos y el juego espera a la pantalla: el movimiento más regular, imágenes algo más tardías, el juego como mucho a frecuencia / (refrescos x imágenes) FPS (2 a 100 Hz con 2x: 20 ms cada una, 25 FPS).",
         "setting.frame_pacing.label": "Imágenes generadas retenidas (refrescos)",
         "setting.frame_rate.about": "Fotogramas por segundo que busca el juego: el intervalo que pide y el paso mínimo de su reloj.",
         "setting.frame_rate.label": "Límite de fotogramas",
