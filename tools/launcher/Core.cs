@@ -153,6 +153,69 @@ public sealed class Ini
 }
 
 /// <summary>
+/// The file of larp's own menu, menu_style.ini beside the settings file: plain `key = value` lines without
+/// sections, the last line of a key counting. `larp run` takes the start options from it (controls,
+/// prompts) where no variable names them. A key at its default is taken out, as larp's menu does.
+/// </summary>
+public sealed class MenuFile
+{
+    readonly string path;
+    readonly List<string> lines;
+    readonly string newline;
+    bool changed;
+
+    MenuFile(string path, string text)
+    {
+        this.path = path;
+        newline = text.Contains("\r\n") ? "\r\n" : "\n";
+        lines = text.Replace("\r\n", "\n").Split('\n').ToList();
+        if (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
+    }
+
+    public static string Beside(string settingsFile) => Path.Combine(Path.GetDirectoryName(settingsFile) ?? "", "menu_style.ini");
+
+    public static MenuFile Open(string path) => new(path, File.Exists(path) ? File.ReadAllText(path) : "");
+
+    static (string key, string value)? Entry(string line)
+    {
+        var eq = line.IndexOf('=');
+        if (eq < 0) return null;
+        var key = line[..eq].Trim();
+        var value = line[(eq + 1)..].Trim();
+        return key.Length == 0 || value.Length == 0 ? null : (key, value);
+    }
+
+    /// <summary>The value of `key`, or null where the file has none.</summary>
+    public string? Get(string key)
+    {
+        for (int i = lines.Count - 1; i >= 0; i--)
+            if (Entry(lines[i]) is { } e && e.key == key) return e.value;
+        return null;
+    }
+
+    /// <summary>`key = value` as the one line of that key; null takes the key out.</summary>
+    public void Set(string key, string? value)
+    {
+        if (Get(key) == value) return;
+        lines.RemoveAll(l => Entry(l) is { } e && e.key == key);
+        if (value is not null) lines.Add($"{key} = {value}");
+        changed = true;
+    }
+
+    /// <summary>Written only when a value changed: a start that changes nothing makes no file.</summary>
+    public void Save()
+    {
+        if (!changed) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var text = lines.Count == 0 ? "" : string.Join(newline, lines) + newline;
+        var tmp = path + ".new";
+        File.WriteAllText(tmp, text, new UTF8Encoding(false));
+        File.Move(tmp, path, true);
+        changed = false;
+    }
+}
+
+/// <summary>
 /// The launcher's choices, as larp's settings file names them: read with larp's own defaults (and 1080p for
 /// the title's 4K), written back as `key = value` lines. The Play button and `--start` both go through it.
 /// </summary>
@@ -161,9 +224,40 @@ public sealed class Choices
     public string Fps = "default", Fg = "off", Reflex = "on", Res = "1920x1080", Upscaler = "dlss", Mode = "performance";
     public bool Vsync;
 
-    public static Choices Read(Ini ini)
+    /// <summary>
+    /// The other options the launcher shows, by larp's key: kept as the files have them (`default` for a
+    /// settings key the file leaves alone, `auto` for a start option of the menu's file) and written only
+    /// once changed here. So a start changes none of them, a key the file does not have stays out of it, and
+    /// a value larp's own menu set that the launcher does not offer (frame_pacing = 3) is kept.
+    /// </summary>
+    public static readonly string[] MoreKeys = { "frame_pacing", "upscaler_sharpening", "texture_detail", "vignette", "first_person", "weather_fix" };
+    public static readonly string[] MenuKeys = { "controls", "prompts" };
+    readonly Dictionary<string, string> more = new();
+    readonly HashSet<string> moreChanged = new();
+    /// <summary>The frames generated to each of the title's that the file asks for (2x to 6x), kept when it is more than one.</summary>
+    string times = "2x";
+
+    public string More(string key) => more.TryGetValue(key, out var v) ? v : MenuKeys.Contains(key) ? "auto" : "default";
+
+    public void SetMore(string key, string value)
+    {
+        more[key] = value;
+        moreChanged.Add(key);
+    }
+
+    public static Choices Read(Ini ini, MenuFile menu)
     {
         string V(string key, string fallback) { var v = ini.Get(key); return v == "default" ? fallback : v; }
+        var c = Core(ini, V);
+        foreach (var key in MoreKeys) c.more[key] = ini.Get(key);
+        foreach (var key in MenuKeys) c.more[key] = menu.Get(key) ?? "auto";
+        var asked = ini.Get("frame_generation");
+        if (asked is "3x" or "4x" or "5x" or "6x") c.times = asked;
+        return c;
+    }
+
+    static Choices Core(Ini ini, Func<string, string, string> V)
+    {
         return new Choices
         {
             // 40 and 60 break the picture (blocky shadows, golden hair; run f40 of 06/12): back to 30.
@@ -182,7 +276,7 @@ public sealed class Choices
     {
         var ini = Ini.Open(settingsFile);
         ini.Set("frame_rate", Fps);
-        ini.Set("frame_generation", Fg == "off" || Upscaler == "off" ? "off" : "2x");
+        ini.Set("frame_generation", Fg == "off" || Upscaler == "off" ? "off" : times);
         if (Fg != "off") ini.Set("frame_generator", Fg);
         ini.Set("vsync", Vsync ? "on" : "off");
         // The full screen switch of earlier builds: larp names it display_mode now, given at the start
@@ -192,8 +286,13 @@ public sealed class Choices
         ini.Set("resolution", Res);
         ini.Set("upscaler", Upscaler);
         ini.Set("upscaler_mode", Mode);
+        foreach (var key in MoreKeys.Where(moreChanged.Contains)) ini.Set(key, more[key]);
         ini.Save();
-        Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}, vsync {Vsync}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}");
+        var menu = MenuFile.Open(MenuFile.Beside(settingsFile));
+        foreach (var key in MenuKeys.Where(moreChanged.Contains)) menu.Set(key, more[key] == "auto" ? null : more[key]);
+        menu.Save();
+        var others = string.Join(", ", MoreKeys.Concat(MenuKeys).Where(moreChanged.Contains).Select(k => $"{k} {more[k]}"));
+        Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}, vsync {Vsync}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}{(others.Length > 0 ? "; changed here: " + others : "")}");
     }
 }
 

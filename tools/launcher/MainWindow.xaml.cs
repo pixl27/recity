@@ -24,6 +24,12 @@ public partial class MainWindow : Window
     // The choices, as larp's settings file names them.
     Choices c = new();
     readonly List<RadioButton> fgButtons = new();
+    readonly List<RadioButton> pacingButtons = new();
+    // What sets each row back to its value, after the files were read again; no choice is made meanwhile.
+    readonly List<Action> syncs = new();
+    bool syncing;
+    // The settings files' time when last read or written here: changed since, they are read again.
+    DateTime stamp;
     // Whether dlssg_for_sm86 is beside larp.exe (DlssFg), read once when the window opens.
     bool dlssFg;
     const string DlssFgTip = "DLSS Frame Generation sur la RTX 3060 Ti par dlssg_for_sm86 (proxy winmm.dll à côté de larp.exe)";
@@ -46,14 +52,55 @@ public partial class MainWindow : Window
         dlssFg = DlssFg.Ready(config.LarpDir);
         Build();
         Loaded += (_, _) => { Animate(); Refresh(); ReadHeap(); };
+        // Changed outside (larp's own menu, the notepad of the settings.ini button): shown as the files stand.
+        Activated += (_, _) => { if (Stamp() != stamp && Game.Running().Length == 0) Reload(); };
         tick.Tick += (_, _) => Refresh();
         tick.Start();
         Closed += (_, _) => { pads?.Dispose(); config.Save(); };
     }
 
-    void Read() => c = Choices.Read(ini);
+    void Read()
+    {
+        c = Choices.Read(ini, MenuFile.Open(MenuFile.Beside(config.SettingsFile)));
+        stamp = Stamp();
+    }
 
-    void Write() => c.Write(config.SettingsFile);
+    void Write()
+    {
+        c.Write(config.SettingsFile);
+        stamp = Stamp();
+    }
+
+    /// <summary>A choice made in the window: kept at once, so it holds without a start.</summary>
+    void Keep()
+    {
+        try { Write(); }
+        catch (Exception e) { Log.Line($"settings not written: {e.Message}"); }
+    }
+
+    DateTime Stamp()
+    {
+        DateTime At(string file) { try { return File.Exists(file) ? File.GetLastWriteTimeUtc(file) : DateTime.MinValue; } catch { return DateTime.MinValue; } }
+        var a = At(config.SettingsFile);
+        var b = At(MenuFile.Beside(config.SettingsFile));
+        return a > b ? a : b;
+    }
+
+    /// <summary>The files read again and every row set to what they say.</summary>
+    void Reload()
+    {
+        try
+        {
+            ini = Ini.Open(config.SettingsFile);
+            Read();
+        }
+        catch (Exception e) { Log.Line($"settings not read again: {e.Message}"); return; }
+        syncing = true;
+        try { foreach (var s in syncs) s(); }
+        finally { syncing = false; }
+        FgEnabled();
+        Summary();
+    }
 
     // ---- building the rows ----
 
@@ -82,78 +129,120 @@ public partial class MainWindow : Window
     static int groups;
 
     /// <summary>A segmented row: (value, text, enabled, tooltip) choices, one chosen.</summary>
-    StackPanel Seg(string current, Action<string> chosen, List<RadioButton>? keep, params (string value, string text, bool on, string tip)[] choices)
+    StackPanel Seg(Func<string> current, Action<string> chosen, List<RadioButton>? keep, params (string value, string text, bool on, string tip)[] choices)
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal };
         var group = "g" + groups++;
+        var mine = new List<RadioButton>();
+        var now = current();
         foreach (var c in choices)
         {
             var b = new RadioButton { Content = c.text, GroupName = group, Style = (Style)Application.Current.Resources["Seg"], IsEnabled = c.on, Tag = c.value };
             if (c.tip.Length > 0) { b.ToolTip = c.tip; ToolTipService.SetShowOnDisabled(b, true); }
-            b.IsChecked = c.value == current;
+            b.IsChecked = c.value == now;
             var v = c.value;
-            b.Checked += (_, _) => { chosen(v); Summary(); };
+            b.Checked += (_, _) => { if (syncing) return; chosen(v); Summary(); };
             panel.Children.Add(b);
             keep?.Add(b);
+            mine.Add(b);
         }
+        syncs.Add(() => { var v = current(); foreach (var b in mine) b.IsChecked = (string)b.Tag == v; });
         return panel;
     }
 
-    CheckBox Switch(bool on, Action<bool> changed)
+    CheckBox Switch(Func<bool> current, Action<bool> changed)
     {
-        var s = new CheckBox { IsChecked = on, Style = (Style)Application.Current.Resources["Switch"] };
-        s.Checked += (_, _) => { changed(true); Summary(); };
-        s.Unchecked += (_, _) => { changed(false); Summary(); };
+        var s = new CheckBox { IsChecked = current(), Style = (Style)Application.Current.Resources["Switch"] };
+        s.Checked += (_, _) => { if (syncing) return; changed(true); Summary(); };
+        s.Unchecked += (_, _) => { if (syncing) return; changed(false); Summary(); };
+        syncs.Add(() => s.IsChecked = current());
         return s;
     }
+
+    /// <summary>A row of the settings file the launcher only passes on (Choices.More): one of its values chosen.</summary>
+    StackPanel More(string key, List<RadioButton>? keep, params (string value, string text, bool on, string tip)[] choices) =>
+        Seg(() => c.More(key), v => { c.SetMore(key, v); Keep(); }, keep, choices);
+
+    /// <summary>The same for a switch: `on` where the file says `shown`, and `set(on)` the value written.</summary>
+    CheckBox MoreSwitch(string key, Func<string, bool> shown, Func<bool, string> set) =>
+        Switch(() => shown(c.More(key)), v => { c.SetMore(key, set(v)); Keep(); });
 
     void Build()
     {
         Row(RowFps, "Limite d'images", "Ce que le jeu vise. 30 se tient ici (mesuré). À 40, le jeu tombe à 23 fps et casse le rendu.",
-            Seg(c.Fps, v => c.Fps = v, null, ("30", "30", true, ""),
+            Seg(() => c.Fps, v => { c.Fps = v; Keep(); }, null, ("30", "30", true, ""),
                 ("40", "40", false, "Mesuré le 06/12 : 23 fps au lieu de 30, ombres en blocs et cheveux de Lucia dorés"),
                 ("60", "60", false, "Même mode que 40 : désactivé"),
                 ("default", "Jeu", true, "La valeur du jeu")));
         Row(RowFg, "Génération d'images", "Une image créée entre deux du jeu : 30 → 60 affichées.",
-            Seg(c.Fg, v => c.Fg = v, fgButtons,
+            Seg(() => c.Fg, v => { c.Fg = v; FgEnabled(); Keep(); }, fgButtons,
                 ("off", "Off", true, ""),
                 ("fsr", "FSR 2x", true, "AMD FSR frame generation : marche sur la RTX 3060 Ti (mesuré : 60 images/s pour 30 du jeu)"),
                 ("dlss", "DLSS 2x", dlssFg, dlssFg ? DlssFgTip
                     : "DLSS Frame Generation sur RTX 30 : il faut dlssg_for_sm86 à côté de larp.exe (install-jeu.ps1 le pose) ; manque "
                       + string.Join(", ", DlssFg.Missing(config.LarpDir)))));
+        // The held choices (1 to 4) are larp's menu's: shown here only when the file has one.
+        var held = c.More("frame_pacing") is "1" or "2" or "3" or "4" ? c.More("frame_pacing") : "";
+        var pacing = new List<(string, string, bool, string)>
+        {
+            ("off", "Off", true, "Chaque image part dès qu'elle est prête : à l'écran, des écarts de 10, 20 ou 30 ms"),
+            ("auto", "Auto", true, "L'écran tient chaque image générée, l'image du jeu tombe juste après ; le jeu n'est pas freiné (jusqu'à 0,5 fps de moins non exclu, dans le bruit des mesures). Mesuré en DLSS 2x, pas en FSR."),
+        };
+        if (held.Length > 0)
+            pacing.Add((held, $"Tenu {held}", true, $"Choisi dans le menu F10 : chaque image tenue {held} rafraîchissement(s), le jeu attend l'écran (25 fps au plus à 100 Hz en 2x avec 2)"));
+        Row(RowPacing, "Cadence des images générées", "Auto : des images plus régulières sans freiner le jeu. Mesuré ici (DLSS 2x, 100 Hz) : 82 à 88 % des images à 20 ms d'écart, contre 65 à 68 %.",
+            More("frame_pacing", pacingButtons, pacing.ToArray()));
         Row(RowVsync, "VSync", "Ton écran est en 100 Hz : avec VSync, 30 fps deviennent 25 (mesuré). Coupé, l'image peut déchirer.",
-            Switch(c.Vsync, v => c.Vsync = v));
+            Switch(() => c.Vsync, v => { c.Vsync = v; Keep(); }));
         Row(RowReflex, "NVIDIA Reflex", "Moins de latence à la manette. Boost garde la carte à fond.",
-            Seg(c.Reflex, v => c.Reflex = v, null, ("off", "Off", true, ""), ("on", "On", true, ""), ("boost", "Boost", true, "")));
+            Seg(() => c.Reflex, v => { c.Reflex = v; Keep(); }, null, ("off", "Off", true, ""), ("on", "On", true, ""), ("boost", "Boost", true, "")));
 
         Row(RowFullscreen, "Plein écran", "La fenêtre couvre l'écran, sans bord, dès le démarrage. Alt+Entrée bascule en jeu.",
-            Switch(config.Fullscreen, v => { config.Fullscreen = v; config.Save(); }));
+            Switch(() => config.Fullscreen, v => { config.Fullscreen = v; config.Save(); }));
         Row(RowHeap, "Tas de shaders NVIDIA", "Le pilote garde le code des pipelines dans 512 Mio par défaut : le jeu en demande plus, et la carte décroche après le chargement. Windows demande l'accord d'un administrateur.",
-            Seg("", v => SetHeap(int.Parse(v)), heapButtons,
+            Seg(() => NvHeap.Last.Known ? NvHeap.Last.Mb.ToString() : "", v => SetHeap(int.Parse(v)), heapButtons,
                 ("0", "Pilote", false, "Le défaut du pilote : 512 Mio"),
                 ("1024", "1024 Mio", false, "Pour les cartes de 8 à 10 Go"),
                 ("2048", "2048 Mio", false, "Pour les cartes de 12 Go et plus")));
         Row(RowStream, "Mémoire de streaming", "Ce que le jeu garde de textures et de modèles chargés, catégorie par catégorie ; son total reste le sien. Plus bas, des détails plus tôt flous ; plus haut, plus de mémoire de carte. Compte au prochain lancement.",
-            Seg(config.StreamBudgetMb.ToString(), v => { config.StreamBudgetMb = int.Parse(v); config.Save(); }, null,
+            Seg(() => config.StreamBudgetMb.ToString(), v => { config.StreamBudgetMb = int.Parse(v); config.Save(); }, null,
                 ("0", "Auto", true, "Le choix de larp : catégories à un tiers de la mémoire de la carte (2 418 Mo sur 8 Go), sans refus en boucle"),
                 ("3000", "3 000 Mo", true, "Catégories à 3 000 Mo : plus de détails gardés, plus de mémoire de carte"),
                 ("4000", "Jeu", true, "Les catégories du jeu (3 977 Mo en tout) : pour une carte de 10 Go ou plus")));
         Row(RowRes, "Résolution", "Taille de sortie ; prise en compte au prochain démarrage.",
-            Seg(c.Res, v => c.Res = v, null, ("1280x720", "720p", true, ""), ("1920x1080", "1080p", true, "Celle de ton écran"), ("2560x1440", "1440p", true, ""), ("default", "Jeu", true, "La valeur du jeu (4K)")));
+            Seg(() => c.Res, v => { c.Res = v; Keep(); }, null, ("1280x720", "720p", true, ""), ("1920x1080", "1080p", true, "Celle de ton écran"), ("2560x1440", "1440p", true, ""), ("default", "Jeu", true, "La valeur du jeu (4K)")));
         Row(RowUpscaler, "Upscaler", "DLSS ou FSR remplace l'upscaler du jeu. La génération d'images en a besoin.",
-            Seg(c.Upscaler, v => { c.Upscaler = v; FgEnabled(); }, null, ("dlss", "DLSS", true, ""), ("fsr", "FSR", true, ""), ("off", "Jeu", true, "L'upscaler du jeu (2/3 de la taille)")));
+            Seg(() => c.Upscaler, v => { c.Upscaler = v; FgEnabled(); Keep(); }, null, ("dlss", "DLSS", true, ""), ("fsr", "FSR", true, ""), ("off", "Jeu", true, "L'upscaler du jeu (2/3 de la taille)")));
         Row(RowMode, "Qualité de l'upscaler", "Taille de rendu : Performance = la moitié de chaque côté.",
-            Seg(c.Mode, v => c.Mode = v, null, ("quality", "Qualité", true, ""), ("balanced", "Équilibré", true, ""), ("performance", "Performance", true, ""), ("ultra performance", "Ultra perf", true, "")));
+            Seg(() => c.Mode, v => { c.Mode = v; Keep(); }, null, ("quality", "Qualité", true, ""), ("balanced", "Équilibré", true, ""), ("performance", "Performance", true, ""), ("ultra performance", "Ultra perf", true, "")));
+        Row(RowSharp, "Netteté de l'upscaler", "Accentuation de l'image agrandie : celle de FSR, ou NVIDIA Image Scaling avec DLSS.",
+            More("upscaler_sharpening", null, ("default", "Auto", true, "La valeur de larp"), ("off", "Off", true, ""), ("0.3", "0,3", true, ""), ("0.5", "0,5", true, ""), ("0.8", "0,8", true, "")));
+        Row(RowTextures, "Détail des textures", "Un cran plus bas enlève environ les trois quarts de la mémoire des textures proches : pour une carte dont la mémoire sature (ligne VRAM du panneau F9).",
+            Seg(() => c.More("texture_detail") == "default" ? "full" : c.More("texture_detail"), v => { c.SetMore("texture_detail", v); Keep(); }, null,
+                ("full", "Complet", true, "Les textures que le jeu demande"), ("1 level down", "−1 cran", true, ""), ("2 levels down", "−2 crans", true, "")));
+        Row(RowVignette, "Vignette", "Les coins assombris de l'image, aussi en visant ou à grande vitesse.",
+            MoreSwitch("vignette", v => v != "off", on => on ? "default" : "off"));
+
+        Row(RowFirstPerson, "Vue à la première personne", "La vue depuis les yeux du personnage, à pied et au volant. F7 la bascule aussi en jeu.",
+            MoreSwitch("first_person", v => v == "on", on => on ? "on" : "default"));
+        Row(RowWeather, "Correctif météo (expérimental)", "Débloque la météo figée du jeu ; elle change ensuite lentement, à son rythme. Compte au prochain lancement.",
+            MoreSwitch("weather_fix", v => v == "on", on => on ? "on" : "default"));
+
+        Row(RowControls, "Commandes", "Auto : clavier et souris jusqu'à ce qu'une manette serve. Manette : la souris n'est plus capturée. Compte au prochain lancement.",
+            More("controls", null, ("auto", "Auto", true, ""), ("pad", "Manette", true, ""), ("mnk", "Clavier-souris", true, "")));
+        Row(RowPrompts, "Icônes des boutons", "Les symboles affichés en jeu, choisis au lancement.",
+            More("prompts", null, ("auto", "Auto", true, "PlayStation si une DualSense ou une DualShock 4 est branchée, Xbox sinon, touches sans manette"),
+                ("xbox", "Xbox", true, ""), ("playstation", "PlayStation", true, ""), ("keys", "Touches", true, "")));
 
         Row(RowPads, "Manettes lues", "Toutes passe par SDL3 : Xbox, PlayStation et Switch Pro.",
-            Seg(config.Pads, v => { config.Pads = v; config.Save(); RestartPads(); }, null,
+            Seg(() => config.Pads, v => { config.Pads = v; config.Save(); RestartPads(); }, null,
                 ("sdl", "Toutes", true, "SDL3 : Xbox, DualShock 4, DualSense, Switch Pro, en USB ou Bluetooth"),
                 ("xinput", "Xbox seulement", true, "XInput : manettes Xbox et manettes virtuelles (DS4Windows, BetterJoy…)")));
 
         Row(RowPerf, "Panneau de performances au démarrage", "Le même que F9 : images par seconde, temps d'image, mémoire.",
-            Switch(config.PerfPanel, v => { config.PerfPanel = v; config.Save(); }));
+            Switch(() => config.PerfPanel, v => { config.PerfPanel = v; config.Save(); }));
         Row(RowClose, "Fermer le lanceur quand le jeu démarre", "Le jeu ne dépend pas du lanceur.",
-            Switch(config.CloseOnStart, v => { config.CloseOnStart = v; config.Save(); }));
+            Switch(() => config.CloseOnStart, v => { config.CloseOnStart = v; config.Save(); }));
 
         FgEnabled();
         Summary();
@@ -167,6 +256,8 @@ public partial class MainWindow : Window
             else if ((string)b.Tag == "dlss") b.IsEnabled = c.Upscaler != "off" && dlssFg;
         if ((c.Upscaler == "off" && c.Fg != "off") || (c.Fg == "dlss" && !dlssFg))
             fgButtons.First(b => (string)b.Tag == "off").IsChecked = true;
+        // The pacing of generated pictures means nothing without them; its value stays as it is.
+        foreach (var b in pacingButtons) b.IsEnabled = c.Fg != "off" && c.Upscaler != "off";
     }
 
     void Summary()
@@ -187,6 +278,8 @@ public partial class MainWindow : Window
         }
         Chip(c.Fps == "default" ? "FPS du jeu" : $"{c.Fps} FPS");
         Chip(c.Upscaler == "off" ? "Sans FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => "DLSS FG 2x", _ => "Sans FG" });
+        if (c.Upscaler != "off" && c.Fg != "off" && c.More("frame_pacing") is not ("off" or "default"))
+            Chip(c.More("frame_pacing") == "auto" ? "Cadence auto" : $"Tenu {c.More("frame_pacing")}");
         Chip(c.Vsync ? "VSync" : "Sans VSync");
         Chip(config.Fullscreen ? "Plein écran" : "Fenêtré");
         if (NvHeap.Last.Known) Chip($"Tas {(NvHeap.Last.Mb == 0 ? 512 : NvHeap.Last.Mb)} Mio");
@@ -312,6 +405,8 @@ public partial class MainWindow : Window
             {
                 runningSince = null;
                 Log.Line("the game ended");
+                // larp's own menu may have changed the files while it ran.
+                Reload();
                 SetStatus("Partie terminée. Le journal est dans Journaux.", "Good", pulse: false);
                 RestartPads();
             }
