@@ -190,8 +190,9 @@ public partial class MainWindow : Window
         };
         if (held.Length > 0)
             pacing.Add((held, $"Tenu {held}", true, $"Choisi dans le menu F10 : chaque image tenue {held} rafraîchissement(s), le jeu attend l'écran (25 fps au plus à 100 Hz en 2x avec 2)"));
-        Row(RowPacing, "Cadence des images générées", "Auto : des images plus régulières sans freiner le jeu. Mesuré ici (DLSS 2x, 100 Hz) : 82 à 88 % des images à 20 ms d'écart, contre 65 à 68 %.",
-            More("frame_pacing", pacingButtons, pacing.ToArray()));
+        // A file without the key is larp's default, off.
+        Row(RowPacing, "Cadence des images générées", "Auto : des images plus régulières sans freiner le jeu. Mesuré ici (DLSS 2x, 100 Hz) : 80 à 88 % des images à 20 ms d'écart, contre 65 à 68 %.",
+            Seg(() => c.More("frame_pacing") == "default" ? "off" : c.More("frame_pacing"), v => { c.SetMore("frame_pacing", v); Keep(); }, pacingButtons, pacing.ToArray()));
         Row(RowVsync, "VSync", "Ton écran est en 100 Hz : avec VSync, 30 fps deviennent 25 (mesuré). Coupé, l'image peut déchirer.",
             Switch(() => c.Vsync, v => { c.Vsync = v; Keep(); }));
         Row(RowReflex, "NVIDIA Reflex", "Moins de latence à la manette. Boost garde la carte à fond.",
