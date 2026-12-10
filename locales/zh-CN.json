@@ -336,6 +336,8 @@
         "setting.frame_generation.label": "帧生成",
         "setting.frame_generator.about": "选择生成中间帧的技术：NVIDIA DLSS 帧生成或 AMD FSR。两者可与任意超分搭配。",
         "setting.frame_generator.label": "帧生成器",
+        "setting.frame_pacing.about": "固定刷新率的屏幕：关闭时每帧生成后立即发送（屏幕刷新会使显示时长不均）；1 到 4 时每帧保持相应次数的刷新，游戏等待屏幕：运动均匀，帧显示稍晚，游戏帧率上限为 刷新率 / (刷新次数 x 帧数)（100 Hz、2x 时为 2：每帧 20 ms，25 FPS）。",
+        "setting.frame_pacing.label": "生成帧保持（刷新次数）",
         "setting.frame_rate.about": "游戏目标每秒帧数：决定请求的帧间隔与游戏时钟最小步长。",
         "setting.frame_rate.label": "帧率上限",
         "setting.fur_display_quality.about": "毛发显示品质。",

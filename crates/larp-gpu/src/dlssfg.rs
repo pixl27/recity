@@ -1298,46 +1298,57 @@ fn smoothed(interval: Duration, gap: Duration) -> Duration {
 }
 
 /// The refreshes each picture of frame generation is held on the screen by
-/// the swap chain (`LARP_FG_SYNC`, 1 to 4; anything else: 0, off, the
-/// default). Held, every picture is presented at that sync interval without
-/// tearing as soon as its frame is queued ([`Presenting::pace_frame`]), and
-/// the screen shows it for at least that many refreshes: at 100 Hz with 2x,
-/// 2 shows each 20 ms, and the title goes at 25 frames a second at most.
-fn held_from(value: Option<&str>) -> u32 {
-    value.and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| (1..=4).contains(n)).unwrap_or(0)
+/// the swap chain (the `frame_pacing` option, `LARP_FG_SYNC`: 1 to 4; 0 as
+/// made, the default). Held, every picture is presented at that sync
+/// interval without tearing as soon as its frame is queued
+/// ([`Presenting::pace_frame`]), the screen shows it for at least that many
+/// refreshes, and the title waits for the screen ([`brake`]): at 100 Hz with
+/// 2x, 2 shows each 20 ms, and the title goes at 25 frames a second at most.
+static HELD: AtomicU32 = AtomicU32::new(0);
+
+/// Asks for frame generation's pictures held `refreshes` refreshes each
+/// (anything but 1 to 4: as made); taken at the next present.
+pub fn ask_held(refreshes: u32) {
+    let refreshes = if (1..=4).contains(&refreshes) { refreshes } else { 0 };
+    if HELD.swap(refreshes, Relaxed) != refreshes {
+        tracing::info!(
+            refreshes,
+            brake_extra_ms = brake_asked().map(|extra| extra.as_millis() as u64),
+            "frame generation: each picture held this many refreshes by the swap chain (0: as made), presented as \
+             soon as queued, the title braked (LARP_FG_BRAKE=off lets it run; LARP_FG_BRAKE_MS)"
+        );
+    }
 }
 
-fn held_asked() -> u32 {
-    static HELD: OnceLock<u32> = OnceLock::new();
-    *HELD.get_or_init(|| {
-        let refreshes = held_from(std::env::var("LARP_FG_SYNC").ok().as_deref());
-        if refreshes != 0 {
-            tracing::info!(
-                refreshes,
-                brake_extra_ms = brake_asked().map(|extra| extra.as_millis() as u64),
-                "frame generation: each picture held this many refreshes by the swap chain, presented as soon as \
-                 queued (LARP_FG_SYNC; brake: LARP_FG_BRAKE, LARP_FG_BRAKE_MS)"
-            );
-        }
-        refreshes
-    })
+/// How the pacing stands, for the menu.
+pub fn held_status() -> String {
+    match (HELD.load(Relaxed), generated_each()) {
+        (0, _) => "off: each picture goes when made".to_owned(),
+        (n, 0) => format!("each picture will be held {n} refreshes once frame generation runs"),
+        (n, _) => format!("each picture held {n} refreshes; the title waits for the screen"),
+    }
 }
 
 /// The sync interval of every present while frame generation runs with its
-/// pictures held ([`held_from`]); none otherwise.
+/// pictures held ([`HELD`]); none otherwise.
 pub(crate) fn held_interval() -> Option<u32> {
-    let refreshes = held_asked();
+    let refreshes = HELD.load(Relaxed);
     (refreshes != 0 && generated_each() != 0).then_some(refreshes)
 }
 
-/// The brake on the title while pictures are held (`LARP_FG_BRAKE=on`; off
-/// by default): the title's present waits until the present queue has gone
-/// past every show of ours sent before it ([`brake`]), then the extra time
-/// given here (`LARP_FG_BRAKE_MS`, 0 to 30, default 0).
+/// The time the brake adds after the present line has passed, unless
+/// `LARP_FG_BRAKE_MS` says (bench of 10/12: 10 ms, 0 or 20 ms).
+const BRAKE_EXTRA_MS: u64 = 10;
+
+/// The brake on the title while pictures are held: on unless
+/// `LARP_FG_BRAKE` is `off` (`0`, `no`, `false`); the title's present waits
+/// until the present queue has gone past every show of ours sent before it
+/// ([`brake`]), then the extra time given here (`LARP_FG_BRAKE_MS`, 0 to 30,
+/// default [`BRAKE_EXTRA_MS`]).
 fn brake_from(on: Option<&str>, extra_ms: Option<&str>) -> Option<Duration> {
-    let on = on.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "yes" | "true"));
-    let extra = extra_ms.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(30);
-    on.then(|| Duration::from_millis(extra))
+    let off = on.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "no" | "false"));
+    let extra = extra_ms.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(BRAKE_EXTRA_MS).min(30);
+    (!off).then(|| Duration::from_millis(extra))
 }
 
 fn brake_asked() -> Option<Duration> {
@@ -1395,27 +1406,18 @@ fn note_present(took: Duration) {
 
 #[cfg(test)]
 mod held_tests {
-    use super::{Duration, brake_from, held_from};
+    use super::{BRAKE_EXTRA_MS, Duration, brake_from};
 
     #[test]
-    fn pictures_are_held_one_to_four_refreshes_or_not_at_all() {
-        assert_eq!(held_from(None), 0);
-        assert_eq!(held_from(Some("2")), 2);
-        assert_eq!(held_from(Some(" 1 ")), 1);
-        assert_eq!(held_from(Some("4")), 4);
-        assert_eq!(held_from(Some("0")), 0);
-        assert_eq!(held_from(Some("5")), 0);
-        assert_eq!(held_from(Some("on")), 0);
-    }
-
-    #[test]
-    fn the_brake_is_off_unless_asked_and_its_extra_time_is_bounded() {
-        assert_eq!(brake_from(None, Some("10")), None);
-        assert_eq!(brake_from(Some("off"), None), None);
-        assert_eq!(brake_from(Some("on"), None), Some(Duration::ZERO));
-        assert_eq!(brake_from(Some("1"), Some("10")), Some(Duration::from_millis(10)));
-        assert_eq!(brake_from(Some("ON"), Some("90")), Some(Duration::from_millis(30)));
-        assert_eq!(brake_from(Some("yes"), Some("x")), Some(Duration::ZERO));
+    fn the_brake_is_on_unless_turned_off_and_its_extra_time_is_bounded() {
+        let default = Some(Duration::from_millis(BRAKE_EXTRA_MS));
+        assert_eq!(brake_from(None, None), default);
+        assert_eq!(brake_from(Some("on"), Some("x")), default);
+        assert_eq!(brake_from(Some(" OFF "), None), None);
+        assert_eq!(brake_from(Some("0"), Some("10")), None);
+        assert_eq!(brake_from(None, Some("0")), Some(Duration::ZERO));
+        assert_eq!(brake_from(Some("1"), Some("20")), Some(Duration::from_millis(20)));
+        assert_eq!(brake_from(None, Some("90")), Some(Duration::from_millis(30)));
     }
 }
 

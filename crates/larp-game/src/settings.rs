@@ -59,6 +59,9 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// The refreshes the swap chain holds each of their pictures
+    /// (`larp_gpu::dlssfg` `ask_held`): 0 as made, 1 to 4.
+    FramePacing,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -112,6 +115,7 @@ impl Target {
             Target::Vsync => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::FramePacing => Some("off"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -140,6 +144,7 @@ impl Target {
             | Target::HdrPeakNits
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::FramePacing
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -537,6 +542,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "frame_pacing",
+        page: Page::Picture,
+        label: "Generated pictures held (refreshes)",
+        about: "On a screen of fixed refresh: off sends each picture when made (the refreshes turn that into uneven holds); 1 to 4 holds each picture that many refreshes and the title waits for the screen: even motion, pictures shown a little later, the title at most refresh / (refreshes x pictures) frames a second (2 at 100 Hz with 2x: 20 ms each, 25 frames).",
+        target: Target::FramePacing,
+        choices: &[c("off", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)],
+        when: When::Now,
+        env: Some("LARP_FG_SYNC"),
     },
     Setting {
         key: "reflex",

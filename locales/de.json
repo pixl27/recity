@@ -336,6 +336,8 @@
         "setting.frame_generation.label": "Frame-Generierung",
         "setting.frame_generator.about": "Erzeuger für Zwischenbilder: NVIDIA DLSS oder AMD FSR. Beide funktionieren mit jedem Upscaler.",
         "setting.frame_generator.label": "Frame-Generator",
+        "setting.frame_pacing.about": "Auf einem Bildschirm mit fester Frequenz: aus sendet jedes Bild, sobald es fertig ist (die Bildwiederholungen machen daraus ungleiche Dauern); 1 bis 4 hält jedes Bild so viele Bildwiederholungen, und das Spiel wartet auf den Bildschirm: gleichmäßige Bewegung, Bilder etwas später, das Spiel höchstens Frequenz / (Wiederholungen x Bilder) FPS (2 bei 100 Hz mit 2x: je 20 ms, 25 FPS).",
+        "setting.frame_pacing.label": "Generierte Bilder halten (Bildwiederholungen)",
         "setting.frame_rate.about": "Angestrebte Bilder pro Sekunde: setzt das Frame-Intervall und den kleinsten Spielzeitschritt.",
         "setting.frame_rate.label": "FPS-Limit",
         "setting.fur_display_quality.about": "Qualität von Fell.",

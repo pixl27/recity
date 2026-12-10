@@ -332,6 +332,8 @@
         "setting.frame_generation.label": "Geração de quadros",
         "setting.frame_generator.about": "O que gera os quadros entre os quadros do jogo: geração de quadros NVIDIA DLSS ou AMD FSR. Ambas funcionam com qualquer upscaler.",
         "setting.frame_generator.label": "Gerador de quadros",
+        "setting.frame_pacing.about": "Em uma tela de frequência fixa: desativado envia cada quadro assim que fica pronto (as atualizações o tornam em durações desiguais); de 1 a 4 retém cada quadro por esse número de atualizações e o jogo espera a tela: movimento regular, quadros mostrados um pouco mais tarde, o jogo no máximo a frequência / (atualizações x quadros) FPS (2 a 100 Hz com 2x: 20 ms cada, 25 FPS).",
+        "setting.frame_pacing.label": "Quadros gerados retidos (atualizações)",
         "setting.frame_rate.about": "Quadros por segundo que o jogo pretende atingir: o intervalo de quadros solicitado e o menor incremento do relógio do jogo.",
         "setting.frame_rate.label": "Limite de taxa de quadros",
         "setting.fur_display_quality.about": "Qualidade da pelagem.",

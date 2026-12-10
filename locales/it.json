@@ -333,6 +333,8 @@
         "setting.frame_generation.label": "Generazione di frame",
         "setting.frame_generator.about": "Cosa genera le immagini tra i frame del gioco: la generazione di frame NVIDIA DLSS, quella di AMD FSR, MVFG, quella del layer (qualsiasi scheda, fino a 6x) o quella di DittoSR (frame_gen=1 nel suo ini). Ognuna funziona con ogni upscaler.",
         "setting.frame_generator.label": "Generatore di frame",
+        "setting.frame_pacing.about": "Su uno schermo a frequenza fissa: disattivato invia ogni immagine appena pronta (i refresh la trasformano in durate irregolari); da 1 a 4 trattiene ogni immagine per altrettanti refresh e il gioco attende lo schermo: movimento regolare, immagini mostrate un po' più tardi, il gioco al massimo a frequenza / (refresh x immagini) FPS (2 a 100 Hz con 2x: 20 ms ciascuna, 25 FPS).",
+        "setting.frame_pacing.label": "Immagini generate trattenute (refresh)",
         "setting.frame_rate.about": "Frame al secondo a cui punta il gioco: l'intervallo tra i frame che richiede e il passo minimo del suo orologio di gioco.",
         "setting.frame_rate.label": "Limite di frame rate",
         "setting.fur_display_quality.about": "Qualità del pelo.",
