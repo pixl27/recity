@@ -5744,6 +5744,11 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         crate::descriptor::stage::changed(start, start + len);
         old
     } else {
+        // Registered before the table can hand it out, as `lookup` does
+        // (#5561): with `card_dirty`'s fast path a range marked on it before
+        // it is in `CARDED` would wait for some later mark to be taken. A
+        // replacement not stored is dropped and pruned from `CARDED`.
+        note_carded_in(&CARDED, &replacement);
         let mut map = buffers_mut();
         let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX))
             .map(|(_, entry)| entry)
@@ -5757,7 +5762,6 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         let old = entry.shadow.replace(replacement.clone()).expect("matched the old shadow");
         crate::descriptor::stage::changed(start, entry.end);
         drop(map);
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&replacement));
         old
     };
     old.place.promoted();
