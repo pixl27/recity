@@ -1781,7 +1781,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_f32(c"Sharpness", 0.0);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
+            // (not finite or not above 0, never seen in a log: 1, as for the 0 the title gives
+            // when it has none, so DLSS is not handed a value it cannot divide by; vodka PR #151)
+            map.set_f32(
+                c"DLSS.Pre.Exposure",
+                if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 },
+            );
             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
             // SAFETY: an open host list, a live feature and its map.

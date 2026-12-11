@@ -96,7 +96,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -2498,9 +2498,11 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 n
             })
             .flatten();
-        (compact, compact.unwrap_or(from.size), from.top)
+        // What was sized, to know it again under the recording's lock below.
+        let seen = (from.gpu, from.size, compact.is_some().then(|| from.compacted.clone()).flatten());
+        (compact, compact.unwrap_or(from.size), from.top, seen)
     });
-    let Some((compact, size, top)) = sized else {
+    let Some((compact, size, top, seen)) = sized else {
         C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
         return;
@@ -2518,6 +2520,24 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             gone(m, dest);
             return;
         };
+        // Another recording thread may have built another structure at the source between the
+        // sizing above and this lock: the destination was placed and spanned for the one sized
+        // there, so a copy of another one (larger, or compacting to another size) is not
+        // recorded (vodka PR #178). An update in between keeps all of these.
+        if !same_source((from.gpu, from.size, from.top), (seen.0, seen.1, top))
+            || (compact.is_some() && (!from.compactable || !same_slot(&from.compacted, &seen.2)))
+        {
+            C[C_COPY_WITHOUT].fetch_add(1, Ordering::Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "host ray tracing: the source of a structure copy was rebuilt while the copy was being recorded; \
+                     the copy is dropped (counted with the copies without a source; said once)"
+                );
+            }
+            gone(m, dest);
+            return;
+        }
         let (from_gpu, top, holds) = (from.gpu, from.top, from.holds.clone());
         let (build_flags, geom_sig) = (from.build_flags, from.geom_sig);
         // A compacted structure takes updates as its source did (D3D12 keeps in it what an
@@ -3694,6 +3714,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 gone(m, job.dest);
                 continue;
             };
+            // The structure there may have been replaced between the read above and this lock
+            // (another recording thread, the same address): an update is recorded only over a
+            // structure that passes the check it passed there, at the address it is read from
+            // (vodka PR #178, with #5464's test).
+            if updating
+                && !m.get(&job.dest).is_some_and(|s| {
+                    s.gpu == gpu && update_compatible((s.top, s.updatable, s.build_flags, s.geom_sig), job.top, flags, geom_sig)
+                })
+            {
+                C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
+                static SAID: AtomicBool = AtomicBool::new(false);
+                if !SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "host ray tracing: a structure was replaced while its update was being recorded; the update \
+                         is dropped (counted with the updates without a structure; said once)"
+                    );
+                }
+                gone(m, job.dest);
+                continue;
+            }
             // In a reserved block the build writes only bytes its span was taken for at the call
             // ([`built`]): an update the structure there no longer takes is a full build here,
             // larger than the standing structure the span covers, and is refused as a structure
@@ -4430,7 +4470,27 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
 /// instance counts to match the original build.
 #[inline]
 fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, geom_sig: u64) -> bool {
-    existing.0 == top && existing.1 && existing.2 == (flags & !0x20) && existing.3 == geom_sig
+    // ALLOW_UPDATE (0x1) is left out of the comparison: D3D12 lets an update drop it ("the other
+    // flags selections, aside from ALLOW_UPDATE and PERFORM_UPDATE, must match the flags in the
+    // source acceleration structure"), and the structure then takes no further update
+    // (`updatable` follows the update's own flag). Upstream's #5464 compares it too, which makes
+    // that legal update a full build, larger than the range the title gave for an update.
+    existing.0 == top && existing.1 && (existing.2 & !0x1) == (flags & !0x21) && existing.3 == geom_sig
+}
+
+/// The structure a copy was sized from is the one found again: same address, size and level.
+fn same_source(found: (u64, u64, bool), sized: (u64, u64, bool)) -> bool {
+    found == sized
+}
+
+/// Two post-build slots are the same qword of the same buffer (or both none): the full build a
+/// structure stands on is the same one. A rebuild that asks for compaction takes a new slot.
+fn same_slot(a: &Option<(Arc<PostBuild>, u32)>, b: &Option<(Arc<PostBuild>, u32)>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Stable signature of an RT structure's geometry/instance layout for validating in-place
@@ -6066,6 +6126,13 @@ mod live_parts_tests {
         assert!(update_compatible(existing, false, 0x25, geom_signature(false, 1, &base_geom)));
         // Mismatched non-update build flags (e.g. PREFER_FAST_BUILD vs PREFER_FAST_TRACE) rejected.
         assert!(!update_compatible(existing, false, 0x29, sig_base));
+        // An update may drop ALLOW_UPDATE (D3D12: every flag but ALLOW_UPDATE and PERFORM_UPDATE
+        // must match): PREFER_FAST_TRACE | PERFORM_UPDATE over ALLOW_UPDATE | PREFER_FAST_TRACE.
+        assert!(update_compatible(existing, false, 0x24, sig_base));
+        // ... but not change another flag while doing so (PREFER_FAST_BUILD), nor add
+        // ALLOW_COMPACTION.
+        assert!(!update_compatible(existing, false, 0x28, sig_base));
+        assert!(!update_compatible(existing, false, 0x27, sig_base));
         // Mismatched level or non-updatable structure rejected.
         assert!(!update_compatible(existing, true, 0x25, sig_base));
         assert!(!update_compatible((false, false, 0x05, sig_base), false, 0x25, sig_base));
