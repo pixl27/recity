@@ -75,6 +75,10 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// The original translation retained once if a replacement's PSO is refused.
+    unreplaced: OnceLock<Option<Translated>>,
+    /// The original quad-mask translation, when that variant needs the same fallback.
+    unreplaced_quad: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -125,6 +129,8 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                unreplaced: OnceLock::new(),
+                unreplaced_quad: OnceLock::new(),
             })
         })
         .clone()
@@ -311,6 +317,54 @@ impl Shader {
         )
     }
 
+    /// The original translation without applying a shader replacement. Made once
+    /// per shader (and variant), shared by every pipeline that needs the fallback.
+    pub(crate) fn translate_unreplaced(&self, quad: bool) -> Option<&Translated> {
+        let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
+        timed(cell, || {
+            let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
+            let done = translate(&self.container, quad, None);
+            drop(zone);
+            match done {
+                Ok(t) => {
+                    KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    Some(t)
+                }
+                Err(error) => {
+                    tracing::warn!(stage = self.stage, hash = %self.hash, %error, "shader fallback translation: does not translate");
+                    None
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        stage: &'static str,
+        hash: &str,
+        translated: Translated,
+        unreplaced: Option<Translated>,
+    ) -> Arc<Self> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        let fallback = OnceLock::new();
+        if let Some(unreplaced) = unreplaced {
+            let _ = fallback.set(Some(unreplaced));
+        }
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            cull: false,
+            container: Vec::new(),
+            builder_spilled: OnceLock::new(),
+            translated: cell,
+            quad: OnceLock::new(),
+            unreplaced: fallback,
+            unreplaced_quad: OnceLock::new(),
+        })
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs
@@ -408,11 +462,22 @@ fn depth_first(container: &[u8]) -> bool {
     })
 }
 
+fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
+    if fallback {
+        first.translate_unreplaced(false)
+    } else {
+        first.translated()
+    }
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
-/// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+/// nothing of the title's and stores nothing. On a replacement fallback,
+/// `fallback` makes its input signature from the same original translation
+/// that the first stage will use.
+pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
+    let source = quad_mask_source(first, fallback)?;
+    let host = match larp_shader::emit::quad_mask_ps(&source.host.dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -432,12 +497,18 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
+        hash: format!(
+            "{}-quad-mask{}",
+            first.hash,
+            if fallback { "-fallback" } else { "" }
+        ),
         cull: false,
         container: Vec::new(),
         builder_spilled: OnceLock::new(),
         translated,
         quad: OnceLock::new(),
+        unreplaced: OnceLock::new(),
+        unreplaced_quad: OnceLock::new(),
     }))
 }
 
@@ -1365,6 +1436,8 @@ mod stream_tests {
             builder_spilled: std::sync::OnceLock::new(),
             translated: std::sync::OnceLock::new(),
             quad: std::sync::OnceLock::new(),
+            unreplaced: std::sync::OnceLock::new(),
+            unreplaced_quad: std::sync::OnceLock::new(),
         };
 
         let spilled_bytes = compute_container(true);
