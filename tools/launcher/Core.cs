@@ -46,7 +46,36 @@ public sealed class Config
     /// it inherits, so this is the only way a switch reaches a game started from here. The folders, the log
     /// level, the display mode and the pads stay the launcher's own.
     /// </summary>
-    public Dictionary<string, string> Env { get; set; } = new();
+    /// A value may be written as text, a number or true/false ("0" and 0 are the same switch).
+    public Dictionary<string, JsonElement> Env { get; set; } = new();
+
+    /// <summary>The Env entries as the game gets them: names starting with LARP_, in capitals, with a value.</summary>
+    public List<KeyValuePair<string, string>> Switches()
+    {
+        var found = new List<KeyValuePair<string, string>>();
+        foreach (var e in Env ?? new())
+        {
+            var name = e.Key.Trim().ToUpperInvariant();
+            var value = e.Value.ValueKind switch
+            {
+                JsonValueKind.String => e.Value.GetString() ?? "",
+                JsonValueKind.Number => e.Value.GetRawText(),
+                JsonValueKind.True => "1",
+                JsonValueKind.False => "0",
+                _ => "",
+            };
+            if (name.StartsWith("LARP_", StringComparison.Ordinal) && value.Trim().Length > 0)
+                found.Add(new(name, value.Trim()));
+        }
+        return found;
+    }
+
+    /// <summary>
+    /// Why launcher.json was there and could not be read (a mistake while editing it by hand), else null. The
+    /// defaults are then in use, with other folders than the file names: nothing is saved over the file and no
+    /// game is started until it is mended, so a typing mistake cannot point the game at another cache.
+    /// </summary>
+    public static string? Unreadable { get; private set; }
 
     public string LarpExe => Path.Combine(LarpDir, "larp.exe");
     public string GameExe => Path.Combine(GameDir, "game_scarlett_master.exe");
@@ -64,13 +93,15 @@ public sealed class Config
         }
         catch (Exception e)
         {
-            Log.Line($"launcher.json not read ({e.Message}): defaults used");
+            Unreadable = e.Message;
+            Log.Line($"launcher.json not read ({e.Message}): defaults shown, the file is left as it is and no game is started until it is mended");
         }
         return new Config();
     }
 
     public void Save()
     {
+        if (Unreadable != null) return;
         try { File.WriteAllText(FilePath, JsonSerializer.Serialize(this, Json)); }
         catch (Exception e) { Log.Line($"launcher.json not written: {e.Message}"); }
     }
@@ -551,6 +582,8 @@ public static class Game
     /// </summary>
     public static string Start(Config c)
     {
+        if (Config.Unreadable != null)
+            throw new InvalidOperationException($"launcher.json est illisible ({Config.Unreadable}) : corrige-le, puis rouvre le lanceur");
         Directory.CreateDirectory(c.LogDir);
         Directory.CreateDirectory(c.CacheDir);
         Prune(c.LogDir);
@@ -570,8 +603,8 @@ public static class Game
         foreach (var key in psi.Environment.Keys.Where(k => k.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)).ToList())
             psi.Environment.Remove(key);
         // launcher.json's own switches first: what the launcher sets below wins over them.
-        var extra = (c.Env ?? new()).Where(e => e.Key.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(e.Value)).ToList();
-        foreach (var e in extra) psi.Environment[e.Key.Trim().ToUpperInvariant()] = e.Value.Trim();
+        var extra = c.Switches();
+        foreach (var e in extra) psi.Environment[e.Key] = e.Value;
         psi.Environment["LARP_GAME_DIR"] = c.GameDir;
         psi.Environment["LARP_CACHE_DIR"] = c.CacheDir;
         psi.Environment["LARP_DATA_DIR"] = c.DataDir;
@@ -582,7 +615,7 @@ public static class Game
         if (c.Pads == "xinput") psi.Environment["LARP_SDL_PATH"] = Path.Combine(c.LarpDir, "sans-sdl");
         if (c.PerfPanel) psi.Environment["LARP_PERF_OVERLAY"] = "1";
 
-        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}{budget}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; switches from launcher.json: {(extra.Count == 0 ? "none" : string.Join(", ", extra.Select(e => $"{e.Key.Trim().ToUpperInvariant()}={e.Value.Trim()}")))}; log {err}");
+        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}{budget}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; switches from launcher.json: {(extra.Count == 0 ? "none" : string.Join(", ", extra.Select(e => $"{e.Key}={e.Value}")))}; log {err}");
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("cmd ne démarre pas");
         return err;
     }
