@@ -3676,7 +3676,11 @@ fn log_pacing(card_interval: Duration, lead: Duration) {
         if seconds < 10.0 {
             return;
         }
-        REFRESH_HZ.store(crate::hwinfo::refresh_hz(), Relaxed);
+        // The screen is asked again only while even pacing uses its rate
+        // (or has none yet): pictures sent as made do not need it.
+        if even().is_some() || REFRESH_HZ.load(Relaxed) == 0 {
+            REFRESH_HZ.store(crate::hwinfo::refresh_hz(), Relaxed);
+        }
         let d: Vec<u64> = counts.iter().zip(before).map(|(now, before)| now.saturating_sub(before)).collect();
         let ms = |us: u64| format!("{:.1}", us as f64 / 1000.0);
         let braked = BRAKED.swap(0, Relaxed);
