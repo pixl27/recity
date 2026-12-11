@@ -63,11 +63,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
 };
-use windows::core::Interface;
 
 const PAGE: usize = 64 << 10;
 
@@ -313,7 +312,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         size: u64,
         alignment: u64,
         heap: usize,
+        /// Its bytes on the console, and the part of each console page under it that it
+        /// covers: (page, from, to) within the page ([`alias_overlap_limit`]).
+        bytes: u64,
+        spans: Vec<([usize; 2], usize, usize)>,
     }
+    let limit_overlap = alias_overlap_limit();
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
     let one_heap = unsafe {
@@ -354,7 +358,25 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
                 info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
             )
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        let spans = if limit_overlap {
+            let first = pages.partition_point(|p| p.0 < address & !(PAGE - 1));
+            pages[first..]
+                .iter()
+                .take_while(|p| p.0 < m.end)
+                .map(|p| (p.1, address.max(p.0) - p.0, m.end.min(p.0 + PAGE) - p.0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        ones.push(One {
+            address,
+            desc: m.desc,
+            size,
+            alignment,
+            heap: if one_heap { 0 } else { kind(&m.desc) },
+            bytes: (m.end - address) as u64,
+            spans,
+        });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
@@ -364,9 +386,44 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
+    // With LARP_ALIAS_OVERLAP_LIMIT (vodka #215, off here by default): two members that share
+    // a console page mostly share only part of their bytes, and vodka's report is that the
+    // title reads bytes it kept in the part its page-mate does not cover, even across a
+    // barrier from UNDEFINED; laid wholly over each other on the host, the page-mate's writes
+    // showed as red, blue and purple outlines along water. The bytes two members have in
+    // common on the console, by pair; the packer below then lets them overlap on the host by
+    // no more than that, scaled to their host sizes ([`allowed_overlap`]). It bounds how much
+    // overlaps, not which bytes: the heap grows, and the pool is laid out once a reservation.
+    let common: Vec<Vec<u64>> = if limit_overlap {
+        let mut on_page: HashMap<[usize; 2], Vec<(usize, usize, usize)>> = HashMap::new();
+        for (i, one) in ones.iter().enumerate() {
+            for &(page, from, to) in &one.spans {
+                on_page.entry(page).or_default().push((i, from, to));
+            }
+        }
+        let mut common = vec![vec![0u64; ones.len()]; ones.len()];
+        for there in on_page.values() {
+            for &(i, a0, a1) in there {
+                for &(j, b0, b1) in there {
+                    if i != j && a1.min(b1) > a0.max(b0) {
+                        common[i][j] += (a1.min(b1) - a0.max(b0)) as u64;
+                    }
+                }
+            }
+        }
+        common
+    } else {
+        Vec::new()
+    };
+    let allow = |i: usize, j: usize| -> u64 {
+        if !limit_overlap {
+            return u64::MAX;
+        }
+        allowed_overlap(common[i][j], ones[i].bytes, ones[i].size, ones[j].bytes, ones[j].size)
+    };
     // Largest first, each at the lowest offset (0, or the end of one
     // placed) where everything placed that it would overlap shares a page
-    // with it.
+    // with it (and, with the limit above, by no more than the pair's share).
     let mut order: Vec<usize> = (0..ones.len()).collect();
     order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
     let heaps_n = if one_heap { 1 } else { 3 };
@@ -379,7 +436,13 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         let at = ends[one.heap]
             .iter()
             .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+            .find(|&at| {
+                there.iter().all(|&(from, to, j)| {
+                    to <= at
+                        || from >= at + one.size
+                        || (shares[i][j] && to.min(at + one.size) - from.max(at) <= allow(i, j))
+                })
+            })
             .unwrap_or(0);
         offsets[i] = at;
         there.push((at, at + one.size, i));
@@ -426,14 +489,6 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
         }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
-        if let Ok(dev1) = host.device.cast::<ID3D12Device1>()
-            && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
-        {
-            let objects = [Some(pageable)];
-            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
-            // SAFETY: single valid heap pageable and matching priority pointer.
-            let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
-        }
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
@@ -515,4 +570,67 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+/// Whether two pool members that share a console page may overlap on the host by no more than
+/// the bytes they share on the console (`LARP_ALIAS_OVERLAP_LIMIT=1`; vodka #215, where it is
+/// on). Off unless asked: the pool's heap grows with it, on a card whose memory is the bound,
+/// and the outlines along water it is for have not been seen or measured here.
+fn alias_overlap_limit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_ALIAS_OVERLAP_LIMIT").is_some_and(|v| v.to_str().map(str::trim) == Some("1"));
+        if on {
+            tracing::info!(
+                "alias pool: members sharing a console page overlap on the host by no more than their common console \
+                 bytes (LARP_ALIAS_OVERLAP_LIMIT=1); the heap's size is in the layout line"
+            );
+        }
+        on
+    })
+}
+
+/// The most host bytes two members may share when they have `common` bytes in common on the
+/// console: that share of each member's host size (`size`, for `bytes` on the console), the
+/// smaller of the two.
+fn allowed_overlap(common: u64, bytes_a: u64, size_a: u64, bytes_b: u64, size_b: u64) -> u64 {
+    let scaled = |bytes: u64, size: u64| (common.min(bytes) as u128 * size as u128 / bytes.max(1) as u128) as u64;
+    scaled(bytes_a, size_a).min(scaled(bytes_b, size_b))
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::allowed_overlap;
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn nothing_in_common_allows_no_overlap() {
+        assert_eq!(allowed_overlap(0, 4 * MIB, 4 * MIB, 2 * MIB, 2 * MIB), 0);
+    }
+
+    #[test]
+    fn the_share_is_scaled_to_each_host_size_and_the_smaller_taken() {
+        // A quarter of a (4 MiB on both sides) and half of b (2 MiB on the console, 3 MiB on
+        // the host): 1 MiB of a, 1.5 MiB of b.
+        assert_eq!(allowed_overlap(MIB, 4 * MIB, 4 * MIB, 2 * MIB, 3 * MIB), MIB);
+        // The host copy of a is half its console size: an eighth of 4 MiB less.
+        assert_eq!(allowed_overlap(MIB, 4 * MIB, 2 * MIB, 2 * MIB, 3 * MIB), MIB / 2);
+    }
+
+    #[test]
+    fn a_member_wholly_inside_another_may_lie_wholly_over_it() {
+        // b (2 MiB) lies inside a (8 MiB): all of b's host bytes, never more.
+        assert_eq!(allowed_overlap(2 * MIB, 8 * MIB, 8 * MIB, 2 * MIB, 2 * MIB), 2 * MIB);
+        // More in common than a member has (it cannot be, but the sum over pages is not
+        // trusted): capped at the member.
+        assert_eq!(allowed_overlap(16 * MIB, 8 * MIB, 8 * MIB, 2 * MIB, 2 * MIB), 2 * MIB);
+    }
+
+    #[test]
+    fn an_empty_member_and_large_sizes_do_not_divide_by_zero_or_overflow() {
+        assert_eq!(allowed_overlap(MIB, 0, 4 * MIB, 2 * MIB, 2 * MIB), 0);
+        let big = 1u64 << 40;
+        assert_eq!(allowed_overlap(big, big, big, big, big), big);
+    }
 }

@@ -40,6 +40,13 @@ public sealed class Config
     /// (runs p2off, p2c), the card at 5.9 GB of its 7.2 GB budget.
     /// </summary>
     public int StreamBudgetMb { get; set; } = 0;
+    /// <summary>
+    /// Larp's own switches (LARP_NAME → value, docs/environment-variables.md) given to the game at each start,
+    /// e.g. "LARP_STATE_DEDUP": "0". Written by hand in launcher.json: the launcher clears every LARP_* variable
+    /// it inherits, so this is the only way a switch reaches a game started from here. The folders, the log
+    /// level, the display mode and the pads stay the launcher's own.
+    /// </summary>
+    public Dictionary<string, string> Env { get; set; } = new();
 
     public string LarpExe => Path.Combine(LarpDir, "larp.exe");
     public string GameExe => Path.Combine(GameDir, "game_scarlett_master.exe");
@@ -562,6 +569,9 @@ public static class Game
         };
         foreach (var key in psi.Environment.Keys.Where(k => k.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)).ToList())
             psi.Environment.Remove(key);
+        // launcher.json's own switches first: what the launcher sets below wins over them.
+        var extra = (c.Env ?? new()).Where(e => e.Key.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(e.Value)).ToList();
+        foreach (var e in extra) psi.Environment[e.Key.Trim().ToUpperInvariant()] = e.Value.Trim();
         psi.Environment["LARP_GAME_DIR"] = c.GameDir;
         psi.Environment["LARP_CACHE_DIR"] = c.CacheDir;
         psi.Environment["LARP_DATA_DIR"] = c.DataDir;
@@ -572,7 +582,7 @@ public static class Game
         if (c.Pads == "xinput") psi.Environment["LARP_SDL_PATH"] = Path.Combine(c.LarpDir, "sans-sdl");
         if (c.PerfPanel) psi.Environment["LARP_PERF_OVERLAY"] = "1";
 
-        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}{budget}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; log {err}");
+        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}{budget}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; switches from launcher.json: {(extra.Count == 0 ? "none" : string.Join(", ", extra.Select(e => $"{e.Key.Trim().ToUpperInvariant()}={e.Value.Trim()}")))}; log {err}");
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("cmd ne démarre pas");
         return err;
     }
