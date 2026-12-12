@@ -665,10 +665,15 @@ fn latency_times() -> bool {
 /// last line ([`pads_read`]).
 static READS_OUTSIDE: AtomicU64 = AtomicU64::new(0);
 
+/// The tick whose first pad read's host state age was counted.
+static AGE_TICK: AtomicU64 = AtomicU64::new(0);
+
 /// The title has read a pad's current reading (`gameinput`), on any of its
-/// threads: the first read after a tick begins is that tick's
-/// [`Leg::Read`] ([`latency_times`]); one while no tick runs is counted.
-pub fn pads_read() {
+/// threads, `poll_age_us` after the poll thread last read the host: the
+/// first read after a tick begins is that tick's [`Leg::Read`]
+/// ([`latency_times`]) and its age is counted; one while no tick runs is
+/// counted.
+pub fn pads_read(poll_age_us: u64) {
     if !latency_times() {
         return;
     }
@@ -676,7 +681,13 @@ pub fn pads_read() {
         0 => {
             READS_OUTSIDE.fetch_add(1, Relaxed);
         }
-        frame => stamp(frame, Leg::Read),
+        frame => {
+            stamp(frame, Leg::Read);
+            if AGE_TICK.swap(frame, Relaxed) != frame {
+                let set = usize::from(DELAYED.load(Relaxed));
+                latency().legs[set][10].push(poll_age_us.min(u64::from(u32::MAX)) as u32);
+            }
+        }
     }
 }
 
@@ -718,7 +729,7 @@ struct Latency {
     frames: VecDeque<Stamps>,
     last_tick: Option<Instant>,
     /// Without and with [`tick_delay`]'s sleep.
-    legs: [[Vec<u32>; 10]; 2],
+    legs: [[Vec<u32>; 11]; 2],
     /// Processor cycles a microsecond, from the first tick's
     /// `QueryPerformanceCounter`-based clock against the time-stamp counter.
     first: Option<(Instant, u64)>,
@@ -852,7 +863,7 @@ fn latency_line() {
 }
 
 /// One state's [`latency_line`].
-fn latency_set_line(legs: &[Vec<u32>; 10], delayed: bool, delays: u64, delayed_us: u64, q: &dyn Fn(&Vec<u32>, f64) -> f64) {
+fn latency_set_line(legs: &[Vec<u32>; 11], delayed: bool, delays: u64, delayed_us: u64, q: &dyn Fn(&Vec<u32>, f64) -> f64) {
     let f = |i: usize| format!("{:.1}/{:.1}", q(&legs[i], 0.5), q(&legs[i], 0.9));
     let delay_mean_ms = if delayed && delays > 0 { delayed_us as f64 / delays as f64 / 1e3 } else { 0.0 };
     tracing::info!(
@@ -869,6 +880,7 @@ fn latency_set_line(legs: &[Vec<u32>; 10], delayed: bool, delays: u64, delayed_u
         tick_interval = %f(7),
         tick_to_pad_read = %f(8),
         pad_read_to_present = %f(9),
+        pad_state_age = %f(10),
         pad_reads_outside_ticks = READS_OUTSIDE.swap(0, Relaxed),
         nvapi_refused = REFUSED.load(Relaxed),
         "  latency legs (LARP_LATENCY_TIMES), p50/p90 ms"

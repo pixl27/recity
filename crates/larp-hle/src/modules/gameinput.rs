@@ -16,7 +16,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -207,7 +207,32 @@ const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
 const HISTORY: usize = 32;
-const POLL: Duration = Duration::from_millis(8);
+/// How often the poll thread reads the host's pads (`LARP_PAD_POLL_MS`, 1
+/// to 16, default 1): the state a game tick reads is at most this old
+/// (SDL's own thread reads the pads every millisecond, `sdl::TICK`).
+fn poll_every() -> Duration {
+    static EVERY: OnceLock<Duration> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let ms = std::env::var("LARP_PAD_POLL_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|ms| (1..=16).contains(ms))
+            .unwrap_or(1);
+        tracing::info!(ms, "input: the poll thread reads the host's pads every this many ms (LARP_PAD_POLL_MS)");
+        Duration::from_millis(ms)
+    })
+}
+
+/// The keyboard is read every this many polls, about every 8 ms: each
+/// read asks the system about some 240 keys.
+fn keys_every() -> u32 {
+    (8 / poll_every().as_millis().max(1) as u32).max(1)
+}
+
+/// When the poll thread last finished reading the host ([`now`]'s clock).
+static LAST_POLL_US: AtomicU64 = AtomicU64::new(0);
+/// How often the rumble thread sets the motors.
+const RUMBLE_POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
 /// Sticks: W/A/S/D left, I/J/K/L right; triggers Z and C.
@@ -991,6 +1016,8 @@ pub struct Hub {
     /// thread has not set yet: [`RUMBLE_SET`], the low motor's level << 16,
     /// the high's.
     rumble: [AtomicU64; PADS],
+    /// The keys held at the last read of the keyboard ([`keys_every`]).
+    keys: Mutex<Vec<KeyState>>,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -1023,6 +1050,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
+            keys: Mutex::new(Vec::new()),
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
@@ -1050,19 +1078,21 @@ impl Hub {
         let hub = Hub::new(source);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
-        hub.poll();
+        hub.poll(true);
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
             super::placement::title_thread();
+            let mut polls = 0u32;
             loop {
-                std::thread::sleep(POLL);
-                hub.poll();
+                std::thread::sleep(poll_every());
+                polls = polls.wrapping_add(1);
+                hub.poll(polls % keys_every() == 0);
             }
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
             loop {
-                std::thread::sleep(POLL);
+                std::thread::sleep(RUMBLE_POLL);
                 hub.rumble();
             }
         });
@@ -1084,8 +1114,10 @@ impl Hub {
         lock(&self.state)
     }
 
-    /// Reads the host once; device callbacks run on the calling thread.
-    fn poll(&self) {
+    /// Reads the host's pads once, and its keyboard if `read_keys` (else
+    /// the keys of its last read); device callbacks run on the calling
+    /// thread.
+    fn poll(&self, read_keys: bool) {
         stats::poll_begins();
         let (pads, keys) = {
             let asked = Instant::now();
@@ -1101,7 +1133,13 @@ impl Hub {
                 }
             }
             let typed = Instant::now();
-            let keys = source.keys();
+            let keys = if read_keys {
+                let keys = source.keys();
+                lock(&self.keys).clone_from(&keys);
+                keys
+            } else {
+                lock(&self.keys).clone()
+            };
             stats::poll_host(wait, typed.elapsed());
             (pads, keys)
         };
@@ -1113,6 +1151,7 @@ impl Hub {
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
+        LAST_POLL_US.store(now(), Ordering::Relaxed);
         self.deliver(events);
     }
 
@@ -1369,7 +1408,7 @@ fn counted(state: &State, device: Option<usize>, found: Option<&Ref>, current: b
             let newest = state.slots[index].sequence;
             stats::pad_reading(index, r.sequence, r.timestamp, newest, current);
             if current {
-                larp_gpu::reflex::pads_read();
+                larp_gpu::reflex::pads_read(now().saturating_sub(LAST_POLL_US.load(Ordering::Relaxed)));
             }
         }
         Some(_) => {}
