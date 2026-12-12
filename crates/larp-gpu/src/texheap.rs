@@ -88,28 +88,18 @@ fn allocator_flags() -> u32 {
     u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
 }
 
-/// Top-tier block sizes. Larger blocks amortize driver heap creation
-/// across bursts of streaming (the medium and large pools use half of it):
-/// taken when the card's budget is 6 GiB or more and at least 4 GiB of it
-/// is free when the first texture is placed; small blocks otherwise
-/// (VODKA v0.6.0, skuza-oss/vodka 88d765f7). `LARP_TEX_BLOCK_MB` (8 to
-/// 256) overrides it.
+/// Top-tier block sizes. Keep the branch's compact mode below a 10 GiB local budget.
 const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
-const BLOCK_STREAMING: u64 = 128 << 20;
 
-fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
+fn select_block_size(override_mb: Option<&str>, tight_budget: bool) -> u64 {
     if let Some(raw) = override_mb
         && let Ok(mb) = raw.trim().parse::<u64>()
         && (8..=256).contains(&mb)
     {
         return mb << 20;
     }
-    match figures {
-        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => BLOCK_STREAMING,
-        Some(_) => BLOCK_COMPACT,
-        None => BLOCK,
-    }
+    if tight_budget { BLOCK_COMPACT } else { BLOCK }
 }
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
@@ -132,7 +122,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
     // through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
-    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
+    let block = select_block_size(override_mb.as_deref(), crate::cardmem::tight_budget());
     let flags = allocator_flags();
     ALLOCATOR
         .get_or_init(|| {
@@ -250,21 +240,15 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK, BLOCK_COMPACT, BLOCK_STREAMING, select_block_size};
+    use super::{BLOCK, BLOCK_COMPACT, select_block_size};
 
     #[test]
-    fn streaming_blocks_require_budget_and_headroom() {
-        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 8 << 30 });
-        let small = card(5 << 30, 0);
-        let roomy = card(7 << 30, 1 << 30);
-        assert_eq!(select_block_size(None, None), BLOCK);
-        assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
-        assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
-        assert_eq!(select_block_size(Some("256"), small), 256 << 20);
-        assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
-        assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
+    fn heap_block_override_is_bounded() {
+        assert_eq!(select_block_size(None, true), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, false), BLOCK);
+        assert_eq!(select_block_size(Some(" 8 "), false), 8 << 20);
+        assert_eq!(select_block_size(Some("256"), true), 256 << 20);
+        assert_eq!(select_block_size(Some("7"), true), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some("257"), false), BLOCK);
     }
 }
