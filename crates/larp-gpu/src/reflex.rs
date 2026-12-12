@@ -58,9 +58,10 @@
 //! the host device is sure to be there, and is not loaded at all while the
 //! mode stays off.
 
-use std::collections::VecDeque;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -404,32 +405,211 @@ pub fn tick_begin() {
     delay_tick();
     TICK.store(frame, Relaxed);
     stamp(frame, Leg::Tick);
+    if tick_waits_wanted() {
+        TICK_WAITS.with_borrow_mut(Vec::clear);
+        IN_TICK.set(true);
+    }
     mark(api, frame, Kind::SimulationStart);
 }
 
-/// `LARP_TICK_DELAY=<ms>[,<seconds>]`: a fixed sleep of the update thread
-/// before each game tick, after the driver's (at most 100 ms), to measure
-/// how long the tick waits for the render thread: with `<seconds>`, only in
-/// every other period of that many seconds, and the latency legs
+/// The sleep before each game tick ([`tick_delay`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Delay {
+    /// This long.
+    Fixed(Duration),
+    /// What the ticks before waited for the render thread, less a margin
+    /// ([`steer`]).
+    Auto,
+}
+
+/// `LARP_TICK_DELAY=<ms>|auto[,<seconds>]`: a sleep of the update thread
+/// before each game tick, after the driver's: fixed (at most 100 ms), to
+/// measure how long the tick waits for the render thread, or `auto`, as
+/// long as the ticks before it waited for the render thread ([`steer`]), so
+/// the pads are read that much later and nothing is lost. With `<seconds>`,
+/// only in every other period of that many seconds, and the latency legs
 /// ([`latency_times`]) counted apart for the periods with and without it.
 /// Off by default.
-fn tick_delay() -> Option<(Duration, u64)> {
-    static DELAY: OnceLock<Option<(Duration, u64)>> = OnceLock::new();
+fn tick_delay() -> Option<(Delay, u64)> {
+    static DELAY: OnceLock<Option<(Delay, u64)>> = OnceLock::new();
     *DELAY.get_or_init(|| {
         let value = std::env::var("LARP_TICK_DELAY").ok()?;
-        let mut parts = value.split(',');
-        let ms: f64 = parts.next()?.trim().parse().ok()?;
-        let period: u64 = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let parsed = parse_tick_delay(&value);
+        if let Some((delay, period)) = parsed {
+            tracing::info!(
+                ?delay,
+                period_s = period,
+                "Reflex: a sleep before each game tick (LARP_TICK_DELAY), in every other period when one is given"
+            );
+        }
+        parsed
+    })
+}
+
+fn parse_tick_delay(value: &str) -> Option<(Delay, u64)> {
+    let mut parts = value.split(',');
+    let first = parts.next()?.trim();
+    let period: u64 = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+    let delay = if first.eq_ignore_ascii_case("auto") {
+        Delay::Auto
+    } else {
+        let ms: f64 = first.parse().ok()?;
         if !(ms > 0.0 && ms <= 100.0) {
             return None;
         }
-        tracing::info!(
-            ms,
-            period_s = period,
-            "Reflex: a fixed sleep before each game tick (LARP_TICK_DELAY), in every other period when one is given"
-        );
-        Some((Duration::from_secs_f64(ms / 1e3), period))
+        Delay::Fixed(Duration::from_secs_f64(ms / 1e3))
+    };
+    Some((delay, period))
+}
+
+/// `LARP_TICK_WAITS=1`, or [`tick_delay`] set: the title's waits on its
+/// update thread inside a tick are timed by the place in the title that made
+/// them ([`title_waited`], from the layer's `WaitForSingleObject(Ex)`), and
+/// logged with the latency legs. The layer puts its wait functions in only
+/// then.
+pub fn tick_waits_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        tick_delay().is_some() || std::env::var("LARP_TICK_WAITS").is_ok_and(|v| v.trim() == "1")
     })
+}
+
+thread_local! {
+    /// This thread is the update thread inside a tick.
+    static IN_TICK: Cell<bool> = const { Cell::new(false) };
+    /// The title's waits of this tick so far: place, begin, end.
+    static TICK_WAITS: RefCell<Vec<(usize, Instant, Instant)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A wait of the title's (`place`: its return address in the title)
+/// from `begin` to `end`, on the calling thread; counted when that is the
+/// update thread inside a tick ([`tick_waits_wanted`]).
+pub fn title_waited(place: usize, begin: Instant, end: Instant) {
+    if IN_TICK.get() {
+        TICK_WAITS.with_borrow_mut(|waits| {
+            if waits.len() < 256 {
+                waits.push((place, begin, end));
+            }
+        });
+    }
+}
+
+/// The wait for the render thread: the tick's last wait, if it ended this
+/// close to the flip.
+const LAST_WAIT_GAP: Duration = Duration::from_millis(1);
+
+/// `auto`: the sleep before the next tick, in microseconds ([`steer`]), the
+/// wait for the render thread it aims to leave, and its steps: up after a
+/// tick that waited longer than that, down after one that did not (so about
+/// one tick in nine waits less than the margin), and its most.
+static AUTO_US: AtomicU32 = AtomicU32::new(0);
+const AUTO_MARGIN_US: u32 = 1_500;
+const AUTO_UP_US: u32 = 200;
+const AUTO_DOWN_US: u32 = 1_600;
+const AUTO_MOST_US: u32 = 40_000;
+
+/// `auto`: the next sleep, from the one before and what the tick waited for
+/// the render thread (none: it did not wait, it was late).
+fn steer(sleep_us: u32, waited_us: Option<u32>) -> u32 {
+    match waited_us {
+        Some(w) if w > AUTO_MARGIN_US => (sleep_us + AUTO_UP_US).min(AUTO_MOST_US),
+        _ => sleep_us.saturating_sub(AUTO_DOWN_US),
+    }
+}
+
+/// The tick's waits, per state ([`DELAYED`]) since the last line: ticks
+/// counted, waits per tick, by place how many waits and their
+/// microseconds, and by place of the last wait before the flip its
+/// microseconds and its distance to the flip.
+#[derive(Default)]
+struct TickWaits {
+    ticks: u32,
+    waits: Vec<u32>,
+    sum_us: Vec<u32>,
+    all: HashMap<usize, Vec<u32>>,
+    last: HashMap<usize, (Vec<u32>, Vec<u32>)>,
+    none_before_flip: u32,
+}
+
+fn tick_waits() -> std::sync::MutexGuard<'static, [TickWaits; 2]> {
+    static WAITS: OnceLock<Mutex<[TickWaits; 2]>> = OnceLock::new();
+    WAITS.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// At the tick's flip, on the update thread: its waits counted, and with
+/// `auto` the next sleep steered by its wait for the render thread.
+fn waits_at_flip() {
+    if !tick_waits_wanted() {
+        return;
+    }
+    let now = Instant::now();
+    let waits = TICK_WAITS.with_borrow_mut(std::mem::take);
+    let last = waits.last().filter(|(_, _, end)| now.saturating_duration_since(*end) <= LAST_WAIT_GAP);
+    let waited_us = last.map(|(_, begin, end)| end.saturating_duration_since(*begin).as_micros() as u32);
+    let delayed = DELAYED.load(Relaxed);
+    if let Some((Delay::Auto, _)) = tick_delay()
+        && delayed
+    {
+        AUTO_US.store(steer(AUTO_US.load(Relaxed), waited_us), Relaxed);
+    }
+    let mut stats = tick_waits();
+    let s = &mut stats[usize::from(delayed)];
+    s.ticks += 1;
+    s.waits.push(waits.len() as u32);
+    s.sum_us.push(waits.iter().map(|(_, b, e)| e.saturating_duration_since(*b).as_micros() as u32).sum());
+    for (place, begin, end) in &waits {
+        s.all.entry(*place).or_default().push(end.saturating_duration_since(*begin).as_micros() as u32);
+    }
+    match waits.last() {
+        Some((place, begin, end)) => {
+            let entry = s.last.entry(*place).or_default();
+            entry.0.push(end.saturating_duration_since(*begin).as_micros() as u32);
+            entry.1.push(now.saturating_duration_since(*end).as_micros() as u32);
+        }
+        None => s.none_before_flip += 1,
+    }
+}
+
+/// The tick's waits of a state since the last line, for [`latency_line`].
+fn tick_waits_line(s: &TickWaits, delayed: bool, q: &dyn Fn(&Vec<u32>, f64) -> f64) {
+    if s.ticks == 0 {
+        return;
+    }
+    let mut last: Vec<_> = s.last.iter().collect();
+    last.sort_by_key(|(_, (durs, _))| std::cmp::Reverse(durs.len()));
+    let last: Vec<String> = last
+        .iter()
+        .take(3)
+        .map(|(place, (durs, gaps))| {
+            format!(
+                "{place:#x} x{} {:.1}/{:.1} ms, {:.2} ms before",
+                durs.len(),
+                q(durs, 0.5),
+                q(durs, 0.9),
+                q(gaps, 0.5)
+            )
+        })
+        .collect();
+    let mut all: Vec<_> = s.all.iter().map(|(place, durs)| (place, durs, durs.iter().map(|&d| u64::from(d)).sum::<u64>())).collect();
+    all.sort_by_key(|(_, _, total)| std::cmp::Reverse(*total));
+    let all: Vec<String> = all
+        .iter()
+        .take(5)
+        .map(|(place, durs, total)| {
+            format!("{place:#x} x{} {:.1} ms/tick p50 {:.2}", durs.len(), *total as f64 / 1e3 / f64::from(s.ticks), q(durs, 0.5))
+        })
+        .collect();
+    tracing::info!(
+        delayed,
+        ticks = s.ticks,
+        waits_per_tick = format_args!("{:.1}", q(&s.waits, 0.5) * 1e3),
+        waited_per_tick = format_args!("{:.1}/{:.1}", q(&s.sum_us, 0.5), q(&s.sum_us, 0.9)),
+        no_wait_before_flip = s.none_before_flip,
+        auto_sleep_ms = format_args!("{:.1}", f64::from(AUTO_US.load(Relaxed)) / 1e3),
+        last_before_flip = %last.join("; "),
+        most = %all.join("; "),
+        "  tick waits (LARP_TICK_WAITS): per place in the title"
+    );
 }
 
 /// Whether the last tick slept [`tick_delay`]'s sleep; its sleeps since the
@@ -447,12 +627,19 @@ fn delay_tick() {
         None => false,
     };
     DELAYED.store(on, Relaxed);
-    if let (true, Some((delay, _))) = (on, tick_delay()) {
-        let _zone = larp_tracy::zone!("Reflex: the fixed sleep before the game tick (LARP_TICK_DELAY)");
+    let delay = match tick_delay() {
+        Some((Delay::Fixed(delay), _)) => delay,
+        Some((Delay::Auto, _)) => Duration::from_micros(u64::from(AUTO_US.load(Relaxed))),
+        None => Duration::ZERO,
+    };
+    if on && !delay.is_zero() {
+        let _zone = larp_tracy::zone!("Reflex: the sleep before the game tick (LARP_TICK_DELAY)");
         let before = Instant::now();
         std::thread::sleep(delay);
         DELAYS.fetch_add(1, Relaxed);
         DELAYED_US.fetch_add(before.elapsed().as_micros() as u64, Relaxed);
+    } else if on {
+        DELAYS.fetch_add(1, Relaxed);
     }
 }
 
@@ -632,6 +819,12 @@ fn latency_line() {
         }
         latency_set_line(legs, set == 1, delays, delayed_us, &q);
     }
+    if tick_waits_wanted() {
+        let waits = std::mem::take(&mut *tick_waits());
+        for (set, s) in waits.iter().enumerate() {
+            tick_waits_line(s, set == 1, &q);
+        }
+    }
 }
 
 /// One state's [`latency_line`].
@@ -664,6 +857,7 @@ fn slept(us: u64) {
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
+    IN_TICK.set(false);
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
@@ -678,6 +872,7 @@ pub fn tick_end() {
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
     if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame {
+        waits_at_flip();
         stamp(frame, Leg::Flip);
         if BUILT.swap(frame, Relaxed) != 0 {
             NOT_BEGUN.fetch_add(1, Relaxed);
@@ -841,5 +1036,30 @@ mod tests {
         assert!(!parse_sleep_enabled(Some("off")));
         assert!(!parse_sleep_enabled(Some("FALSE")));
         assert!(!parse_sleep_enabled(Some(" no ")));
+    }
+}
+
+#[cfg(test)]
+mod tick_delay_tests {
+    use super::*;
+
+    #[test]
+    fn the_tick_delay_reads_a_fixed_time_or_auto_with_a_period() {
+        assert_eq!(parse_tick_delay("25"), Some((Delay::Fixed(Duration::from_millis(25)), 0)));
+        assert_eq!(parse_tick_delay(" auto , 5"), Some((Delay::Auto, 5)));
+        assert_eq!(parse_tick_delay("AUTO"), Some((Delay::Auto, 0)));
+        assert_eq!(parse_tick_delay("0"), None);
+        assert_eq!(parse_tick_delay("101"), None);
+        assert_eq!(parse_tick_delay("x"), None);
+    }
+
+    #[test]
+    fn auto_goes_up_slowly_while_the_tick_waits_and_down_fast_when_it_does_not() {
+        assert_eq!(steer(0, Some(20_000)), AUTO_UP_US);
+        assert_eq!(steer(10_000, Some(AUTO_MARGIN_US + 1)), 10_000 + AUTO_UP_US);
+        assert_eq!(steer(10_000, Some(AUTO_MARGIN_US)), 10_000 - AUTO_DOWN_US);
+        assert_eq!(steer(10_000, None), 10_000 - AUTO_DOWN_US);
+        assert_eq!(steer(1_000, None), 0);
+        assert_eq!(steer(AUTO_MOST_US, Some(30_000)), AUTO_MOST_US);
     }
 }

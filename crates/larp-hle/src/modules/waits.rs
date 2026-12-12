@@ -146,28 +146,55 @@ fn wait_ex_with_spin(
     wait_with_spin(timeout_ms, spin_us, |timeout| wait(timeout, alertable))
 }
 
-/// The title's WaitForSingleObject, with the optional poll-before-block path.
-extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
-    wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
-        host_wait_for_single_object(handle, timeout)
-    })
+/// The title's place of a call, from its return address (0: above the title).
+fn place(caller: usize) -> usize {
+    runtime::main_image().and_then(|base| caller.checked_sub(base)).unwrap_or(0)
 }
 
-/// The title's WaitForSingleObjectEx; alertable waits are never polled.
-extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
-    wait_ex_with_spin(
+/// The title's WaitForSingleObject, with the optional poll-before-block
+/// path; the return address goes along as a third argument.
+#[unsafe(naked)]
+extern "system" fn WaitForSingleObject(_handle: HANDLE, _timeout_ms: u32) -> u32 {
+    core::arch::naked_asm!("mov r8, [rsp]", "jmp {from}", from = sym wait_from)
+}
+
+/// `WaitForSingleObject` called from `caller`, timed for the tick's waits
+/// (`larp_gpu::reflex::title_waited`).
+extern "system" fn wait_from(handle: HANDLE, timeout_ms: u32, caller: usize) -> u32 {
+    let begin = Instant::now();
+    let result = wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
+        host_wait_for_single_object(handle, timeout)
+    });
+    larp_gpu::reflex::title_waited(place(caller), begin, Instant::now());
+    result
+}
+
+/// The title's WaitForSingleObjectEx; alertable waits are never polled. The
+/// return address goes along as a fourth argument.
+#[unsafe(naked)]
+extern "system" fn WaitForSingleObjectEx(_handle: HANDLE, _timeout_ms: u32, _alertable: i32) -> u32 {
+    core::arch::naked_asm!("mov r9, [rsp]", "jmp {from}", from = sym wait_ex_from)
+}
+
+/// `WaitForSingleObjectEx` called from `caller`, timed as [`wait_from`].
+extern "system" fn wait_ex_from(handle: HANDLE, timeout_ms: u32, alertable: i32, caller: usize) -> u32 {
+    let begin = Instant::now();
+    let result = wait_ex_with_spin(
         timeout_ms,
         wait_spin_us(),
         alertable,
         |timeout, alertable| unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) },
-    )
+    );
+    larp_gpu::reflex::title_waited(place(caller), begin, Instant::now());
+    result
 }
 
 pub(crate) fn module() -> HleModule {
     let mut exports = vec![hle_export!(Sleep)];
-    // Do not install wait hooks at all unless explicitly enabled. The default
-    // path therefore adds no per-wait branch or atomic read.
-    if wait_spin_us() != 0 {
+    // Do not install wait hooks at all unless explicitly enabled (a spin, or
+    // the tick's waits timed: `larp_gpu::reflex::tick_waits_wanted`). The
+    // default path therefore adds no per-wait branch or atomic read.
+    if wait_spin_us() != 0 || larp_gpu::reflex::tick_waits_wanted() {
         exports.push(hle_export!(WaitForSingleObject));
         exports.push(hle_export!(WaitForSingleObjectEx));
     }
