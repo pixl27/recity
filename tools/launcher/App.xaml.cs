@@ -32,7 +32,7 @@ public partial class App : Application
             }
             try
             {
-                Choices.Read(Ini.Open(config.SettingsFile), MenuFile.Open(MenuFile.Beside(config.SettingsFile))).Write(config.SettingsFile);
+                Choices.Read(Ini.Open(config.SettingsFile), MenuFile.Open(MenuFile.Beside(config.SettingsFile)), config.LarpDir).Write(config.SettingsFile, config.LarpDir);
                 Game.Start(config);
                 Shutdown(0);
             }

@@ -134,6 +134,7 @@
               </StackPanel>
               <Grid x:Name="RowFps" Margin="0,0,0,14"/>
               <Grid x:Name="RowFg" Margin="0,0,0,14"/>
+              <Grid x:Name="RowTimes" Margin="0,0,0,14"/>
               <Grid x:Name="RowPacing" Margin="0,0,0,14"/>
               <Grid x:Name="RowVsync" Margin="0,0,0,14"/>
               <Grid x:Name="RowReflex"/>

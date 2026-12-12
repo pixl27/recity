@@ -24,14 +24,16 @@ public partial class MainWindow : Window
     // The choices, as larp's settings file names them.
     Choices c = new();
     readonly List<RadioButton> fgButtons = new();
+    readonly List<RadioButton> timesButtons = new();
     readonly List<RadioButton> pacingButtons = new();
     // What sets each row back to its value, after the files were read again; no choice is made meanwhile.
     readonly List<Action> syncs = new();
     bool syncing;
     // The settings files' time when last read or written here: changed since, they are read again.
     DateTime stamp;
-    // Whether dlssg_for_sm86 is beside larp.exe (DlssFg), read once when the window opens.
-    bool dlssFg;
+    // Whether dlssg_for_sm86 is beside larp.exe (DlssFg), and its XeSS kernels, read once when the window opens.
+    bool dlssFg, xessFg;
+    const string XessFgTip = "Intel XeSS-FG par le même proxy (dlssg_for_sm86). Mesuré le 12/12 : mêmes fps et même délai que DLSS, 0,3 à 0,4 ms de carte en moins par image du jeu ; aux virages un halo doux au lieu des bords en escalier de DLSS";
     const string DlssFgTip = "DLSS Frame Generation sur la RTX 3060 Ti par dlssg_for_sm86 (proxy winmm.dll à côté de larp.exe)";
     // NVIDIA's shader heap: its choices, the card, and whether a change is being made.
     readonly List<RadioButton> heapButtons = new();
@@ -50,6 +52,7 @@ public partial class MainWindow : Window
         if (ini.Get("fullscreen") is "on" or "off") { config.Fullscreen = ini.Get("fullscreen") == "on"; config.Save(); }
         Read();
         dlssFg = DlssFg.Ready(config.LarpDir);
+        xessFg = DlssFg.XessReady(config.LarpDir);
         Build();
         Loaded += (_, _) => { Animate(); Refresh(); ReadHeap(); };
         // Changed outside (larp's own menu, the notepad of the settings.ini button): shown as the files stand.
@@ -61,13 +64,13 @@ public partial class MainWindow : Window
 
     void Read()
     {
-        c = Choices.Read(ini, MenuFile.Open(MenuFile.Beside(config.SettingsFile)));
+        c = Choices.Read(ini, MenuFile.Open(MenuFile.Beside(config.SettingsFile)), config.LarpDir);
         stamp = Stamp();
     }
 
     void Write()
     {
-        c.Write(config.SettingsFile);
+        c.Write(config.SettingsFile, config.LarpDir);
         stamp = Stamp();
     }
 
@@ -83,7 +86,10 @@ public partial class MainWindow : Window
         DateTime At(string file) { try { return File.Exists(file) ? File.GetLastWriteTimeUtc(file) : DateTime.MinValue; } catch { return DateTime.MinValue; } }
         var a = At(config.SettingsFile);
         var b = At(MenuFile.Beside(config.SettingsFile));
-        return a > b ? a : b;
+        // The proxy's INI names the engine of DLSS / XeSS.
+        var e = At(DlssFg.IniFile(config.LarpDir));
+        if (b > a) a = b;
+        return e > a ? e : a;
     }
 
     /// <summary>The files read again and every row set to what they say.</summary>
@@ -186,13 +192,25 @@ public partial class MainWindow : Window
                 ("40", "40", false, "Mesuré le 06/12 : 23 fps au lieu de 30, ombres en blocs et cheveux de Lucia dorés"),
                 ("60", "60", false, "Même mode que 40 : désactivé"),
                 ("default", "Jeu", true, "La valeur du jeu")));
-        Row(RowFg, "Génération d'images", "Une image créée entre deux du jeu : 30 → 60 affichées.",
+        Row(RowFg, "Génération d'images", "Des images créées entre deux du jeu. DLSS et XeSS : mêmes fps et même délai, XeSS coûte un peu moins à la carte (mesuré ici). Compte au prochain lancement.",
             Seg(() => c.Fg, v => { c.Fg = v; FgEnabled(); Keep(); }, fgButtons,
                 ("off", "Off", true, ""),
-                ("fsr", "FSR 2x", true, "AMD FSR frame generation : marche sur la RTX 3060 Ti (mesuré : 60 images/s pour 30 du jeu)"),
-                ("dlss", "DLSS 2x", dlssFg, dlssFg ? DlssFgTip
+                ("fsr", "FSR", true, "AMD FSR frame generation, une image entre deux : marche sur la RTX 3060 Ti (mesuré : 60 images/s pour 30 du jeu)"),
+                ("dlss", "DLSS", dlssFg, dlssFg ? DlssFgTip
                     : "DLSS Frame Generation sur RTX 30 : il faut dlssg_for_sm86 à côté de larp.exe (install-jeu.ps1 le pose) ; manque "
-                      + string.Join(", ", DlssFg.Missing(config.LarpDir)))));
+                      + string.Join(", ", DlssFg.Missing(config.LarpDir))),
+                ("xess", "XeSS", xessFg, xessFg ? XessFgTip
+                    : "Intel XeSS-FG : il faut dlssg_for_sm86 et son dossier dlssg_sm86\\xefg à côté de larp.exe")));
+        // A file's 5x or 6x (DLSS only) is larp's menu's: shown here only when the file has it.
+        var times = new List<(string, string, bool, string)>
+        {
+            ("2x", "2x", true, "Une image créée par image du jeu. Mesuré ici en marchant : 55 images affichées par seconde, l'image du jeu montrée 17 ms après qu'elle est prête"),
+            ("3x", "3x", true, "Deux images créées : 81 affichées par seconde, pour environ 6 ms de délai et 1 ms par image du jeu en plus"),
+            ("4x", "4x", true, "Trois images créées : 105 par seconde, plus que les 100 Hz de ton écran ; 10 ms de délai de plus qu'en 2x"),
+        };
+        if (c.Times is "5x" or "6x") times.Add((c.Times, c.Times, true, "Choisi dans le fichier : DLSS seulement"));
+        Row(RowTimes, "Images affichées par image du jeu", "Pour DLSS et XeSS ; FSR en crée toujours une. Plus haut : plus fluide à l'œil, un peu plus de délai à la manette.",
+            Seg(() => c.Times, v => { c.Times = v; Keep(); }, timesButtons, times.ToArray()));
         // The held choices (1 to 4) are larp's menu's: shown here only when the file has one.
         var held = c.More("frame_pacing") is "1" or "2" or "3" or "4" ? c.More("frame_pacing") : "";
         var pacing = new List<(string, string, bool, string)>
@@ -277,8 +295,11 @@ public partial class MainWindow : Window
         foreach (var b in fgButtons)
             if ((string)b.Tag == "fsr") b.IsEnabled = c.Upscaler != "off";
             else if ((string)b.Tag == "dlss") b.IsEnabled = c.Upscaler != "off" && dlssFg;
-        if ((c.Upscaler == "off" && c.Fg != "off") || (c.Fg == "dlss" && !dlssFg))
+            else if ((string)b.Tag == "xess") b.IsEnabled = c.Upscaler != "off" && xessFg;
+        if ((c.Upscaler == "off" && c.Fg != "off") || (c.Fg == "dlss" && !dlssFg) || (c.Fg == "xess" && !xessFg))
             fgButtons.First(b => (string)b.Tag == "off").IsChecked = true;
+        // The multiplier is DLSS's and XeSS's; its value stays as it is for the others.
+        foreach (var b in timesButtons) b.IsEnabled = c.Fg is "dlss" or "xess" && c.Upscaler != "off";
         // The pacing of generated pictures means nothing without them; its value stays as it is.
         foreach (var b in pacingButtons) b.IsEnabled = c.Fg != "off" && c.Upscaler != "off";
     }
@@ -300,7 +321,7 @@ public partial class MainWindow : Window
             });
         }
         Chip(c.Fps == "default" ? "FPS du jeu" : $"{c.Fps} FPS");
-        Chip(c.Upscaler == "off" ? "Sans FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => "DLSS FG 2x", _ => "Sans FG" });
+        Chip(c.Upscaler == "off" ? "Sans FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => $"DLSS FG {c.Times}", "xess" => $"XeSS FG {c.Times}", _ => "Sans FG" });
         if (c.Upscaler != "off" && c.Fg != "off" && c.More("frame_pacing") is not ("off" or "default"))
             Chip(c.More("frame_pacing") == "auto" ? "Cadence auto" : $"Tenu {c.More("frame_pacing")}");
         Chip(c.Vsync ? "VSync" : "Sans VSync");

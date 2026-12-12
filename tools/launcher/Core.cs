@@ -298,8 +298,11 @@ public sealed class Choices
     static readonly Dictionary<string, string> OldKeys = new() { ["object_detail_distance"] = "lod_scale" };
     readonly Dictionary<string, string> more = new();
     readonly HashSet<string> moreChanged = new();
-    /// <summary>The frames generated to each of the title's that the file asks for (2x to 6x), kept when it is more than one.</summary>
-    string times = "2x";
+    /// <summary>
+    /// The pictures shown to each of the title's (2x to 4x here; a file's 5x or 6x is kept). FSR makes one
+    /// whatever this says.
+    /// </summary>
+    public string Times = "2x";
 
     public string More(string key) => more.TryGetValue(key, out var v) ? v : MenuKeys.Contains(key) ? "auto" : "default";
 
@@ -329,14 +332,19 @@ public sealed class Choices
         moreChanged.Add(key);
     }
 
-    public static Choices Read(Ini ini, MenuFile menu)
+    /// <summary>
+    /// `larpDir`, the folder of larp.exe, tells DLSS from XeSS: larp's settings name `dlss` for both, the
+    /// proxy's own INI there names the engine (DlssFg.Engine).
+    /// </summary>
+    public static Choices Read(Ini ini, MenuFile menu, string? larpDir = null)
     {
         string V(string key, string fallback) { var v = ini.Get(key); return v == "default" ? fallback : v; }
         var c = Core(ini, V);
         foreach (var key in MoreKeys) c.more[key] = OldKeys.TryGetValue(key, out var old) ? ini.Get(key, old) : ini.Get(key);
         foreach (var key in MenuKeys) c.more[key] = menu.Get(key) ?? "auto";
         var asked = ini.Get("frame_generation");
-        if (asked is "3x" or "4x" or "5x" or "6x") c.times = asked;
+        if (asked is "3x" or "4x" or "5x" or "6x") c.Times = asked;
+        if (c.Fg == "dlss" && larpDir is not null && DlssFg.Engine(larpDir) == "xess") c.Fg = "xess";
         return c;
     }
 
@@ -356,12 +364,20 @@ public sealed class Choices
         };
     }
 
-    public void Write(string settingsFile)
+    public void Write(string settingsFile, string? larpDir = null)
     {
         var ini = Ini.Open(settingsFile);
         ini.Set("frame_rate", Fps);
-        ini.Set("frame_generation", Fg == "off" || Upscaler == "off" ? "off" : times);
-        if (Fg != "off") ini.Set("frame_generator", Fg);
+        // XeSS-FG makes three pictures at most (the proxy's limit).
+        if (Fg == "xess" && Times is "5x" or "6x") Times = "4x";
+        ini.Set("frame_generation", Fg == "off" || Upscaler == "off" ? "off" : Times);
+        // XeSS is the proxy's engine behind larp's `dlss` generator.
+        if (Fg != "off") ini.Set("frame_generator", Fg == "xess" ? "dlss" : Fg);
+        if (larpDir is not null && Fg is "dlss" or "xess")
+        {
+            try { DlssFg.SetEngine(larpDir, Fg); }
+            catch (Exception e) { Log.Line($"dlssg_sm86.ini not written: {e.Message}"); }
+        }
         ini.Set("vsync", Vsync ? "on" : "off");
         // The full screen switch of earlier builds: larp names it display_mode now, given at the start
         // (Game.Start); the old line is a key larp no longer knows.
@@ -380,7 +396,7 @@ public sealed class Choices
         foreach (var key in MenuKeys.Where(moreChanged.Contains)) menu.Set(key, more[key] == "auto" ? null : more[key]);
         menu.Save();
         var others = string.Join(", ", MoreKeys.Concat(MenuKeys).Where(moreChanged.Contains).Select(k => $"{k} {more[k]}"));
-        Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}, vsync {Vsync}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}{(others.Length > 0 ? "; changed here: " + others : "")}");
+        Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}{(Fg is "dlss" or "xess" ? " " + Times : "")}, vsync {Vsync}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}{(others.Length > 0 ? "; changed here: " + others : "")}");
     }
 }
 
@@ -406,6 +422,91 @@ public static class DlssFg
     public static List<string> Missing(string larpDir) => Files.Where(f => !File.Exists(Path.Combine(larpDir, f))).ToList();
 
     public static bool Ready(string larpDir) => Missing(larpDir).Count == 0;
+
+    /// <summary>
+    /// The proxy's other engine, Intel XeSS-FG run by its own kernels (no libxess_fg.dll): the same files plus
+    /// these. NVIDIA's runtime still makes the feature and larp presents as with DLSS; only what makes the
+    /// pictures in between changes. Measured on 12/12 (RTX 3060 Ti): same title fps and display delay as DLSS
+    /// at the same multiplier, 0.26 ms (2x) to 0.43 ms (3x) less card time a title frame.
+    /// </summary>
+    static readonly string XessKernels = Path.Combine("dlssg_sm86", "xefg", "xefg_kernels.dll");
+
+    public static bool XessReady(string larpDir) => Ready(larpDir) && File.Exists(Path.Combine(larpDir, XessKernels));
+
+    public static string IniFile(string larpDir) => Path.Combine(larpDir, "dlssg_sm86.ini");
+
+    /// <summary>The index of the `Engine` line of [FrameGeneration] in `lines` (-1: none) and of the section's header (-1: none).</summary>
+    static (int line, int header) EngineLine(string[] lines)
+    {
+        int header = -1;
+        bool inside = false;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var t = lines[i].Trim();
+            if (t.StartsWith('['))
+            {
+                inside = t.StartsWith("[FrameGeneration]", StringComparison.OrdinalIgnoreCase);
+                if (inside) header = i;
+                continue;
+            }
+            if (!inside || t.Length == 0 || t[0] == ';' || t[0] == '#') continue;
+            int eq = t.IndexOf('=');
+            if (eq > 0 && t[..eq].Trim().Equals("Engine", StringComparison.OrdinalIgnoreCase)) return (i, header);
+        }
+        return (-1, header);
+    }
+
+    /// <summary>The engine the proxy's INI names: `xess`, or `dlss` (its default, also for a file not there).</summary>
+    public static string Engine(string larpDir)
+    {
+        try
+        {
+            var file = IniFile(larpDir);
+            if (!File.Exists(file)) return "dlss";
+            var lines = File.ReadAllText(file).Split('\n');
+            var (at, _) = EngineLine(lines);
+            if (at < 0) return "dlss";
+            var value = lines[at][(lines[at].IndexOf('=') + 1)..];
+            int cut = value.IndexOfAny(new[] { ';', '#' });
+            if (cut >= 0) value = value[..cut];
+            return value.Trim().Equals("XeSS", StringComparison.OrdinalIgnoreCase) ? "xess" : "dlss";
+        }
+        catch (Exception e) { Log.Line($"dlssg_sm86.ini not read: {e.Message}"); return "dlss"; }
+    }
+
+    /// <summary>
+    /// Names `engine` (`dlss` or `xess`) in the proxy's INI: its one `Engine=` line replaced, every other byte
+    /// kept (line endings, comments, a byte order mark). The proxy reads the file when the game starts. True
+    /// when the file changed; a file already naming it is not written.
+    /// </summary>
+    public static bool SetEngine(string larpDir, string engine)
+    {
+        var file = IniFile(larpDir);
+        if (!File.Exists(file) || Engine(larpDir) == engine) return false;
+        var bytes = File.ReadAllBytes(file);
+        bool mark = bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
+        var lines = new UTF8Encoding(false).GetString(bytes, mark ? 3 : 0, bytes.Length - (mark ? 3 : 0)).Split('\n');
+        var wanted = "Engine=" + (engine == "xess" ? "XeSS" : "DLSS");
+        var (at, header) = EngineLine(lines);
+        // A line keeps its own carriage return; a line put in takes that of the line it follows.
+        static string End(string line) => line.EndsWith('\r') ? "\r" : "";
+        var list = lines.ToList();
+        if (at >= 0) list[at] = wanted + End(lines[at]);
+        else if (header >= 0) list.Insert(header + 1, wanted + End(lines[header]));
+        else
+        {
+            var end = lines.Length > 1 ? End(lines[0]) : "\r";
+            if (list.Count > 0 && list[^1].Length == 0) list.RemoveAt(list.Count - 1);
+            list.Add("[FrameGeneration]" + end);
+            list.Add(wanted + end);
+            list.Add("");
+        }
+        var tmp = file + ".new";
+        File.WriteAllText(tmp, string.Join("\n", list), new UTF8Encoding(mark));
+        File.Move(tmp, file, true);
+        Log.Line($"dlssg_sm86.ini: {wanted}");
+        return true;
+    }
 }
 
 /// <summary>One thing a start needs, and whether it is there; `Miss` says what is wrong when it is not.</summary>
@@ -554,6 +655,8 @@ public static class Checks
             new("DLSS", File.Exists(dlss), dlss, false),
             new("DLSS FG (dlssg_sm86)", DlssFg.Ready(c.LarpDir), Path.Combine(c.LarpDir, "dlssg_sm86"), false,
                 "manque " + string.Join(", ", DlssFg.Missing(c.LarpDir))),
+            new("XeSS FG (dlssg_sm86)", DlssFg.XessReady(c.LarpDir), Path.Combine(c.LarpDir, "dlssg_sm86", "xefg"), false,
+                "manque xefg_kernels.dll ou le proxy"),
             new("SDL3 (manettes)", File.Exists(sdl), sdl, false),
         };
         // Shown once read, and only where there is an NVIDIA driver to ask.
