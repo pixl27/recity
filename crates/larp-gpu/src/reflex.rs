@@ -62,7 +62,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 
@@ -401,9 +401,59 @@ pub fn tick_begin() {
         }
         slept(before.elapsed().as_micros() as u64);
     }
+    delay_tick();
     TICK.store(frame, Relaxed);
     stamp(frame, Leg::Tick);
     mark(api, frame, Kind::SimulationStart);
+}
+
+/// `LARP_TICK_DELAY=<ms>[,<seconds>]`: a fixed sleep of the update thread
+/// before each game tick, after the driver's (at most 100 ms), to measure
+/// how long the tick waits for the render thread: with `<seconds>`, only in
+/// every other period of that many seconds, and the latency legs
+/// ([`latency_times`]) counted apart for the periods with and without it.
+/// Off by default.
+fn tick_delay() -> Option<(Duration, u64)> {
+    static DELAY: OnceLock<Option<(Duration, u64)>> = OnceLock::new();
+    *DELAY.get_or_init(|| {
+        let value = std::env::var("LARP_TICK_DELAY").ok()?;
+        let mut parts = value.split(',');
+        let ms: f64 = parts.next()?.trim().parse().ok()?;
+        let period: u64 = parts.next().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        if !(ms > 0.0 && ms <= 100.0) {
+            return None;
+        }
+        tracing::info!(
+            ms,
+            period_s = period,
+            "Reflex: a fixed sleep before each game tick (LARP_TICK_DELAY), in every other period when one is given"
+        );
+        Some((Duration::from_secs_f64(ms / 1e3), period))
+    })
+}
+
+/// Whether the last tick slept [`tick_delay`]'s sleep; its sleeps since the
+/// last line and their microseconds.
+static DELAYED: AtomicBool = AtomicBool::new(false);
+static DELAYS: AtomicU64 = AtomicU64::new(0);
+static DELAYED_US: AtomicU64 = AtomicU64::new(0);
+
+/// [`tick_delay`]'s sleep, when it is on and in a period of it.
+fn delay_tick() {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let on = match tick_delay() {
+        Some((_, 0)) => true,
+        Some((_, period)) => (START.get_or_init(Instant::now).elapsed().as_secs() / period) % 2 == 1,
+        None => false,
+    };
+    DELAYED.store(on, Relaxed);
+    if let (true, Some((delay, _))) = (on, tick_delay()) {
+        let _zone = larp_tracy::zone!("Reflex: the fixed sleep before the game tick (LARP_TICK_DELAY)");
+        let before = Instant::now();
+        std::thread::sleep(delay);
+        DELAYS.fetch_add(1, Relaxed);
+        DELAYED_US.fetch_add(before.elapsed().as_micros() as u64, Relaxed);
+    }
 }
 
 /// `LARP_LATENCY_TIMES=1`: each ticked frame's moments, by its number, from
@@ -446,6 +496,8 @@ struct Stamps {
     frame: u64,
     at: [Option<Instant>; 5],
     cycles: [u64; 2],
+    /// Its tick slept [`tick_delay`]'s sleep.
+    delayed: bool,
 }
 
 /// The frames in flight ([`Stamps`]), the last tick's moment, and since the
@@ -456,7 +508,8 @@ struct Stamps {
 struct Latency {
     frames: VecDeque<Stamps>,
     last_tick: Option<Instant>,
-    legs: [Vec<u32>; 8],
+    /// Without and with [`tick_delay`]'s sleep.
+    legs: [[Vec<u32>; 8]; 2],
     /// Processor cycles a microsecond, from the first tick's
     /// `QueryPerformanceCounter`-based clock against the time-stamp counter.
     first: Option<(Instant, u64)>,
@@ -496,13 +549,14 @@ fn stamp(frame: u64, leg: Leg) {
     };
     let mut l = latency();
     if let Leg::Tick = leg {
+        let delayed = DELAYED.load(Relaxed);
         // SAFETY: reads the time-stamp counter.
         let tsc = unsafe { core::arch::x86_64::_rdtsc() };
         l.first.get_or_insert((now, tsc));
         if let Some(before) = l.last_tick.replace(now) {
-            l.legs[7].push(now.duration_since(before).as_micros() as u32);
+            l.legs[usize::from(delayed)][7].push(now.duration_since(before).as_micros() as u32);
         }
-        l.frames.push_back(Stamps { frame, at: [Some(now), None, None, None, None], cycles: [cycles, 0] });
+        l.frames.push_back(Stamps { frame, at: [Some(now), None, None, None, None], cycles: [cycles, 0], delayed });
         while l.frames.len() > 16 {
             l.frames.pop_front();
         }
@@ -535,9 +589,10 @@ fn stamp(frame: u64, leg: Leg) {
         _ => None,
     };
     let [tick, flip, posted, submit, present] = s.at;
+    let set = usize::from(s.delayed);
     let mut push = |i: usize, v: Option<u32>| {
         if let Some(v) = v {
-            l.legs[i].push(v);
+            l.legs[set][i].push(v);
         }
     };
     let to_flip = us(tick, flip);
@@ -560,7 +615,7 @@ fn latency_line() {
     if !latency_times() {
         return;
     }
-    let legs = std::mem::take(&mut latency().legs);
+    let sets = std::mem::take(&mut latency().legs);
     let q = |v: &Vec<u32>, p: f64| -> f64 {
         if v.is_empty() {
             return f64::NAN;
@@ -569,8 +624,23 @@ fn latency_line() {
         v.sort_unstable();
         f64::from(v[((v.len() - 1) as f64 * p) as usize]) / 1e3
     };
+    let delays = DELAYS.swap(0, Relaxed);
+    let delayed_us = DELAYED_US.swap(0, Relaxed);
+    for (set, legs) in sets.iter().enumerate() {
+        if set == 1 && legs[6].is_empty() && legs[7].is_empty() {
+            continue;
+        }
+        latency_set_line(legs, set == 1, delays, delayed_us, &q);
+    }
+}
+
+/// One state's [`latency_line`].
+fn latency_set_line(legs: &[Vec<u32>; 8], delayed: bool, delays: u64, delayed_us: u64, q: &dyn Fn(&Vec<u32>, f64) -> f64) {
     let f = |i: usize| format!("{:.1}/{:.1}", q(&legs[i], 0.5), q(&legs[i], 0.9));
+    let delay_mean_ms = if delayed && delays > 0 { delayed_us as f64 / delays as f64 / 1e3 } else { 0.0 };
     tracing::info!(
+        delayed,
+        delay_mean_ms = format_args!("{delay_mean_ms:.2}"),
         frames = legs[6].len(),
         tick_to_flip = %f(0),
         update_busy = %f(1),
