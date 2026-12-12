@@ -402,7 +402,187 @@ pub fn tick_begin() {
         slept(before.elapsed().as_micros() as u64);
     }
     TICK.store(frame, Relaxed);
+    stamp(frame, Leg::Tick);
     mark(api, frame, Kind::SimulationStart);
+}
+
+/// `LARP_LATENCY_TIMES=1`: each ticked frame's moments, by its number, from
+/// its tick (after the driver's sleep: where the job graph reads the pads)
+/// to its present, and per frame line the p50 / p90 of each leg
+/// ([`latency_line`]). Off by default.
+fn latency_times() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_LATENCY_TIMES").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "Reflex: latency legs on (LARP_LATENCY_TIMES): tick (pads read) -> heaps flipped -> render thread \
+                 begins -> origin event -> present, per ticked frame"
+            );
+        }
+        on
+    })
+}
+
+/// The moments of a ticked frame [`stamp`] takes.
+#[derive(Clone, Copy)]
+enum Leg {
+    /// Its tick begins (after the driver's sleep).
+    Tick = 0,
+    /// The update thread flips the frame heaps: the render thread has
+    /// finished the frame before and this one is built.
+    Flip = 1,
+    /// The render thread posts its token item (begins it).
+    Posted = 2,
+    /// The submit thread runs that item (the origin event).
+    Submit = 3,
+    /// Its present begins.
+    Present = 4,
+}
+
+/// A ticked frame's moments so far, and the update thread's processor
+/// cycles at its tick and at its flip (`QueryThreadCycleTime`).
+struct Stamps {
+    frame: u64,
+    at: [Option<Instant>; 5],
+    cycles: [u64; 2],
+}
+
+/// The frames in flight ([`Stamps`]), the last tick's moment, and since the
+/// last line each leg's microseconds: tick -> flip, of it the update
+/// thread's busy time and its wait, flip -> posted, posted -> submit,
+/// submit -> present, tick -> present, tick to tick.
+#[derive(Default)]
+struct Latency {
+    frames: VecDeque<Stamps>,
+    last_tick: Option<Instant>,
+    legs: [Vec<u32>; 8],
+    /// Processor cycles a microsecond, from the first tick's
+    /// `QueryPerformanceCounter`-based clock against the time-stamp counter.
+    first: Option<(Instant, u64)>,
+}
+
+fn latency() -> std::sync::MutexGuard<'static, Latency> {
+    static LATENCY: OnceLock<Mutex<Latency>> = OnceLock::new();
+    LATENCY.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The calling thread's processor cycles so far.
+fn thread_cycles() -> u64 {
+    // (Declared here: the crate's Windows bindings leave out WindowsProgramming.)
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: *mut c_void, cycles: *mut u64) -> i32;
+        fn GetCurrentThread() -> *mut c_void;
+    }
+    let mut cycles = 0u64;
+    // SAFETY: the current thread's pseudo handle and a local.
+    unsafe {
+        let _ = QueryThreadCycleTime(GetCurrentThread(), &mut cycles);
+    }
+    cycles
+}
+
+/// Notes moment `leg` of ticked frame `frame` ([`latency_times`]); at its
+/// present, its legs are counted and it is let go.
+fn stamp(frame: u64, leg: Leg) {
+    if frame == 0 || !latency_times() {
+        return;
+    }
+    let now = Instant::now();
+    let cycles = match leg {
+        Leg::Tick | Leg::Flip => thread_cycles(),
+        _ => 0,
+    };
+    let mut l = latency();
+    if let Leg::Tick = leg {
+        // SAFETY: reads the time-stamp counter.
+        let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+        l.first.get_or_insert((now, tsc));
+        if let Some(before) = l.last_tick.replace(now) {
+            l.legs[7].push(now.duration_since(before).as_micros() as u32);
+        }
+        l.frames.push_back(Stamps { frame, at: [Some(now), None, None, None, None], cycles: [cycles, 0] });
+        while l.frames.len() > 16 {
+            l.frames.pop_front();
+        }
+        return;
+    }
+    let per_us = match l.first {
+        Some((at, tsc)) => {
+            let us = now.duration_since(at).as_micros() as f64;
+            // SAFETY: reads the time-stamp counter.
+            let now_tsc = unsafe { core::arch::x86_64::_rdtsc() };
+            (us > 1e6).then(|| now_tsc.wrapping_sub(tsc) as f64 / us)
+        }
+        None => None,
+    };
+    let Some(at) = l.frames.iter().position(|s| s.frame == frame) else { return };
+    let s = &mut l.frames[at];
+    if s.at[leg as usize].is_some() {
+        return;
+    }
+    s.at[leg as usize] = Some(now);
+    if let Leg::Flip = leg {
+        s.cycles[1] = cycles;
+    }
+    if !matches!(leg, Leg::Present) {
+        return;
+    }
+    let s = l.frames.remove(at).expect("found above");
+    let us = |a: Option<Instant>, b: Option<Instant>| match (a, b) {
+        (Some(a), Some(b)) if b >= a => Some(b.duration_since(a).as_micros() as u32),
+        _ => None,
+    };
+    let [tick, flip, posted, submit, present] = s.at;
+    let mut push = |i: usize, v: Option<u32>| {
+        if let Some(v) = v {
+            l.legs[i].push(v);
+        }
+    };
+    let to_flip = us(tick, flip);
+    push(0, to_flip);
+    if let (Some(total), Some(per_us)) = (to_flip, per_us)
+        && s.cycles[1] >= s.cycles[0]
+    {
+        let busy = ((s.cycles[1] - s.cycles[0]) as f64 / per_us).min(f64::from(total)) as u32;
+        push(1, Some(busy));
+        push(2, Some(total - busy));
+    }
+    push(3, us(flip, posted));
+    push(4, us(posted, submit));
+    push(5, us(submit, present));
+    push(6, us(tick, present));
+}
+
+/// The legs since the last line ([`latency_times`]), p50 / p90 in ms.
+fn latency_line() {
+    if !latency_times() {
+        return;
+    }
+    let legs = std::mem::take(&mut latency().legs);
+    let q = |v: &Vec<u32>, p: f64| -> f64 {
+        if v.is_empty() {
+            return f64::NAN;
+        }
+        let mut v = v.clone();
+        v.sort_unstable();
+        f64::from(v[((v.len() - 1) as f64 * p) as usize]) / 1e3
+    };
+    let f = |i: usize| format!("{:.1}/{:.1}", q(&legs[i], 0.5), q(&legs[i], 0.9));
+    tracing::info!(
+        frames = legs[6].len(),
+        tick_to_flip = %f(0),
+        update_busy = %f(1),
+        update_waits = %f(2),
+        flip_to_render = %f(3),
+        render_to_submit = %f(4),
+        submit_to_present = %f(5),
+        tick_to_present = %f(6),
+        tick_interval = %f(7),
+        nvapi_refused = REFUSED.load(Relaxed),
+        "  latency legs (LARP_LATENCY_TIMES), p50/p90 ms"
+    );
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
@@ -427,8 +607,11 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
-        NOT_BEGUN.fetch_add(1, Relaxed);
+    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame {
+        stamp(frame, Leg::Flip);
+        if BUILT.swap(frame, Relaxed) != 0 {
+            NOT_BEGUN.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -446,6 +629,9 @@ pub fn frame_posted(token: u64) {
         return;
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
+    if frame.1 {
+        stamp(frame.0, Leg::Posted);
+    }
     let mut submitting = submitting();
     submitting.posted.push_back(frame);
     while submitting.posted.len() > POSTED {
@@ -462,6 +648,9 @@ pub(crate) fn submit_begin() {
         let mut submitting = submitting();
         let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
         submitting.current = Some(frame);
+        if frame.1 {
+            stamp(frame.0, Leg::Submit);
+        }
         frame.0
     };
     mark(api, frame, Kind::SubmitStart);
@@ -473,6 +662,9 @@ pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    if ticked {
+        stamp(frame, Leg::Present);
+    }
     mark(api, frame, Kind::SubmitEnd);
     mark(api, frame, Kind::PresentStart);
     PRESENTING.store(frame, Relaxed);
@@ -509,6 +701,7 @@ pub(crate) fn line() {
     if !ACTIVE.load(Relaxed) {
         return;
     }
+    latency_line();
     if sleeps != 0 {
         tracing::info!(
             "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",
