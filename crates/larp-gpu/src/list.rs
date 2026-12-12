@@ -2514,7 +2514,7 @@ extern "system" fn execute_indirect(
     };
     let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
     let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
-    let mut ran = false;
+    let mut outcome = crate::draw::Prepare::Dropped;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2522,9 +2522,11 @@ extern "system" fn execute_indirect(
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
-            if kind != DISPATCH {
-                s.queried(list, ran);
+            outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
+            // Match direct draws: zero-pixel quad-masked indirect draws are
+            // neither recorded nor dropped, so they do not update occlusion queries.
+            if kind != DISPATCH && outcome != crate::draw::Prepare::MaskedOut {
+                s.queried(list, outcome == crate::draw::Prepare::Ready);
             }
         });
     } else {
@@ -2535,7 +2537,7 @@ extern "system" fn execute_indirect(
             count.is_null() || counter.is_some()
         ));
     }
-    if ran {
+    if outcome != crate::draw::Prepare::Dropped {
         return;
     }
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

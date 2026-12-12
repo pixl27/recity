@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 27] = [
+const RUNTIME_ONLY: [&str; 29] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -92,6 +92,13 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
+    // The launcher's performance panel and window mode (vodka bc10254c
+    // lists the first): read by the overlay (`crate::overlay::perf`), the
+    // host's window and the settings menu only. The launcher sets the panel's
+    // only when it is on and the mode on every run, so switching either
+    // threw the manifest away.
+    "LARP_PERF_OVERLAY",
+    "LARP_DISPLAY_MODE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
