@@ -198,8 +198,37 @@ impl Pending {
         // is made and kept too, as if a draw had asked for it, under the same
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
+        // A pipeline of the culling chain or the decoration bake, and one
+        // that writes no colour target (shadow casters, depth passes), is
+        // kept too though no draw asked for it in an earlier run (vodka
+        // 7240810e, [`keep_depth_only_enabled`]); a depth-only one only while
+        // physical memory has room for it ([`depth_only_ram_allows`]).
+        let candidate =
+            !compute && !keep_drawn && self.base.is_none() && keep_depth_only_enabled();
+        let (cull_or_bake, depth_only_wanted) = if candidate {
+            let cull_or_bake = self
+                .shaders
+                .iter()
+                .any(|s| s.cull || crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()));
+            let depth_only = !cull_or_bake
+                && self.asked.load(Ordering::Relaxed) == u64::MAX
+                && writes_no_colour(self.graphics.as_deref().map(|g| g.targets.NumRenderTargets));
+            (cull_or_bake, depth_only)
+        } else {
+            (false, false)
+        };
+        let depth_only = depth_only_wanted
+            && !commit_low
+            && depth_only_ram_allows(
+                &DEPTH_ONLY_CHECKS,
+                &DEPTH_ONLY_RAM_LOW,
+                available_physical_memory,
+            );
+        if depth_only_wanted && !depth_only {
+            DEPTH_ONLY_LEFT.fetch_add(1, Ordering::Relaxed);
+        }
         let always_keep = compute || keep_graphics_pipelines();
-        let guarded = keep_drawn || keep_quad || world;
+        let guarded = keep_drawn || keep_quad || world || cull_or_bake || depth_only;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -265,6 +294,9 @@ impl Pending {
         if made.is_none() || !self.release_if_unasked(keep_finished) {
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
+            }
+            if (depth_only || cull_or_bake) && keep_finished && made.is_some() {
+                DEPTH_ONLY_KEPT.fetch_add(1, Ordering::Relaxed);
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
@@ -635,6 +667,101 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 
 fn keep_drawn_pipeline(key: &str) -> bool {
     keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
+}
+
+/// From vodka 7240810e ("preload drawn and shadow-caster graphics_no_depth
+/// PSOs at startup"): a graphics pipeline that writes no colour target (a
+/// shadow caster or a depth pass), or one with a program of the culling
+/// chain or the decoration bake, is kept resident once made, as a drawn one
+/// is, though no draw asked for it in an earlier run. Released after the
+/// start's warm-up, it was made again from its blob at its first draw, on
+/// the drawing thread. Vodka counts ~18,000 depth-only ones, ~600 MB.
+/// `LARP_PRELOAD_NO_DEPTH=0` (or `off`, or vodka's `drawn`) leaves them to
+/// their draws. Vodka's `all` and `force` (every pipeline without a depth
+/// test, ~73,000) are read as the default here: they hold more than a
+/// 16 GB PC has to spare. (The name is runtime-only for the warm manifest,
+/// under its `LARP_PRELOAD_` prefix.)
+fn parse_keep_depth_only(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no" | "drawn" | "used"
+        )
+    })
+}
+
+fn keep_depth_only_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        // Not in a preload run, as the drawn ones ([`keep_drawn_pipelines_enabled`]).
+        let preload = preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref());
+        let asked = std::env::var("LARP_PRELOAD_NO_DEPTH").ok();
+        let on = !preload && parse_keep_depth_only(asked.as_deref());
+        tracing::info!(
+            on,
+            floor_mib = DEPTH_ONLY_FLOOR_BYTES >> 20,
+            "pipelines: depth-only (shadow caster), cull and bake pipelines kept resident once made (LARP_PRELOAD_NO_DEPTH=0 to disable)"
+        );
+        on
+    })
+}
+
+/// Whether a graphics pipeline with `render_targets` colour targets writes
+/// none (`None`: no graphics state kept, so not known).
+fn writes_no_colour(render_targets: Option<u32>) -> bool {
+    render_targets == Some(0)
+}
+
+/// Free physical memory under which no more depth-only pipelines are kept
+/// (vodka's floor for the ones no earlier run drew). The Windows commit
+/// guard of the drawn ones applies to them as well.
+const DEPTH_ONLY_FLOOR_BYTES: u64 = 4 << 30;
+/// Asks between two readings of the free physical memory.
+const DEPTH_ONLY_CHECK_STRIDE: u64 = 32;
+static DEPTH_ONLY_CHECKS: AtomicU64 = AtomicU64::new(0);
+static DEPTH_ONLY_RAM_LOW: AtomicBool = AtomicBool::new(false);
+/// Depth-only, cull and bake pipelines kept by [`keep_depth_only_enabled`].
+static DEPTH_ONLY_KEPT: AtomicU64 = AtomicU64::new(0);
+/// Depth-only pipelines left to their draws for the memory guards.
+static DEPTH_ONLY_LEFT: AtomicU64 = AtomicU64::new(0);
+
+/// The physical memory free now (`ullAvailPhys`), or `None` if unread.
+fn available_physical_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    // SAFETY: `dwLength` is initialized to the struct's exact size.
+    (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullAvailPhys)
+}
+
+/// Whether one more depth-only pipeline may be kept: the free physical
+/// memory is read every [`DEPTH_ONLY_CHECK_STRIDE`] asks, and once it is
+/// under [`DEPTH_ONLY_FLOOR_BYTES`] none is kept for the rest of the run
+/// (vodka's rule; the ones kept stay). An unread value allows it.
+fn depth_only_ram_allows(
+    checks: &AtomicU64,
+    low: &AtomicBool,
+    sample: impl FnOnce() -> Option<u64>,
+) -> bool {
+    if low.load(Ordering::Relaxed) {
+        return false;
+    }
+    if checks.fetch_add(1, Ordering::Relaxed) % DEPTH_ONLY_CHECK_STRIDE == 0
+        && let Some(free) = sample()
+        && free < DEPTH_ONLY_FLOOR_BYTES
+    {
+        if !low.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                free_mib = free >> 20,
+                floor_mib = DEPTH_ONLY_FLOOR_BYTES >> 20,
+                "pipelines: free physical memory under the floor; depth-only pipelines made from now on are left to their draws"
+            );
+        }
+        return false;
+    }
+    true
 }
 
 /// Sets the startup policy before any host pipelines are created.
@@ -2130,6 +2257,8 @@ fn progress() {
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                        depth_only_cull_bake_kept = DEPTH_ONLY_KEPT.load(Ordering::Relaxed),
+                        depth_only_left_for_memory = DEPTH_ONLY_LEFT.load(Ordering::Relaxed),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
@@ -3102,6 +3231,8 @@ fn say_drained() {
             compiled_longest_ms = format_args!("{:.1}", compiled.longest_ms),
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+            depth_only_cull_bake_kept = DEPTH_ONLY_KEPT.load(Ordering::Relaxed),
+            depth_only_left_for_memory = DEPTH_ONLY_LEFT.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
@@ -3809,6 +3940,45 @@ mod tests {
         let demanded = pending("pixel", "a draw asked during the build");
         demanded.asked.store(1, Ordering::Relaxed);
         assert!(!demanded.release_if_unasked(keep));
+    }
+
+    #[test]
+    fn depth_only_residency_defaults_on_and_reads_vodkas_words() {
+        let defaults = ["", "auto", "1", "shadows", "all", "force"].map(Some);
+        for on in std::iter::once(None).chain(defaults) {
+            assert!(parse_keep_depth_only(on), "{on:?}");
+        }
+        for off in ["0", "off", "FALSE", " no ", "drawn", "used"] {
+            assert!(!parse_keep_depth_only(Some(off)), "{off}");
+        }
+        assert!(writes_no_colour(Some(0)));
+        assert!(!writes_no_colour(Some(1)));
+        assert!(!writes_no_colour(None));
+    }
+
+    #[test]
+    fn depth_only_residency_stops_for_good_under_the_free_memory_floor() {
+        let checks = AtomicU64::new(0);
+        let low = AtomicBool::new(false);
+        let mut reads = 0;
+        // Room: allowed, and memory read only every stride.
+        for _ in 0..DEPTH_ONLY_CHECK_STRIDE * 2 {
+            assert!(depth_only_ram_allows(&checks, &low, || {
+                reads += 1;
+                Some(DEPTH_ONLY_FLOOR_BYTES)
+            }));
+        }
+        assert_eq!(reads, 2);
+        // An unread value allows it.
+        checks.store(0, Ordering::Relaxed);
+        assert!(depth_only_ram_allows(&checks, &low, || None));
+        // Under the floor: refused, and from then on without reading again.
+        checks.store(0, Ordering::Relaxed);
+        assert!(!depth_only_ram_allows(&checks, &low, || Some(DEPTH_ONLY_FLOOR_BYTES - 1)));
+        assert!(low.load(Ordering::Relaxed));
+        checks.store(0, Ordering::Relaxed);
+        let read = || -> Option<u64> { panic!("read after the floor was crossed") };
+        assert!(!depth_only_ram_allows(&checks, &low, read));
     }
 
     #[test]
