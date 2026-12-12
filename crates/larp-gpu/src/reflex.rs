@@ -536,8 +536,9 @@ fn tick_waits() -> std::sync::MutexGuard<'static, [TickWaits; 2]> {
     WAITS.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// At the tick's flip, on the update thread: its waits counted, and with
-/// `auto` the next sleep steered by its wait for the render thread.
+/// At the tick's flip, on the update thread: with `auto` the next sleep
+/// steered by its wait for the render thread, and under
+/// [`latency_times`] its waits counted.
 fn waits_at_flip() {
     if !tick_waits_wanted() {
         return;
@@ -551,6 +552,10 @@ fn waits_at_flip() {
         && delayed
     {
         AUTO_US.store(steer(AUTO_US.load(Relaxed), waited_us), Relaxed);
+    }
+    // Kept only where [`latency_line`] logs and empties them.
+    if !latency_times() {
+        return;
     }
     let mut stats = tick_waits();
     let s = &mut stats[usize::from(delayed)];
@@ -1006,6 +1011,7 @@ pub(crate) fn line() {
         return;
     }
     latency_line();
+    tick_delay_line();
     if sleeps != 0 {
         tracing::info!(
             "  Reflex: {} sleeps before a game tick since the last line, {:.1} ms on average, the longest {:.1} ms",
@@ -1025,6 +1031,24 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+/// The sleeps before a game tick of [`tick_delay`] since the last line, for
+/// [`line`] (with [`latency_times`], [`latency_line`] reports them).
+fn tick_delay_line() {
+    if tick_delay().is_none() || latency_times() {
+        return;
+    }
+    let delays = DELAYS.swap(0, Relaxed);
+    let delayed_us = DELAYED_US.swap(0, Relaxed);
+    if delays != 0 {
+        tracing::info!(
+            "  tick delay (LARP_TICK_DELAY): {} ticks since the last line, slept {:.1} ms on average before each; auto's sleep now {:.1} ms",
+            delays,
+            delayed_us as f64 / 1e3 / delays as f64,
+            f64::from(AUTO_US.load(Relaxed)) / 1e3,
+        );
+    }
 }
 
 /// For tests of [`line`] through the frame meter (`crate::host`'s
