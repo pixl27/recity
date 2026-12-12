@@ -1276,7 +1276,7 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// meanwhile; else it reads again. The reader pays two loads and takes no
 /// lock; writers in a stripe count with no lock either, and the stripes
 /// are a line of memory each, so writers of slots apart do not share one
-/// (slots in a row lie in stripes in a row).
+/// (slots in a row lie in stripes in a row, [`stripe`]).
 ///
 /// The title's own stores into records are not counted: the pool's push
 /// of a freed slot (`crate::slotfree`) stores one word, the free list's
@@ -1288,15 +1288,22 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+/// 64 stripes put slots 2 KiB apart on one stripe, so a reader of one view
+/// retried (and after [`READ_SPINS`] slept) behind the write of an
+/// unrelated view: a zoom rewrites thousands of views in a frame. 4096
+/// stripes (512 KiB) with the slot's page mixed in keep equal offsets of
+/// different heaps apart too (vodka v0.6.2).
+const STRIPES: usize = 4096;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
-/// The stripe of the record at `handle`: by its 32-byte slot.
+/// The stripe of the record at `handle`: by its 32-byte slot, the slot's
+/// 4096-slot page and the page's 4096-page group mixed in.
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    let slot = (handle >> 5) as usize;
+    &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -2027,7 +2034,18 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{ENDED_LOG, SHAPES, due, ended_from, fill_text, log_ended, normalize_placed_desc, shape_of};
+    use super::{ENDED_LOG, SHAPES, due, ended_from, fill_text, log_ended, normalize_placed_desc, shape_of, stripe};
+
+    /// Slots 2 KiB (and a heap's page) apart no longer share a stripe;
+    /// the two halves of one 32-byte slot still do (vodka v0.6.2).
+    #[test]
+    fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {
+        let base = 0x1234_0000;
+        for step in [32, 2048, 4096, 131_072, 1_048_576] {
+            assert!(!std::ptr::eq(stripe(base), stripe(base + step)), "step {step}");
+        }
+        assert!(std::ptr::eq(stripe(base), stripe(base + 16)));
+    }
 
     /// A frame of a streaming burst ends more entries than the old log's
     /// 16,384: the next pass still hears of every one, and the oldest go
