@@ -661,6 +661,25 @@ fn latency_times() -> bool {
     })
 }
 
+/// Reads of a pad's current reading made while no tick runs, since the
+/// last line ([`pads_read`]).
+static READS_OUTSIDE: AtomicU64 = AtomicU64::new(0);
+
+/// The title has read a pad's current reading (`gameinput`), on any of its
+/// threads: the first read after a tick begins is that tick's
+/// [`Leg::Read`] ([`latency_times`]); one while no tick runs is counted.
+pub fn pads_read() {
+    if !latency_times() {
+        return;
+    }
+    match TICK.load(Relaxed) {
+        0 => {
+            READS_OUTSIDE.fetch_add(1, Relaxed);
+        }
+        frame => stamp(frame, Leg::Read),
+    }
+}
+
 /// The moments of a ticked frame [`stamp`] takes.
 #[derive(Clone, Copy)]
 enum Leg {
@@ -675,13 +694,16 @@ enum Leg {
     Submit = 3,
     /// Its present begins.
     Present = 4,
+    /// The title's first read of a pad's current reading in the tick
+    /// ([`pads_read`]).
+    Read = 5,
 }
 
 /// A ticked frame's moments so far, and the update thread's processor
 /// cycles at its tick and at its flip (`QueryThreadCycleTime`).
 struct Stamps {
     frame: u64,
-    at: [Option<Instant>; 5],
+    at: [Option<Instant>; 6],
     cycles: [u64; 2],
     /// Its tick slept [`tick_delay`]'s sleep.
     delayed: bool,
@@ -696,7 +718,7 @@ struct Latency {
     frames: VecDeque<Stamps>,
     last_tick: Option<Instant>,
     /// Without and with [`tick_delay`]'s sleep.
-    legs: [[Vec<u32>; 8]; 2],
+    legs: [[Vec<u32>; 10]; 2],
     /// Processor cycles a microsecond, from the first tick's
     /// `QueryPerformanceCounter`-based clock against the time-stamp counter.
     first: Option<(Instant, u64)>,
@@ -743,7 +765,7 @@ fn stamp(frame: u64, leg: Leg) {
         if let Some(before) = l.last_tick.replace(now) {
             l.legs[usize::from(delayed)][7].push(now.duration_since(before).as_micros() as u32);
         }
-        l.frames.push_back(Stamps { frame, at: [Some(now), None, None, None, None], cycles: [cycles, 0], delayed });
+        l.frames.push_back(Stamps { frame, at: [Some(now), None, None, None, None, None], cycles: [cycles, 0], delayed });
         while l.frames.len() > 16 {
             l.frames.pop_front();
         }
@@ -775,7 +797,7 @@ fn stamp(frame: u64, leg: Leg) {
         (Some(a), Some(b)) if b >= a => Some(b.duration_since(a).as_micros() as u32),
         _ => None,
     };
-    let [tick, flip, posted, submit, present] = s.at;
+    let [tick, flip, posted, submit, present, read] = s.at;
     let set = usize::from(s.delayed);
     let mut push = |i: usize, v: Option<u32>| {
         if let Some(v) = v {
@@ -795,6 +817,8 @@ fn stamp(frame: u64, leg: Leg) {
     push(4, us(posted, submit));
     push(5, us(submit, present));
     push(6, us(tick, present));
+    push(8, us(tick, read));
+    push(9, us(read, present));
 }
 
 /// The legs since the last line ([`latency_times`]), p50 / p90 in ms.
@@ -828,7 +852,7 @@ fn latency_line() {
 }
 
 /// One state's [`latency_line`].
-fn latency_set_line(legs: &[Vec<u32>; 8], delayed: bool, delays: u64, delayed_us: u64, q: &dyn Fn(&Vec<u32>, f64) -> f64) {
+fn latency_set_line(legs: &[Vec<u32>; 10], delayed: bool, delays: u64, delayed_us: u64, q: &dyn Fn(&Vec<u32>, f64) -> f64) {
     let f = |i: usize| format!("{:.1}/{:.1}", q(&legs[i], 0.5), q(&legs[i], 0.9));
     let delay_mean_ms = if delayed && delays > 0 { delayed_us as f64 / delays as f64 / 1e3 } else { 0.0 };
     tracing::info!(
@@ -843,6 +867,9 @@ fn latency_set_line(legs: &[Vec<u32>; 8], delayed: bool, delays: u64, delayed_us
         submit_to_present = %f(5),
         tick_to_present = %f(6),
         tick_interval = %f(7),
+        tick_to_pad_read = %f(8),
+        pad_read_to_present = %f(9),
+        pad_reads_outside_ticks = READS_OUTSIDE.swap(0, Relaxed),
         nvapi_refused = REFUSED.load(Relaxed),
         "  latency legs (LARP_LATENCY_TIMES), p50/p90 ms"
     );

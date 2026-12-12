@@ -1368,6 +1368,9 @@ fn counted(state: &State, device: Option<usize>, found: Option<&Ref>, current: b
             let index = unsafe { (*r.device).index };
             let newest = state.slots[index].sequence;
             stats::pad_reading(index, r.sequence, r.timestamp, newest, current);
+            if current {
+                larp_gpu::reflex::pads_read();
+            }
         }
         Some(_) => {}
         None => stats::failed(device, false),
