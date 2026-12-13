@@ -124,6 +124,22 @@ static TRACE: AtomicBool = AtomicBool::new(false);
 /// (orbit radius 0), so the warp is a pure rotation: nothing near the camera
 /// moves against what is behind it, and no depth edge opens.
 static ORBIT: AtomicBool = AtomicBool::new(true);
+/// `LARP_FRAME_WARP_STEADY=on` (off by default, not measured yet): the warp
+/// is meant never to jump for a reason other than the look input. The
+/// calibrators' trust reaches the aims through a weight eased over
+/// [`STEADY_TAU_S`] instead of at once; a long frame, a big turn or a jump of
+/// the camera skips a step without unlearning the input's scale; the camera
+/// turning on its own (its easing out after a turn, a vehicle's turn) is no
+/// evidence against the scale. Hypothesis behind it (13/12, the player's
+/// session): the stick's calibration went from trusted to learning between
+/// ten-second lines, and the trust cut by 3 a frame takes a turn's warp away
+/// within a few pictures, so the picture would jump by the whole warp.
+static STEADY: AtomicBool = AtomicBool::new(false);
+/// The time constant of the eased trust (`STEADY`).
+const STEADY_TAU_S: f64 = 0.3;
+/// Title frames without look input after which the camera turning on its own
+/// counts against the calibrators again (`STEADY`): its easing out is over.
+const STEADY_QUIET_FRAMES: u32 = 8;
 /// Where the two switches came from, for the start line.
 static SOURCES: OnceLock<String> = OnceLock::new();
 
@@ -196,6 +212,7 @@ pub fn configure(ini_mode: Option<&str>, ini_fg: Option<&str>) {
     }
     TRACE.store(var("LARP_FRAME_WARP_TRACE").is_some_and(|v| v.trim() == "1"), Relaxed);
     ORBIT.store(!var("LARP_FRAME_WARP_ORBIT").is_some_and(|v| matches!(v.trim(), "0" | "off" | "false")), Relaxed);
+    STEADY.store(var("LARP_FRAME_WARP_STEADY").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")), Relaxed);
     if let Some(deg) = number(var("LARP_FRAME_WARP_MAX_DEG")) {
         MAX_DEG_BITS.store(deg.clamp(0.5, 60.0).to_bits(), Relaxed);
     }
@@ -580,6 +597,11 @@ struct PoseTracker {
     /// The previous rendered camera and its consumed input.
     prev_view: Option<View>,
     prev_consumed: Option<ConsumedInput>,
+    /// The calibrators' weighted scales (mouse yaw, mouse pitch, stick yaw,
+    /// stick pitch), eased over [`STEADY_TAU_S`] (`STEADY`).
+    steady: [f64; 4],
+    /// Title frames since the last one with look input.
+    quiet: u32,
 }
 
 impl PoseTracker {
@@ -602,7 +624,29 @@ impl PoseTracker {
             stick_pitch: AxisCalibrator::new(0.004, 1.0, 0.25),
             prev_view: None,
             prev_consumed: None,
+            steady: [0.0; 4],
+            quiet: u32::MAX,
         }
+    }
+
+    /// The scales the aims turn the look input by (mouse yaw, mouse pitch,
+    /// stick yaw, stick pitch): eased under `STEADY`, else the calibrators'
+    /// own.
+    fn scales(&self) -> [f64; 4] {
+        if STEADY.load(Relaxed) {
+            self.steady
+        } else {
+            self.raw_scales()
+        }
+    }
+
+    fn raw_scales(&self) -> [f64; 4] {
+        [
+            self.mouse_yaw.weighted_scale(),
+            self.mouse_pitch.weighted_scale(),
+            self.stick_yaw.weighted_scale(),
+            self.stick_pitch.weighted_scale(),
+        ]
     }
 
     fn consume_mouse(&mut self, ts: u64) {
@@ -664,33 +708,42 @@ impl PoseTracker {
         let (v, p) = prev?;
         let (yaw, pitch, jump) = observed_camera_delta(&v, view);
         let dt = c.frame_ns.saturating_sub(p.frame_ns);
-        if reset
+        let steady = STEADY.load(Relaxed);
+        // Another camera, zoom or mapping: what was learnt no longer holds.
+        let cut = reset
             || !c.compatible(p)
-            || dt == 0
-            || dt > 120_000_000
-            || yaw.hypot(pitch) > 0.61
-            || jump > 6.0
             || (v.fov - view.fov).abs() > 0.12
-            || dot3(axis(&v, 1), axis(view, 1)) < 0.9
-        {
+            || dot3(axis(&v, 1), axis(view, 1)) < 0.9;
+        // A step that says nothing of the input's scale (`STEADY`: skipped,
+        // the scale kept; else a cut).
+        let skip = dt == 0 || dt > 120_000_000 || yaw.hypot(pitch) > 0.61 || jump > 6.0;
+        if cut || skip {
             self.orbit = Orbit::default();
             self.correction = [0.0; 2];
-            for a in [&mut self.mouse_yaw, &mut self.mouse_pitch, &mut self.stick_yaw, &mut self.stick_pitch] {
-                a.reset();
+            if cut || !steady {
+                for a in [&mut self.mouse_yaw, &mut self.mouse_pitch, &mut self.stick_yaw, &mut self.stick_pitch] {
+                    a.reset();
+                }
+                self.steady = [0.0; 4];
             }
             return None;
         }
         let mouse = [(c.mouse_x - p.mouse_x) as f64, (c.mouse_y - p.mouse_y) as f64];
         let stick = [(c.stick_x - p.stick_x) as f64 / STICK_SCALE, (c.stick_y - p.stick_y) as f64 / STICK_SCALE];
-        if stick == [0.0; 2] {
+        let input_turn = mouse != [0.0; 2] || stick != [0.0; 2];
+        self.quiet = if input_turn { 0 } else { self.quiet.saturating_add(1) };
+        // Under `STEADY`, the camera turning with no input is evidence against
+        // the scales only once its easing out is over, and never in a vehicle
+        // (the vehicle turns it).
+        let own_turn_counts = !steady || (!c.vehicle && self.quiet >= STEADY_QUIET_FRAMES);
+        if stick == [0.0; 2] && (mouse != [0.0; 2] || own_turn_counts) {
             self.mouse_yaw.observe_mouse(mouse[0], yaw, c.scale[0], p.scale[0]);
             self.mouse_pitch.observe_mouse(mouse[1], pitch, c.scale[1], p.scale[1]);
         }
-        if mouse == [0.0; 2] {
+        if mouse == [0.0; 2] && (stick != [0.0; 2] || own_turn_counts) {
             self.stick_yaw.measure(stick[0], yaw);
             self.stick_pitch.measure(stick[1], pitch);
         }
-        let input_turn = mouse != [0.0; 2] || stick != [0.0; 2];
         if !c.first && !c.vehicle {
             self.orbit.observe(&v, view, input_turn);
         }
@@ -698,6 +751,11 @@ impl PoseTracker {
         let seconds = c.frame_ns.saturating_sub(p.frame_ns) as f64 * 1e-9;
         let time_gain = (0.0167 / seconds).clamp(0.45, 1.0);
         self.budget += (time_gain - self.budget) * 0.2;
+        let ease = 1.0 - (-seconds / STEADY_TAU_S).exp();
+        let goal = self.raw_scales();
+        for (s, g) in self.steady.iter_mut().zip(goal) {
+            *s += (g - *s) * ease;
+        }
         Some(Step { earlier: (v, p), seconds, mouse, stick, observed: [yaw, pitch] })
     }
 
@@ -739,15 +797,16 @@ impl PoseTracker {
         let look = Look { mouse: remaining != [0.0; 2], pad: pad != [0.0; 2] };
         let use_mouse = remaining != [0.0; 2]
             || (pad == [0.0; 2] && (mouse != [0.0; 2] || (stick == [0.0; 2] && b.mouse_ts >= b.stick_ts)));
+        let scales = self.scales();
         let (axes, units, ts) = if use_mouse {
-            ([&self.mouse_yaw, &self.mouse_pitch], remaining, b.mouse_ts)
+            ([scales[0], scales[1]], remaining, b.mouse_ts)
         } else {
-            ([&self.stick_yaw, &self.stick_pitch], pad, b.stick_ts)
+            ([scales[2], scales[3]], pad, b.stick_ts)
         };
         let mut raw = [lx, ly];
         if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
             for i in 0..2 {
-                raw[i] += axes[i].weighted_scale() * units[i];
+                raw[i] += axes[i] * units[i];
             }
         }
         // Smooth changes to the correction, never the underlying rendered
@@ -771,10 +830,7 @@ impl PoseTracker {
         if mag > limit {
             self.correction = self.correction.map(|x| x * limit / mag);
         }
-        let trusted = newer.is_some()
-            || [&self.mouse_yaw, &self.mouse_pitch, &self.stick_yaw, &self.stick_pitch]
-                .iter()
-                .any(|a| a.weighted_scale() != 0.0);
+        let trusted = newer.is_some() || scales.iter().any(|&s| s != 0.0);
         let sampled = self.sampled_at(now, delay);
         Prediction {
             turn: self.correction,
@@ -821,10 +877,8 @@ impl PoseTracker {
             pad = [0.0; 2];
         }
         let look = Look { mouse: remaining != [0.0; 2], pad: pad != [0.0; 2] };
-        let raw = [
-            self.mouse_yaw.weighted_scale() * remaining[0] + self.stick_yaw.weighted_scale() * pad[0],
-            self.mouse_pitch.weighted_scale() * remaining[1] + self.stick_pitch.weighted_scale() * pad[1],
-        ];
+        let s = self.scales();
+        let raw = [s[0] * remaining[0] + s[2] * pad[0], s[1] * remaining[1] + s[3] * pad[1]];
         let [yaw, pitch] = radial_clamp(raw, self.limit(base, c));
         let sampled = self.sampled_at(now, delay);
         (
@@ -2153,8 +2207,14 @@ pub(crate) fn record_show(
     let delay = (f64::from(f32::from_bits(INPUT_DELAY_MS_BITS.load(Relaxed))) * 1_000_000.0) as u64;
     let (target, angle_deg, look, aim_age_ms, wanted_deg) = pose().aim_at(&base, mark, c, now, delay);
     count(kind, |counts| counts.look(look));
+    let say = |shown: &View| {
+        if TRACE.load(Relaxed) {
+            trace_show(kind, generated, now, &base, shown, angle_deg, wanted_deg, look);
+        }
+    };
     if angle_deg < STILL_DEG {
         count(kind, |counts| counts.still += 1);
+        say(&base);
         return None;
     }
     let aimed = Aimed {
@@ -2168,6 +2228,8 @@ pub(crate) fn record_show(
     let lane = &mut lanes[SHOWS];
     if let Err(why) = lane.ready() {
         note_unwarped(kind, why, 1);
+        drop(lanes);
+        say(&base);
         return None;
     }
     if rest != REST {
@@ -2184,13 +2246,50 @@ pub(crate) fn record_show(
     match result {
         Ok(out) => {
             warped(kind, &aimed);
+            say(&aimed.target);
             Some(out)
         }
         Err(why) => {
             note_unwarped(kind, why, 1);
+            say(&base);
             None
         }
     }
+}
+
+/// The camera `v` looks along: yaw to the right of world +Y and pitch up, in
+/// degrees (as [`observed_camera_delta`] measures a step).
+fn yaw_pitch_deg(v: &View) -> (f64, f64) {
+    let f = axis(v, 2).map(|x| -x);
+    (f[0].atan2(f[1]).to_degrees(), f[2].atan2(f[0].hypot(f[1])).to_degrees())
+}
+
+/// Under `LARP_FRAME_WARP_TRACE=1`, one line a picture shown under frame
+/// generation: the camera it was rendered for (for a generated picture, the
+/// one it stands for) and the camera it was shown at, so a run tells how
+/// evenly the shown camera turned from picture to picture against the
+/// rendered one (tools\fwshow.py).
+#[allow(clippy::too_many_arguments)]
+fn trace_show(kind: Kind, generated: Option<usize>, now: u64, base: &View, shown: &View, applied: f64, wanted: f64, look: Look) {
+    let (by, bp) = yaw_pitch_deg(base);
+    let (sy, sp) = yaw_pitch_deg(shown);
+    let (scales, trust) = {
+        let p = pose();
+        (p.scales(), [p.stick_yaw.trust, p.stick_pitch.trust])
+    };
+    tracing::info!(
+        "frame warp show: t_ns={now} kind={kind:?} i={} base_yaw={by:.4} base_pitch={bp:.4} shown_yaw={sy:.4} \
+         shown_pitch={sp:.4} applied={applied:.4} wanted={wanted:.4} pad={} mouse={} scale_yaw={:.6} \
+         scale_pitch={:.6} trust={}/{} steady={}",
+        generated.map_or(-1, |i| i as i64),
+        u8::from(look.pad),
+        u8::from(look.mouse),
+        scales[2],
+        scales[3],
+        trust[0],
+        trust[1],
+        u8::from(STEADY.load(Relaxed)),
+    );
 }
 
 #[cfg(test)]
