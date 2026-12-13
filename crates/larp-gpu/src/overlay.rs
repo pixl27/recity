@@ -480,8 +480,12 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 // The picture's pixels for one of the glyph's.
                 let k = look.scale * big as f32;
                 let (x0, y0) = (px(left), px(top));
-                let x1 = px(left + glyph[0].len() as u32 * big).min(width);
-                let y1 = px(top + GLYPH_H * big).min(height);
+                // As many pixels from the rounded left edge as the glyph's
+                // size times the scale, rounded up: the far edge rounded on
+                // its own could cut most of its last column or row (at 3/4,
+                // 7 pixels for 7.5; vodka v0.7.0).
+                let x1 = (x0 + (glyph[0].len() as f32 * k).ceil() as u32).min(width);
+                let y1 = (y0 + (GLYPH_H as f32 * k).ceil() as u32).min(height);
                 for y in y0..y1 {
                     let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
                     for x in x0..x1 {
@@ -1253,5 +1257,35 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    /// At a scale that is not whole (the corner's 3/4 at 96 DPI) a glyph
+    /// covers as many pixels from its rounded left edge as its columns
+    /// times the scale, rounded up: its last column is not cut (vodka
+    /// v0.7.0).
+    #[test]
+    fn a_glyph_at_three_quarters_keeps_its_last_column() {
+        use super::{Look, font, raster};
+        let glyph = font::glyph('H');
+        let last = glyph[0].len() - 1;
+        assert!(glyph.iter().any(|r| r[last]), "H's right stem is in its last column");
+        let look = Look::corner(0.75);
+        let mut panel = Panel { columns: 5, rows: vec![row(&[])] };
+        let blank = raster(&panel, look);
+        panel.rows[0].spans.push(Span { column: 0, text: "H".into(), tone: Tone::Text });
+        let drawn = raster(&panel, look);
+        // Its left edge, one past the margin before scaling: (12 + 1) * 0.75
+        // = 9.75, pixel 10. Its 10 columns are 7.5 pixels: pixel 10 + 7 holds
+        // two thirds of the last.
+        let x0 = ((look.margin + 1) as f32 * 0.75).round() as u32;
+        let x = x0 + (glyph[0].len() as f32 * 0.75) as u32;
+        assert!(x < drawn.width);
+        assert!(
+            (0..drawn.height).any(|y| {
+                let i = (y * drawn.width + x) as usize;
+                drawn.pixels[i] != blank.pixels[i]
+            }),
+            "nothing of the last column at x = {x}"
+        );
     }
 }
