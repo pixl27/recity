@@ -1890,8 +1890,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         MASK_DISPATCHES.fetch_add(1, Relaxed);
         MASK_GIVEN.fetch_add(u64::from(!mask_title.is_null()), Relaxed);
         {
-            static SAID: AtomicBool = AtomicBool::new(false);
-            if !SAID.swap(true, Relaxed) {
+            // Said at the first DLSS dispatch and, where that one named no
+            // mask (a menu's), again at the first that names one: 1 said
+            // without a mask, 2 with.
+            static SAID: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+            let step = if mask_title.is_null() { 1 } else { 2 };
+            if SAID.fetch_max(step, Relaxed) < step {
                 let d = reactive.description;
                 tracing::info!(
                     given = !mask_title.is_null(),
@@ -1901,8 +1905,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     host = %mask_host.map_or("none looked at".to_owned(), |h| format!("{:?} {}x{}", h.Format, h.Width, h.Height)),
                     render = format_args!("{}x{}", render[0], render[1]),
                     decision = ?mask,
-                    "DLSS: the title's reactive mask (FidelityFX dispatch +0xD8) at the first DLSS dispatch, for \
-                     DLSS.Input.Bias.Current.Color.Mask (LARP_DLSS_REACTIVE=0 leaves it out; said once)"
+                    "DLSS: the title's reactive mask (FidelityFX dispatch +0xD8) at the first DLSS dispatch, or the \
+                     first that names one, for DLSS.Input.Bias.Current.Color.Mask (LARP_DLSS_REACTIVE=0 leaves it \
+                     out; said at most twice)"
                 );
             }
         }
