@@ -232,7 +232,7 @@ public partial class MainWindow : Window
         Row(RowCardPace, "Latence de la génération d'images", "Avec la génération d'images, le jeu peut laisser une image entière en attente sur la carte. Réduite : larp retarde la lecture de la manette juste assez pour que la carte n'ait plus qu'environ 8 ms de travail d'avance. Mesuré ici en XeSS, multiplicateur auto, en marchant : 105 ms de la manette à l'écran au lieu de 135 à 138 en 3x, 115 à 120 au lieu de 160 en 4x, fps inchangés. Compte au prochain lancement.",
             Seg(() => config.CardPace, v => { config.CardPace = v; config.Save(); }, null,
                 ("off", "Normale", true, "Le jeu envoie son travail dès qu'il peut : jusqu'à une image entière attend la carte"),
-                ("8", "Réduite", true, "30 à 40 ms de moins de la manette à l'écran ; la carte reste occupée 98 à 99 % du temps, comme sans ; les images générées un peu moins régulières (2 à 7 points d'écarts à 3 ms près en moins, mesuré le 14/12)")));
+                ("8", "Réduite", true, "30 à 40 ms de moins de la manette à l'écran ; la carte reste occupée 98 à 99 % du temps, comme sans ; les images générées un peu moins régulières (2 à 8 points d'écarts à 3 ms près en moins, mesuré le 14/12)")));
         var warp = FrameWarp.Ready(config.LarpDir);
         Row(RowFrameWarp, "NVIDIA Reflex 2 (Frame Warp)", "Chaque image affichée, les générées aussi, tourne au dernier moment vers où pointe le stick droit. Mesuré ici en XeSS 3x, stick à fond : 43 % du retard de la caméra en virage enlevé, fps inchangés ; en tournant vite, une fine bande au bord de l'écran se répète. Compte au prochain lancement.",
             Seg(() => config.FrameWarp, v => { config.FrameWarp = v; config.Save(); }, null,
