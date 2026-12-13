@@ -332,7 +332,7 @@
         "setting.fov_third_on_foot.label": "FOV: third person, on foot",
         "setting.fov_third_vehicle.about": "Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.",
         "setting.fov_third_vehicle.label": "FOV: third person, vehicle",
-        "setting.frame_generation.about": "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
+        "setting.frame_generation.about": "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one); auto: 4x while the title makes fewer than 21 frames a second, 3x above 23. Needs DLSS, FSR or DittoSR upscaling.",
         "setting.frame_generation.label": "Frame generation",
         "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
         "setting.frame_generator.label": "Frame generator",

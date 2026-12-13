@@ -176,8 +176,18 @@ impl Generator {
     }
 }
 
-/// The count last given to [`ask`].
+/// The count last given to [`ask`]; under `auto` ([`COUNT_AUTO`]) the count
+/// last chosen from the title's rate ([`auto_next`]).
 static ASKED: AtomicU32 = AtomicU32::new(0);
+
+/// The `frame_generation` option's value for a count that follows the
+/// title's rate: `auto` ([`auto_next`]).
+pub const COUNT_AUTO: u32 = 9;
+
+/// The count is chosen from the title's rate ([`ask`] with [`COUNT_AUTO`]),
+/// and for how many frames in a row the other count has been wanted.
+static AUTO_ASKED: AtomicBool = AtomicBool::new(false);
+static AUTO_STREAK: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
 /// 4 DittoSR, 0 the default.
@@ -277,9 +287,81 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// Asks for `count` frames generated to each of the title's (0: off), from
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
+/// [`COUNT_AUTO`]: 2 (3x) to start with, then the count the title's rate
+/// wants ([`auto_next`]).
 pub fn ask(count: u32) -> u32 {
-    ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    if count == COUNT_AUTO {
+        if !AUTO_ASKED.swap(true, Relaxed) {
+            ASKED.store(AUTO_FEW, Relaxed);
+            AUTO_STREAK.store(0, Relaxed);
+            let (slow, fast) = auto_bounds();
+            tracing::info!(
+                "frame generation: auto, {}x while the title makes more than {fast} frames a second, {}x below {slow}",
+                AUTO_FEW + 1,
+                AUTO_MANY + 1
+            );
+        }
+    } else {
+        AUTO_ASKED.store(false, Relaxed);
+        ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    }
     wanted().1
+}
+
+/// Under `auto` ([`COUNT_AUTO`]): the counts taken, 2 (3x) and 3 (4x).
+const AUTO_FEW: u32 = 2;
+const AUTO_MANY: u32 = 3;
+
+/// Under `auto`: below `slow` frames a second the title's frames get
+/// [`AUTO_MANY`] pictures, above `fast` [`AUTO_FEW`]; between, the count
+/// stays. 21 and 23 unless `LARP_FG_AUTO_FPS=<slow>,<fast>` says.
+fn auto_bounds() -> (f64, f64) {
+    static BOUNDS: OnceLock<(f64, f64)> = OnceLock::new();
+    *BOUNDS.get_or_init(|| auto_bounds_from(std::env::var("LARP_FG_AUTO_FPS").ok().as_deref()))
+}
+
+fn auto_bounds_from(text: Option<&str>) -> (f64, f64) {
+    const DEFAULT: (f64, f64) = (21.0, 23.0);
+    let Some(text) = text else { return DEFAULT };
+    let mut parts = text.split(',').map(|p| p.trim().parse::<f64>().ok());
+    match (parts.next().flatten(), parts.next().flatten(), parts.next()) {
+        (Some(slow), Some(fast), None) if (5.0..=120.0).contains(&slow) && (slow..=120.0).contains(&fast) => {
+            (slow, fast)
+        }
+        _ => {
+            tracing::warn!(
+                text,
+                "LARP_FG_AUTO_FPS: not <slow>,<fast> frames a second (5 to 120, the slower first); 21,23 kept"
+            );
+            DEFAULT
+        }
+    }
+}
+
+/// Under `auto`: the count to take and the frames in a row the other count
+/// has been wanted, after a frame whose smoothed time between the title's
+/// frames ([`frame_mean`], `mean_us`; 0: none yet) wants a count: more
+/// pictures after 20 such frames in a row (about a second below 21 frames a
+/// second), fewer after 30; a few slow or fast frames move nothing, and each
+/// change starts the generation anew ([`switch`]), so it is not made often.
+fn auto_next(was: u32, mean_us: u32, streak: u32, (slow, fast): (f64, f64)) -> (u32, u32) {
+    if mean_us == 0 {
+        return (was, 0);
+    }
+    let fps = 1e6 / f64::from(mean_us);
+    let wanted = if fps < slow {
+        AUTO_MANY
+    } else if fps > fast {
+        AUTO_FEW
+    } else {
+        was
+    };
+    if wanted == was {
+        return (was, 0);
+    }
+    let streak = streak + 1;
+    let needed = if wanted > was { 20 } else { 30 };
+    if streak >= needed { (wanted, 0) } else { (was, streak) }
 }
 
 /// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
@@ -1749,6 +1831,37 @@ mod even_tests {
         // A loading screen's frames are left behind within a second of play.
         let after = (0..26).fold(160_000, |mean, _| frame_mean(mean, ms(38)));
         assert!(after < 50_000, "{after}");
+    }
+
+    #[test]
+    fn auto_takes_four_pictures_after_twenty_frames_below_21_and_three_after_thirty_above_23() {
+        let bounds = (21.0, 23.0);
+        // 50 ms frames (20 a second): 4x once 20 in a row wanted it.
+        assert_eq!(auto_next(2, 50_000, 0, bounds), (2, 1));
+        assert_eq!(auto_next(2, 50_000, 18, bounds), (2, 19));
+        assert_eq!(auto_next(2, 50_000, 19, bounds), (3, 0));
+        // 45 ms (22.2 a second), between the bounds: either count stays, the streak goes.
+        assert_eq!(auto_next(3, 45_000, 12, bounds), (3, 0));
+        assert_eq!(auto_next(2, 45_000, 12, bounds), (2, 0));
+        // 40 ms (25 a second): back to 3x once 30 in a row wanted it.
+        assert_eq!(auto_next(3, 40_000, 28, bounds), (3, 29));
+        assert_eq!(auto_next(3, 40_000, 29, bounds), (2, 0));
+        // Already the count wanted: nothing moves.
+        assert_eq!(auto_next(3, 50_000, 7, bounds), (3, 0));
+        assert_eq!(auto_next(2, 40_000, 7, bounds), (2, 0));
+        // No time between frames yet.
+        assert_eq!(auto_next(2, 0, 5, bounds), (2, 0));
+    }
+
+    #[test]
+    fn auto_bounds_are_the_slower_rate_then_the_faster() {
+        assert_eq!(auto_bounds_from(None), (21.0, 23.0));
+        assert_eq!(auto_bounds_from(Some("20, 24")), (20.0, 24.0));
+        assert_eq!(auto_bounds_from(Some("22,22")), (22.0, 22.0));
+        assert_eq!(auto_bounds_from(Some("24,20")), (21.0, 23.0));
+        assert_eq!(auto_bounds_from(Some("x")), (21.0, 23.0));
+        assert_eq!(auto_bounds_from(Some("20,22,24")), (21.0, 23.0));
+        assert_eq!(auto_bounds_from(Some("2,22")), (21.0, 23.0));
     }
 
     #[test]
@@ -3322,6 +3435,16 @@ pub(crate) fn present(
             let (within, streak) = within_next(EVEN_WITHIN.load(Relaxed), wanted, EVEN_STREAK.load(Relaxed));
             EVEN_WITHIN.store(within, Relaxed);
             EVEN_STREAK.store(streak, Relaxed);
+        }
+        // `auto`: the count follows the title's rate; a change is taken at
+        // the next present. Not over a count asked for since.
+        if AUTO_ASKED.load(Relaxed) {
+            let was = ASKED.load(Relaxed);
+            let (count, streak) = auto_next(was, mean, AUTO_STREAK.load(Relaxed), auto_bounds());
+            AUTO_STREAK.store(streak, Relaxed);
+            if count != was && AUTO_ASKED.load(Relaxed) {
+                let _ = ASKED.compare_exchange(was, count, Relaxed, Relaxed);
+            }
         }
     }
     let inputs = held(&SUBMITTED).take();
