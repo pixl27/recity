@@ -58,6 +58,9 @@ pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
+/// `LARP_MIP_BIAS`: an opt-in LOD bias on the samplers the title makes, and
+/// the title's own global bias said against the upscaler's render scale.
+pub(crate) mod mip_bias;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;

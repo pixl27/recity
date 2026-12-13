@@ -52,6 +52,7 @@ impl Fields {
             AddressU: D3D12_TEXTURE_ADDRESS_MODE(self.address[0] as i32),
             AddressV: D3D12_TEXTURE_ADDRESS_MODE(self.address[1] as i32),
             AddressW: D3D12_TEXTURE_ADDRESS_MODE(self.address[2] as i32),
+            // Tequila 94e3ef8: leave LARP_MIP_BIAS to the shared host policy.
             MipLODBias: self.bias,
             MaxAnisotropy: if aniso {
                 self.anisotropy.clamp(1, 16)
@@ -91,4 +92,22 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         border: [f(17), f(18), f(19), f(20)],
     }
     .host()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::console;
+
+    #[test]
+    fn console_passes_title_bias_to_the_shared_policy_unchanged() {
+        let mut words = [0; 27];
+        words[10] = 8.0f32.to_bits();
+        for filters in [[1, 1, 2], [3, 3, 2], [0, 0, 1], [1, 1, 0]] {
+            words[1..=3].copy_from_slice(&filters);
+            for bias in [-1.5f32, -0.0, 0.5] {
+                words[11] = bias.to_bits();
+                assert_eq!(console(&words).MipLODBias.to_bits(), words[11]);
+            }
+        }
+    }
 }

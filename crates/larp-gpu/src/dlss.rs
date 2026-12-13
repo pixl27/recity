@@ -197,6 +197,20 @@ pub fn ask_scale(scale: f64) {
 /// its request is the byte at `request`.
 pub fn reset_hooked(request: usize) {
     RESET_REQUEST.store(request, Relaxed);
+    // Both upscaler hooks are installed and the title has not started.
+    if wanted()
+        && NOT_USED.get().is_none()
+        && let Some(scale) = dlss_mip_scale(selection(), None)
+    {
+        crate::mip_bias::set_scale(Some(scale));
+    }
+}
+
+/// The title's global sampler mip bias (an f32 its upscaler code sets) is
+/// at `at`, an address in its mapped image: said with the render scale a
+/// minute after the first upscaler dispatch (`crate::mip_bias`).
+pub fn title_mip_bias_at(at: usize) {
+    crate::mip_bias::title_bias_at(at);
 }
 
 /// The begin of the render thread's frames is hooked
@@ -282,10 +296,25 @@ pub fn render_frame_begins() {
 /// before it was told anything (for the settings menu): [`OWN`], [`DLSS`]
 /// or [`FSR`].
 pub(crate) fn upscaler() -> u32 {
-    upscaler_of(match TAKEN.load(Relaxed) {
+    upscaler_of(selection())
+}
+
+/// What the title was last told, or what is asked before it was told
+/// anything.
+fn selection() -> u64 {
+    match TAKEN.load(Relaxed) {
         NOT_TAKEN => asked_for(),
         taken => taken,
-    })
+    }
+}
+
+// Tequila 94e3ef8: the first samplers can precede the first dispatch.
+// Use only the selected, available DLSS backend and replace the provisional
+// scale as soon as the title sizes its targets (including tile rounding).
+fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
+    (upscaler_of(selected) == DLSS)
+        .then(|| measured.unwrap_or_else(|| f32::from_bits(selected as u32)))
+        .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
 }
 
 /// DLSS or FSR answers as the title was last told, or as asked before it
@@ -299,6 +328,8 @@ pub(crate) fn on() -> bool {
 pub fn resetting() {
     crate::slotfree::frame_reset();
     let asked = asked_for();
+    let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
+    crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
         tracing::info!(
@@ -319,12 +350,22 @@ pub fn answers() -> bool {
 /// `height`: each side the scale taken of the output's, to the nearest
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let selected = taken();
+    let scale = f64::from(f32::from_bits(selected as u32));
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
     };
-    (side(width), side(height))
+    let render = (side(width), side(height));
+    // The size hook can be installed even if the mode hook failed.
+    if width > 0
+        && render.0 > 0
+        && NOT_USED.get().is_none()
+        && let Some(scale) = dlss_mip_scale(selected, Some(render.0 as f32 / width as f32))
+    {
+        crate::mip_bias::set_scale(Some(scale));
+    }
+    render
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -1190,6 +1231,22 @@ static NO_EXPOSURE: AtomicU64 = AtomicU64::new(0);
 static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+
+/// When the first upscaler dispatch came, and whether the line said a
+/// minute after it is said.
+static FIRST_DISPATCH: OnceLock<std::time::Instant> = OnceLock::new();
+static MINUTE_SAID: AtomicBool = AtomicBool::new(false);
+const MINUTE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// True once: at the first dispatch a minute or more after the first.
+fn a_minute_after_the_first_dispatch() -> bool {
+    if MINUTE_SAID.load(Relaxed) {
+        return false;
+    }
+    let first = *FIRST_DISPATCH.get_or_init(std::time::Instant::now);
+    first.elapsed() >= MINUTE && !MINUTE_SAID.swap(true, Relaxed)
+}
+
 /// The jitter passed since the last report: x and y, least and most.
 static JITTER: Mutex<Option<[f32; 4]>> = Mutex::new(None);
 /// Diagnostics: the pre-exposure passed since the last report, least and
@@ -1639,6 +1696,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     for (i, v) in render.iter().chain(&upscale).enumerate() {
         SIZES[i].store(*v, Relaxed);
     }
+    if upscale[0] > 0 && render[0] > 0 {
+        crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
+    }
+    // Whether the title already biases its samplers for the render scale
+    // (`crate::mip_bias`).
+    if a_minute_after_the_first_dispatch() {
+        tracing::info!("{}", crate::mip_bias::title_bias_line(render[0], upscale[0]));
+        crate::mip_bias::summarise_now();
+    }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
         let j = j.get_or_insert([f32::MAX, f32::MIN, f32::MAX, f32::MIN]);
@@ -1931,6 +1997,23 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    /// The ratio `LARP_MIP_BIAS=auto` starts from before the first dispatch:
+    /// DLSS's only, the scale asked (provisional) or the one measured on
+    /// the title's grid.
+    #[test]
+    fn the_mip_scale_before_the_first_dispatch_is_dlsss() {
+        use super::{DLSS, FSR, OWN, UPSCALER_SHIFT, dlss_mip_scale};
+        let selected = |upscaler: u32, scale: f32| u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT;
+        assert_eq!(dlss_mip_scale(selected(DLSS, 2.0 / 3.0), None), Some(2.0 / 3.0));
+        // 1920 at 0.58 is 1113.6, 70 lines of 16 = 1120 on the grid.
+        assert_eq!(dlss_mip_scale(selected(DLSS, 0.58), Some(1120.0 / 1920.0)), Some(1120.0 / 1920.0));
+        assert_eq!(dlss_mip_scale(selected(FSR, 0.5), None), None);
+        assert_eq!(dlss_mip_scale(selected(OWN, 0.5), Some(0.5)), None);
+        assert_eq!(dlss_mip_scale(selected(DLSS, 0.0), None), None);
+        assert_eq!(dlss_mip_scale(selected(DLSS, f32::NAN), None), None);
+        assert_eq!(dlss_mip_scale(selected(DLSS, 0.5), Some(-1.0)), None);
     }
 }
 

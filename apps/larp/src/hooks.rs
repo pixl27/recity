@@ -3319,6 +3319,18 @@ extern "system" fn mip_set_band(owner: u64, band: u64) -> u64 {
     original(owner, band)
 }
 
+/// Where the title's global sampler mip bias is in the image at `base` (the
+/// f32 its upscaler code sets, `larp_game::hooks::MipCounts::mip_bias`), if
+/// it is a build we have it for: said with the render scale a minute after
+/// the first upscaler dispatch (`larp_gpu::mip_bias`). An address only,
+/// nothing detoured, in every build.
+pub fn title_mip_bias(blake3_hex: &str, base: usize) {
+    match larp_game::hooks::hooks(blake3_hex).and_then(|h| h.mip_counts) {
+        Some(m) => larp_hle::dlss::title_mip_bias_at(base + m.mip_bias),
+        None => tracing::debug!("hook: none for this build (mip counts): the title's global mip bias is not read"),
+    }
+}
+
 /// Diagnostics builds: detours mip streaming's decisions and the stream
 /// records' life in the image at `base`, if it is a build we have them
 /// for, for the counts that follow each mip slot and the stream memory's
