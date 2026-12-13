@@ -1050,7 +1050,7 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         // Searched from the place after the last taken on, then from the
-        // start ([`DynamicSlots::take`]).
+        // start, a run across that place included ([`DynamicSlots::take`]).
         let found = if enough { guard.take(n as usize) } else { None };
         let Some(first) = found else {
             if enough {
@@ -4770,8 +4770,9 @@ impl DynamicSlots {
     }
 
     /// `n` free slots in a row, taken: the first, searched from `next` to
-    /// the end, then from the start to `next` (a run does not wrap, nor
-    /// reach past `next` from before it).
+    /// the end, then from the start to `n - 1` slots past `next`, so that a
+    /// free run that lies across `next` is found too (upstream #5930,
+    /// a06698e2). A run does not wrap past the end.
     fn take(&mut self, n: usize) -> Option<usize> {
         let len = self.len as usize;
         if n == 0 || n > len {
@@ -4781,7 +4782,7 @@ impl DynamicSlots {
             self.free_one()?
         } else {
             let next = self.next as usize;
-            self.find_run_in(next, len, n).or_else(|| self.find_run_in(0, next, n))?
+            self.find_run_in(next, len, n).or_else(|| self.find_run_in(0, (next + n - 1).min(len), n))?
         };
         self.set_range(first, n);
         self.next = ((first + n) % len) as u32;
@@ -5963,6 +5964,37 @@ mod tests {
         assert_eq!(s.take(1), None);
     }
 
+    /// upstream #5930 (a06698e2): a free run that begins before the
+    /// search's start and runs past it is taken. The first part of the
+    /// search (from `next` to the end) cannot see it, and the second used
+    /// to stop at `next`.
+    #[test]
+    fn dynamic_slots_take_a_run_that_lies_across_next() {
+        // xx....xx, the search from 4: the run 2..6.
+        let mut s = DynamicSlots::new(8, 2);
+        s.set_range(6, 2);
+        s.next = 4;
+        assert_eq!(s.take(4), Some(2));
+        assert_eq!(s.next, 6);
+        // One slot short of a run: none, and nothing taken.
+        let mut s = DynamicSlots::new(8, 2);
+        s.set_range(6, 2);
+        s.next = 4;
+        assert_eq!(s.take(5), None);
+        assert_eq!(s.words[0] & 0xFF, 0b1100_0011);
+        // Across a word's end: 200 slots, 60..70 free, the search from 65.
+        let mut s = DynamicSlots::new(200, 0);
+        s.set_range(0, 60);
+        s.set_range(70, 130);
+        s.next = 65;
+        assert_eq!(s.take(10), Some(60));
+        // A run never wraps past the end: free 6, 7, 0 and 1 are not four in a row.
+        let mut s = DynamicSlots::new(8, 0);
+        s.set_range(2, 4);
+        s.next = 6;
+        assert_eq!(s.take(4), None);
+    }
+
     /// vodka's: single slots found after the search's start wraps.
     #[test]
     fn dynamic_slots_wrap_single() {
@@ -5981,10 +6013,11 @@ mod tests {
     }
 
     /// The bitmap's search takes the same slots as a search slot by slot
-    /// (`HostHeap::dynamic` before it): from the place after the last
-    /// taken to the end, then from the start to that place, no run across
-    /// either; through takes, gives back, fixed slots and lengths that do
-    /// and do not end on a word.
+    /// (`HostHeap::dynamic` before it, in upstream a06698e2's order): from
+    /// the place after the last taken to the end, then from the start to
+    /// `n - 1` slots past that place (none from 0), no run across the end;
+    /// through takes, gives back, fixed slots and lengths that do and do
+    /// not end on a word.
     #[test]
     fn dynamic_slots_take_what_a_slot_by_slot_search_takes() {
         struct Plain {
@@ -5997,8 +6030,9 @@ mod tests {
                 if n == 0 || n > len {
                     return None;
                 }
+                let back = if self.next == 0 { 0 } else { (self.next + n - 1).min(len) };
                 let (mut run, mut last, mut found) = (0, usize::MAX, None);
-                for at in (self.next..len).chain(0..self.next) {
+                for at in (self.next..len).chain(0..back) {
                     if at != last.wrapping_add(1) {
                         run = 0;
                     }
