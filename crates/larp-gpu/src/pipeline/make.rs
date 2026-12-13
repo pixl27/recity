@@ -2474,7 +2474,14 @@ impl Queue {
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
-        if prev >= priority {
+        // A worker can release the pipeline ([`Pending::release_if_unasked`],
+        // under this lock) between [`queue`]'s look at `warmed` and here
+        // (vodka v0.7.0): the title's creation leaves it to its first draw
+        // as [`queue`] would have, unless it is kept for the world's load.
+        if prev >= priority
+            || (priority == QUEUED
+                && queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)))
+        {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
@@ -4635,6 +4642,36 @@ mod tests {
         }));
         assert!(unwound.is_err());
         assert_eq!(v.maker.load(Ordering::Acquire), 0);
+    }
+
+    /// A worker can release a pipeline made for its blob alone
+    /// ([`Pending::release_if_unasked`]) between [`queue`]'s look at `warmed`
+    /// and the queue's lock: the title's creation of it then does not queue
+    /// it again (vodka v0.7.0). A draw's ask does, and so does the creation
+    /// of one kept for the world's load (`LARP_KEEP_WORLD_LOAD`,
+    /// [`queue_skips_warmed`]).
+    #[test]
+    fn a_creation_racing_the_release_does_not_queue_a_warmed_pipeline_again() {
+        let mut queue = Queue::new();
+        let p = pending("pixel", "released by its worker");
+        assert_eq!(queue.push(&p, QUEUED), Some(true));
+        assert_eq!(queue.push(&p, QUEUED), None);
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        assert!(p.release_if_unasked(false));
+        assert_eq!(queue.push(&p, QUEUED), None, "a creation after the release");
+        assert!(queue.pop(0).is_none());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        p.asked.store(7, Ordering::Relaxed);
+        assert_eq!(queue.push(&p, REQUESTED), Some(true), "its first draw");
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
+        assert!(queue.pop(0).is_none());
+        let w = pending("pixel", "world load");
+        w.world.store(true, Ordering::Relaxed);
+        assert_eq!(queue.push(&w, QUEUED), Some(true));
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &w));
+        assert!(w.release_if_unasked(false));
+        assert_eq!(queue.push(&w, QUEUED), Some(true), "kept for the world's load");
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &w));
     }
 
     /// A worker that released its pipeline unasked ([`Pending::release_if_unasked`])
