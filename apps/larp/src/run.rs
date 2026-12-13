@@ -335,9 +335,10 @@ pub fn run(
     // SAFETY: imports are bound; from here on we run title code.
     let main =
         unsafe { image.clone().spawn_main(dlls, larp_hle::modules::placement::title_thread)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    let joined = main.join();
+    // The saves the title submitted, before anything here can return.
+    larp_hle::modules::xgamesave::drain_before_exit("title main returned");
+    let code = joined.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())

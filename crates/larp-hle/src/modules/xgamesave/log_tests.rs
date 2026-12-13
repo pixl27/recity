@@ -88,8 +88,10 @@ fn an_update_logs_one_line_without_its_name_or_folder() {
     };
     let capture = Arc::new(Capture::default());
     let mut block = block();
+    // Written on this thread (`LARP_SAVE_WORKER=0`), whose events the
+    // capture sees; the writer logs the same line through `log_update`.
     let hr = tracing::subscriber::with_default(capture.clone(), || {
-        submit_async(std::ptr::null(), &update, &mut block)
+        submit(Arc::new(update), &mut block, std::time::Instant::now(), false, &WRITES)
     });
     let status = xasync::XAsyncGetStatus(&mut block, false);
     let c = Container { name: name.into(), dir: container_dir(&root, name) };

@@ -238,6 +238,9 @@ pub extern "system" fn OutputDebugStringW(text: *const u16) {
 pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
+    // The saves the title submitted, before the process ends (and its other
+    // threads with it, the save writer's too: `larp_loader` ends them).
+    super::xgamesave::drain_before_exit("exit");
     // Compiled host pipelines kept for the next run (#2514), as the end of a
     // suspended title does (`lifecycle::end`).
     larp_gpu::pipeline::save_pipeline_cache();
@@ -257,6 +260,9 @@ pub fn save_pipelines_on_console_close() {
     unsafe extern "system" fn on_console_event(event: u32) -> i32 {
         // CTRL_C_EVENT (0), CTRL_BREAK_EVENT (1) or CTRL_CLOSE_EVENT (2).
         if event <= 2 {
+            // The title's submitted saves first: Windows gives the handlers
+            // a few seconds in all.
+            super::xgamesave::drain_on_console_event();
             larp_gpu::pipeline::save_pipeline_cache();
         }
         // Not handled: the next handler (Windows' default) ends the process.
@@ -271,6 +277,8 @@ pub fn save_pipelines_on_console_close() {
 pub extern "C" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title: aborts");
     super::gameinput::shutdown();
+    // The saves submitted before are written; later ones are refused.
+    super::xgamesave::drain_before_stop("abort");
     host::abort()
 }
 
@@ -279,12 +287,14 @@ pub extern "C" fn abort() -> ! {
 pub extern "C" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title: calls terminate");
     super::gameinput::shutdown();
+    super::xgamesave::drain_before_stop("terminate");
     host::abort()
 }
 
 /// See [`terminate`].
 pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
     tracing::error!(from = %host::callers(), "title: passed an invalid parameter");
+    super::xgamesave::drain_before_stop("invalid parameter");
     host::abort()
 }
 
@@ -349,6 +359,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     if process as isize == -1 {
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
+        super::xgamesave::drain_before_exit("TerminateProcess");
     }
     host::terminate_process(process, code)
 }

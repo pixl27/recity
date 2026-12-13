@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 29] = [
+const RUNTIME_ONLY: [&str; 30] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -99,6 +99,9 @@ const RUNTIME_ONLY: [&str; 29] = [
     // threw the manifest away.
     "LARP_PERF_OVERLAY",
     "LARP_DISPLAY_MODE",
+    // Where the title's saves are written (`larp_hle` `xgamesave`): no
+    // pipeline's description.
+    "LARP_SAVE_WORKER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

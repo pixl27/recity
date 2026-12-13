@@ -25,7 +25,7 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
@@ -80,6 +80,63 @@ static SAVES: Mutex<()> = Mutex::new(());
 
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+mod writer;
+use writer::{After, NotTaken, Writes};
+
+/// The writer of submitted updates ([`writer`]).
+static WRITES: Writes = Writes::new();
+
+/// The saves lock for the title's call `op`, once the updates it submitted
+/// before are on disk ([`Writes::enter`]).
+fn enter(op: &'static str) -> std::sync::MutexGuard<'static, ()> {
+    WRITES.enter(op)
+}
+
+/// `LARP_SAVE_WORKER`: updates written on the writer thread unless an off
+/// word (`0`, `off`, `false`, `no`): then on the thread that submits them,
+/// as before the writer.
+fn worker_switch(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn worker_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = worker_switch(std::env::var("LARP_SAVE_WORKER").ok().as_deref());
+        if !on {
+            tracing::info!("game save: updates written on the submitting thread (LARP_SAVE_WORKER=0)");
+        }
+        on
+    })
+}
+
+/// How long an exit waits for submitted updates still being written. Saves
+/// live on a disk that can stall on writes for seconds; past this, the
+/// process ends and the update being written is lost whole (the previous
+/// version stays, as for a kill).
+const EXIT_GRACE: Duration = Duration::from_secs(10);
+
+/// Before the process ends (`why`): waits up to [`EXIT_GRACE`] for every
+/// update the title submitted to be on disk. Later updates are written on
+/// the submitting thread.
+pub fn drain_before_exit(why: &'static str) {
+    WRITES.drain(why, EXIT_GRACE, After::Inline);
+}
+
+/// Before a fatal stop (`why`): as [`drain_before_exit`], but later updates
+/// are refused (`E_ABORT`): the title's state is not saved past the fault
+/// while the queue drains.
+pub fn drain_before_stop(why: &'static str) {
+    WRITES.drain(why, EXIT_GRACE, After::Refused);
+}
+
+/// The console's close or Ctrl+C, after which Windows ends the process
+/// within a few seconds (shared with the pipeline cache's save): waits up
+/// to 3 s; later updates still go to the writer.
+pub fn drain_on_console_event() {
+    WRITES.drain("console event", Duration::from_secs(3), After::Open);
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -521,6 +578,10 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+/// The title's handle is an `Arc<Update>`: a submit keeps the update as it
+/// is (an `Arc` clone), and a write to a handle whose submitted update is
+/// still being written changes a copy of its own (`Arc::make_mut`).
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -555,13 +616,13 @@ impl Provider {
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
-        let _saves = saves_lock();
+        let _saves = enter("open");
         containers(&root); // converts old containers now
         Ok(Provider { root })
     }
 
     fn remaining(&self) -> u64 {
-        let _saves = saves_lock();
+        let _saves = enter("quota");
         remaining(&self.root)
     }
 
@@ -608,7 +669,7 @@ impl Update {
     /// Applies the update as one new version of the container.
     #[cfg(test)]
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
+        let _saves = enter("submit");
         self.apply()
     }
 
@@ -933,7 +994,7 @@ fn set_legacy_aside(root: &Path, name: &str) -> std::io::Result<()> {
 
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
-    let _saves = saves_lock();
+    let _saves = enter("delete");
     let dir = container_dir(root, name);
     let committed = match current_named(&dir, name) {
         Ok(v) => v.is_some(),
@@ -959,7 +1020,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
-    let _saves = saves_lock();
+    let _saves = enter("read");
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
@@ -1027,9 +1088,16 @@ pub struct BlobInfo {
 
 /// Calls `callback` with the information of each container that passes
 /// `keep` until it returns false; never under our lock (it may call us).
-fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
+/// `op` names the title's call.
+fn report(
+    op: &'static str,
+    root: &Path,
+    keep: impl Fn(&str) -> bool,
+    context: *mut c_void,
+    callback: ContainerCallback,
+) {
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
-        let _saves = saves_lock();
+        let _saves = enter(op);
         containers(root)
             .into_iter()
             .filter(|(name, _)| keep(name))
@@ -1144,7 +1212,7 @@ extern "system" fn container_info(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
-    report(&p.root, |n| n == name, context, callback);
+    report("container info", &p.root, |n| n == name, context, callback);
     S_OK
 }
 
@@ -1157,7 +1225,7 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
-    report(&p.root, |_| true, context, callback);
+    report("enumerate", &p.root, |_| true, context, callback);
     S_OK
 }
 
@@ -1192,7 +1260,7 @@ extern "system" fn enumerate_blobs(
     };
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
-        let _saves = saves_lock();
+        let _saves = enter("enumerate blobs");
         let version = current_named(&c.dir, &c.name).ok().flatten();
         version.map(|v| v.sizes()).unwrap_or_default()
     };
@@ -1290,28 +1358,28 @@ extern "system" fn create_update(
     _: This,
     container: *const Container,
     display: *const c_char,
-    out: *mut *mut Update,
+    out: *mut *mut Arc<Update>,
 ) -> HRESULT {
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
     put(
         out,
-        give(Update {
+        give(Arc::new(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
             display: text(display),
             changes: Vec::new(),
-        }),
+        })),
     )
 }
-extern "system" fn close_update(_: This, update: *mut Update) {
+extern "system" fn close_update(_: This, update: *mut Arc<Update>) {
     take(update);
 }
 
 extern "system" fn write_blob(
     _: This,
-    update: *mut Update,
+    update: *mut Arc<Update>,
     name: *const c_char,
     data: *const u8,
     size: usize,
@@ -1320,6 +1388,7 @@ extern "system" fn write_blob(
     let (Some(update), Some(name)) = (unsafe { update.as_mut() }, text(name)) else {
         return E_INVALIDARG;
     };
+    let update = Arc::make_mut(update);
     if name.is_empty() || (data.is_null() && size > 0) {
         return E_INVALIDARG;
     }
@@ -1336,30 +1405,56 @@ extern "system" fn write_blob(
     S_OK
 }
 
-extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
+extern "system" fn delete_blob(_: This, update: *mut Arc<Update>, name: *const c_char) -> HRESULT {
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            Arc::make_mut(update).changes.push((name, None));
             S_OK
         }
         _ => E_INVALIDARG,
     }
 }
 
-extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
+extern "system" fn submit_async(_: This, update: *const Arc<Update>, block: *mut AsyncBlock) -> HRESULT {
     let submitted = Instant::now();
     let Some(update) = get(update) else {
         return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
     };
-    let saves = saves_lock();
+    submit(Arc::clone(update), block, submitted, worker_on(), &WRITES)
+}
+
+/// Submits `update` as `block`'s call: on `writes`' writer with `worker`,
+/// else (and when the writer does not take it) on this thread, the update
+/// on disk before the call returns, as before the writer.
+fn submit(
+    update: Arc<Update>,
+    block: *mut AsyncBlock,
+    submitted: Instant,
+    worker: bool,
+    writes: &'static Writes,
+) -> HRESULT {
+    let identity = (&raw const SUBMIT).cast();
+    let update = if worker {
+        match writes.schedule(update, block, identity, submitted) {
+            Ok(()) => return S_OK,
+            Err(NotTaken::Inline(update)) => update,
+            Err(NotTaken::Refused) => {
+                tracing::info!("game save: update refused, the process is stopping");
+                return xasync::finished(block, identity, xasync::E_ABORT);
+            }
+        }
+    } else {
+        update
+    };
+    let saves = writes.enter("submit");
     let began = Instant::now();
     let hr = update.apply();
     let disk = began.elapsed();
     drop(saves);
     let caller = submitted.elapsed();
     log_update(false, &caller_thread(), caller, began - submitted, disk, update.written(), hr);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    xasync::finished(block, identity, hr)
 }
 
 /// Milliseconds, to a tenth.
@@ -1462,6 +1557,8 @@ static VTABLE: Methods<30> = Methods([
 mod legacy_tests;
 #[cfg(test)]
 mod log_tests;
+#[cfg(test)]
+mod worker_tests;
 
 /// A process killed in the middle of a save leaves the old container or
 /// the new one, whole. The test runs the save in a child process (this test
