@@ -125,3 +125,33 @@ fn replacements_keep_the_visibility_in_the_high_bits() {
         assert!(!class_at_6, "{hash} reads the class at bit 6");
     }
 }
+
+/// DXC can sink a second ballot into each arm of the allocating branch, losing
+/// the leader's bit from the other lanes' prefix counts (larpcity/larp #3958,
+/// upstream 62785bee). The test is vodka v0.7.0's.
+#[test]
+fn local_shadow_allocations_reuse_the_ballot_that_reserved_the_slots() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    // (predicate, ballot before the atomic, mask used for the prefix) for
+    // the atlas allocation and then for the 12-byte denoiser records.
+    for (hash, sites) in [
+        ("002e93a6cc2aa355", [(17684, 17685, 17706), (17749, 17750, 17769)]),
+        ("0e64f14fae060d04", [(19378, 19379, 19400), (19446, 19447, 19466)]),
+        ("96ccb14ef981fd85", [(22448, 22449, 22470), (22516, 22517, 22536)]),
+        ("dbdbf36298727135", [(33430, 33431, 33460), (33514, 33515, 33546)]),
+    ] {
+        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
+        for (predicate, mask, prefix) in sites {
+            let ballot = format!("WaveActiveBallot(_{predicate})");
+            assert_eq!(text.matches(&ballot).count(), 1, "{hash}: {ballot}");
+            let take = format!("uint4 _{mask} = {ballot};");
+            let reuse = format!("uint4 _{prefix} = _{mask};");
+            let branch = text
+                .split_once(&take)
+                .and_then(|(_, tail)| tail.split_once(&reuse))
+                .unwrap_or_else(|| panic!("{hash}: expected {take} before {reuse}"))
+                .0;
+            assert!(branch.contains(".InterlockedAdd("), "{hash}: {ballot}");
+        }
+    }
+}
