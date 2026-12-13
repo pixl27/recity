@@ -31,7 +31,11 @@
 //!   and 119.2 ms p50 (141.0, 140.2 p90) against 139.1 (153.1); frame time
 //!   at equal draws -0.27 ms, -1.0 to +1.2 in the bins over 8,500 draws;
 //!   gaps within 3 ms 89.5 and 85.7 % against 88.2 and 82.5; the card busy
-//!   98.4-99.3 %. No cost found: the launcher's default.
+//!   98.4-99.3 %. Under the multiplier auto (series 12, from the player's
+//!   folder): 3x 113.5 and 116.6 ms against 139.2 and 138.9, frame time
+//!   +0.54 ms and +1.2 to +1.5 over 8,500 draws, 209 and 579 frames at 4x
+//!   against none, gaps within 3 ms at 3x 84.9 and 87.8 % against 90.5 and
+//!   91.0: a smaller cost than 8 ms. The launcher's default.
 //! - target 4 ms: +2.5 ms a frame (s7_4); a binary first version (the mark
 //!   passed or not): +5.7 to +6.3 ms, the card busy 90-92 % (c6_pb, c6_p4).
 //! - raising the sleep by a quarter of the excess instead of 0.2 ms (s8_g,

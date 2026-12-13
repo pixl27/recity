@@ -46,8 +46,8 @@ public sealed class Config
     public string FrameWarp { get; set; } = "off";
     /// <summary>
     /// Frame generation's card pacing (larp's LARP_FG_CARD_PACE, targets measured on 13-14/12; CardPace.Switches):
-    /// "off", "12" (the default: about 20 ms less from the pads to the screen, no fps or
-    /// evenness cost measured) or "8" (about 30 ms less, but slower in the heaviest scenes).
+    /// "off", "12" (the default: 20-25 ms less from the pads to the screen, a small cost in the heaviest
+    /// scenes under the multiplier auto) or "8" (about 30 ms less, but slower in the heaviest scenes).
     /// </summary>
     public string CardPace { get; set; } = "12";
     /// <summary>
@@ -451,6 +451,9 @@ public static class FrameWarp
 ///   -1.0 to +1.2 in the bins over 8,500 draws; shown gaps within 3 ms 89.5 and 85.7 % against 88.2 and 82.5;
 /// - 8 ms: 107.6, 108.5, 110.8 / 133-135 against 137-141 / 148-153; frame time +0.4 to +0.6 ms on average but
 ///   +2.2 to +3.8 in the bins over 8,500 draws (every series since 13/12), gaps within 3 ms 2 to 8 points lower.
+/// Under the multiplier auto from E:\larp\jeu (series 12), 12 ms: 3x 113.5 and 116.6 / 127.7 and 131.2 against
+/// 139.2 and 138.9 / 148.8 and 151.4; frame time +0.54 ms, +1.2 to +1.5 over 8,500 draws; 209 and 579 frames at 4x
+/// against none; gaps within 3 ms at 3x 84.9 and 87.8 % against 90.5 and 91.0.
 /// </summary>
 public static class CardPace
 {
