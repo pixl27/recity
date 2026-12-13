@@ -1,8 +1,10 @@
 //! Host pipelines are made by workers, from the start on: every pipeline
 //! the list of an earlier run names ([`listed`], `super::created`) and
-//! every one the title creates is queued at once, and the title is kept at
-//! its menu until the queue is empty ([`holding_input`]), with the count
-//! across the top of the picture ([`progress`]). Translating a shader and
+//! every one the title creates is queued at once, and the startup build
+//! runs until the queue is empty ([`startup_active`]; the title's input is
+//! held meanwhile only where its world could start before the pipelines are
+//! made, [`holding_input`]), with the count across the top of the picture
+//! ([`progress`]). Translating a shader and
 //! the host driver's compile take from milliseconds to seconds each, and
 //! the title draws with any of its 84,000 pipelines with no word before:
 //! made at the first draw, each held the title's thread for its making
@@ -1472,7 +1474,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-    if long_in_play(waited, holding_input()) {
+    if long_in_play(waited, startup_active()) {
         // Said for the first 16 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1518,8 +1520,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
 const LONG_WAIT: Duration = Duration::from_millis(250);
 
 /// Whether a wait of `waited` is said in the log ([`wait_for`]): a long one
-/// once the title has its input (while it is held at its menu every draw
-/// waits for the pipelines being made, and the count across the top says so).
+/// once the startup build is over (during it every draw waits for the
+/// pipelines being made, and the count across the top says so).
 fn long_in_play(waited: Duration, holding: bool) -> bool {
     !holding && waited >= LONG_WAIT
 }
@@ -2119,20 +2121,56 @@ static QUAD_AT_CREATION: AtomicU64 = AtomicU64::new(0);
 /// Whether [`listed`] has queued all it had.
 static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title is kept at its menu ([`holding_input`]).
+/// Whether the startup build runs ([`startup_active`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
 
-/// Whether the title gets no input yet: from its first creation of a
+/// Whether the startup build runs: from the title's first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
-/// with the listed pipelines queued. The title's menu shows and its world
-/// does not start; the menu's own first batch is created within 4 s of
-/// the first creation (58,003 graphics pipelines), far
-/// faster than the workers make it, so a queue that long empty has no
-/// more coming before a button is pressed. Held once: the pipelines the title creates
-/// later (the second batch of a first run, with no list; tens in play)
-/// are made beside the title.
-pub fn holding_input() -> bool {
+/// with the listed pipelines queued. The title's menu shows meanwhile; the
+/// menu's own first batch is created within 4 s of the first creation
+/// (58,003 graphics pipelines), far faster than the workers make it, so a
+/// queue that long empty has no more coming before a button is pressed.
+/// Once: the pipelines the title creates later (the second batch of a first
+/// run, with no list; tens in play) are made beside the title. The workers
+/// (their count and priority, the bulk build's commit guard) and the
+/// world-load window follow it; the title's input follows [`holding_input`].
+pub(crate) fn startup_active() -> bool {
     HOLD.load(Ordering::Relaxed)
+}
+
+/// Whether the title gets no input yet: during the startup build
+/// ([`startup_active`]), and only if its world could start before the
+/// pipelines are made. With the detour of its render-phase build placed
+/// ([`render_phases_hooked`]), a world started from the menu waits there for
+/// every queued pipeline ([`wait_until_all_made`]), so the menu takes the
+/// pad and the keys from the start (vodka v0.6.3, its #756/#781: players took
+/// the held menu for a freeze). `LARP_MENU_INPUT_HOLD=1` holds it as before.
+pub fn holding_input() -> bool {
+    input_held(startup_active(), PHASES_HOOKED.load(Ordering::Relaxed), menu_input_hold())
+}
+
+/// [`holding_input`] of the startup build, the render phases' detour and
+/// `LARP_MENU_INPUT_HOLD`.
+fn input_held(startup: bool, phases_hooked: bool, keep_hold: bool) -> bool {
+    startup && (keep_hold || !phases_hooked)
+}
+
+/// `LARP_MENU_INPUT_HOLD=1`: the title's input is held through the startup
+/// build though the render phases' detour is placed, as before vodka v0.6.3.
+fn menu_input_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_menu_input_hold(std::env::var("LARP_MENU_INPUT_HOLD").ok().as_deref());
+        if on {
+            tracing::info!("pipelines (LARP_MENU_INPUT_HOLD): the title's input is held until the startup build is over");
+        }
+        on
+    })
+}
+
+/// The value of `LARP_MENU_INPUT_HOLD`: on only for `1`.
+fn parse_menu_input_hold(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
 }
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
@@ -2254,6 +2292,14 @@ fn progress() {
                     // made" line: they run past the wall time with workers
                     // side by side.
                     let secs = |ns: &AtomicU64| ns.load(Ordering::Relaxed) as f64 / 1e9;
+                    // The title gets its input now only if it was held through
+                    // the build ([`holding_input`]); the line says which.
+                    let said = if input_held(true, PHASES_HOOKED.load(Ordering::Relaxed), menu_input_hold()) {
+                        "pipelines: every queued one is made, the title gets its input"
+                    } else {
+                        "pipelines: every queued one is made, the startup build is over (the title had its input \
+                         during it)"
+                    };
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
@@ -2273,7 +2319,7 @@ fn progress() {
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                         commit_waits = COMMIT_WAITS.load(Ordering::Relaxed),
                         commit_wait_s = format_args!("{:.1}", secs(&COMMIT_WAIT_NS)),
-                        "pipelines: every queued one is made, the title gets its input"
+                        "{said}"
                     );
                     if quad_prewarm() {
                         tracing::info!(
@@ -2611,7 +2657,7 @@ fn next(worker: usize) -> Arc<Pending> {
 /// How many workers make pipelines: three quarters of the logical
 /// processors, 2 to 24. A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
-/// made while the title stands at its menu ([`holding_input`]), where it
+/// made while the title stands at its menu ([`startup_active`]), where it
 /// has little to do itself. On a 32-thread PC (16 cores) the
 /// driver's compiles run side by side, at a cost each: the 176 compute
 /// pipelines over 0.2 s that one run made one or two at a time took 344 s
@@ -2691,7 +2737,7 @@ fn memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
+/// ([`startup_active`]): one for each logical processor, up to 24 and to what
 /// the memory lets ([`memory_cap`]). The title draws its menu and nothing
 /// else then, and the workers stay below its threads' priority.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
@@ -2726,10 +2772,10 @@ const COMMIT_WAIT_MOST: Duration = Duration::from_secs(5);
 static COMMIT_WAITS: AtomicU64 = AtomicU64::new(0);
 static COMMIT_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
-/// A bulk build: the title held at its menu ([`holding_input`]) or standing
+/// A bulk build: the startup build ([`startup_active`]) or the title standing
 /// in [`wait_until_all_made`]. In play no worker waits for headroom.
 fn bulk_building() -> bool {
-    holding_input() || AT_PHASES.load(Ordering::Relaxed)
+    startup_active() || AT_PHASES.load(Ordering::Relaxed)
 }
 
 /// The commit headroom under which workers past [`COMMIT_SPARES`] wait in a
@@ -2909,7 +2955,7 @@ fn workers() -> bool {
                         // Before it takes one: a pipeline a draw asked for
                         // while it waited is made, whether or not it leaves.
                         let drawn = commit_wait(i, &mut commit_checks);
-                        if drawn.is_none() && leaves(i, steady, holding_input()) {
+                        if drawn.is_none() && leaves(i, steady, startup_active()) {
                             QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
@@ -2929,7 +2975,7 @@ fn workers() -> bool {
                         // but not while it is held at its menu, where it has
                         // little to do ([`raise_in_hold`]); not over a raise
                         // a waiter made meanwhile ([`set_own_priority`]).
-                        let want = raised_now(holding_input(), raise_in_hold());
+                        let want = raised_now(startup_active(), raise_in_hold());
                         raised = set_own_priority(lock, mark, raised, want, |normal| {
                             set_own_thread_priority(normal);
                         });
@@ -2963,7 +3009,7 @@ fn workers() -> bool {
 }
 
 /// Whether the workers run at normal priority while the title is held at
-/// its menu ([`holding_input`]), and below normal only from then on.
+/// its menu ([`startup_active`]), and below normal only from then on.
 /// `LARP_PIPELINE_HOLD_PRIORITY=normal|below`.
 fn raise_in_hold() -> bool {
     static RAISE: OnceLock<bool> = OnceLock::new();
@@ -4648,6 +4694,29 @@ mod tests {
         }));
         assert!(unwound.is_err());
         assert_eq!(v.maker.load(Ordering::Acquire), 0);
+    }
+
+    /// The title's input is held during the startup build only without the
+    /// render phases' detour (its world could start before the pipelines are
+    /// made) or with `LARP_MENU_INPUT_HOLD=1`; never once the build is over.
+    #[test]
+    fn the_menu_takes_input_in_the_startup_build_once_the_render_phases_wait() {
+        for (startup, hooked, keep_hold, held) in [
+            (true, false, false, true),
+            (true, true, false, false),
+            (true, false, true, true),
+            (true, true, true, true),
+            (false, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, true, true, false),
+        ] {
+            assert_eq!(input_held(startup, hooked, keep_hold), held, "build {startup}, detour {hooked}, switch {keep_hold}");
+        }
+        assert!(parse_menu_input_hold(Some(" 1 ")));
+        for value in [None, Some("0"), Some(""), Some("on")] {
+            assert!(!parse_menu_input_hold(value), "{value:?}");
+        }
     }
 
     /// The workers' stack: 8 MiB on Windows and 64 MiB under Wine unless

@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 30] = [
+const RUNTIME_ONLY: [&str; 31] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -104,6 +104,9 @@ const RUNTIME_ONLY: [&str; 30] = [
     // alone): where buffers are placed, nothing of a pipeline (vodka v0.7.0
     // lists it too), so an A/B of it keeps the manifest.
     "LARP_HOST_RAM_FLOOR_MB",
+    // Whether the title's input is held through the startup build
+    // (`super::make::holding_input`): read by the input gate alone.
+    "LARP_MENU_INPUT_HOLD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -749,6 +752,7 @@ mod tests {
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
             ("LARP_HOST_RAM_FLOOR_MB", "0"),
+            ("LARP_MENU_INPUT_HOLD", "1"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

@@ -86,11 +86,11 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 > **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
 ### Step 5 — Wait for Shader Precompilation at Startup!
-On first launch (or after clearing `Larp\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
+On first launch (or after clearing `Larp\cache`), the pipeline compilation counter at the top of the window counts the startup build. The menu takes keyboard, mouse and controller input during it: if you start the game before the counter reaches 100%, the loading screen waits until every queued pipeline is made, so the world never starts with pipelines missing. Once the build is over, `play.log` prints:
 ```text
-pipelines: every queued one is made, the title gets its input
+pipelines: every queued one is made, the startup build is over (the title had its input during it)
 ```
-your controller, keyboard, and mouse will immediately work!
+With `LARP_MENU_INPUT_HOLD=1`, or on a game build larp has no render-phase hook for, all input is held until the counter reaches 100% instead, and the line reads `pipelines: every queued one is made, the title gets its input`.
 
 Right after the counter reaches 100%, the title lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
 

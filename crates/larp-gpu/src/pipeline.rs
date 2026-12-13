@@ -1137,8 +1137,9 @@ pub fn feed_watchdog_at(at: usize) {
     make::feed_watchdog_at(at);
 }
 
-/// Whether the title is kept at its menu while its pipelines are made
-/// (`make::holding_input`).
+/// Whether the title's input is held at its menu while its pipelines are
+/// made: only where its world could start before them, or with
+/// `LARP_MENU_INPUT_HOLD=1` (`make::holding_input`).
 pub fn holding_input() -> bool {
     make::holding_input()
 }
