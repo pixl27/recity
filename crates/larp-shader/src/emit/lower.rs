@@ -150,6 +150,20 @@ const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
+/// `v_cvt_rpi_i32_f32`'s rounding of `a` before the conversion: the floor of the exact
+/// `a + 0.5`. An f32 addition first rounds values just below 0.5 (e.g. 0.49999997) up to
+/// 1.0 and shifts odd integers in [2^23, 2^24) by +1 (upstream #2095; vodka v0.7.0's
+/// `round_rpi`, which `int_image_load_tests` evaluates). NaN and infinities keep the floor.
+fn round_rpi(s: &mut Shader, c: usize, a: V) -> V {
+    let down = s.op(c, "unary.f32", Attr::ReadNone, s.t.f32, 27, &[a]);
+    let frac = s.m.bin(c, Bin::Sub, a, down);
+    let h = s.m.f32(0.5f32.to_bits());
+    let up = s.m.cmp(c, pred::OGE, frac, h);
+    let one = s.m.f32(1.0f32.to_bits());
+    let next = s.m.bin(c, Bin::Add, down, one);
+    s.m.select(c, up, next, down)
+}
+
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
 fn inline_f16(c: u8) -> u32 {
@@ -2436,10 +2450,7 @@ thread_local! {
 /// no wave operation and no exchange between the two host waves for those. Exact; asked for
 /// per program (`super::by_hash`), so that every other program's translation stays as it is.
 pub(super) fn with_made<R>(f: impl FnOnce() -> R) -> R {
-    let was = MADE.replace(true);
-    let r = f();
-    MADE.set(was);
-    r
+    crate::scope::with_cell(&MADE, true, f)
 }
 
 /// Whether [`with_made`] holds on this thread.
@@ -2453,10 +2464,7 @@ pub(super) fn made_on() -> bool {
 /// depend on the other half. Those rules are only on here, so every other program is lowered
 /// as before.
 pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
-    let was = CONSOLE_BRANCHES.replace(true);
-    let r = f();
-    CONSOLE_BRANCHES.set(was);
-    r
+    crate::scope::with_cell(&CONSOLE_BRANCHES, true, f)
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -2467,10 +2475,7 @@ pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
 /// thread group gets per-half results. The last resort for programs that
 /// do not translate otherwise.
 pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_ANY.replace(true);
-    let r = with_local_waves(f);
-    LOCAL_ANY.set(was);
-    r
+    crate::scope::with_cell(&LOCAL_ANY, true, || with_local_waves(f))
 }
 
 /// Runs `f` with (`on`) the LDS reads of lanes outside EXEC kept inside the group's memory:
@@ -2479,10 +2484,7 @@ pub(super) fn with_local_waves_any<R>(f: impl FnOnce() -> R) -> R {
 /// [`super::by_hash::idle_lds_reads`] names, so that every other program is lowered as
 /// before.
 pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
-    let was = IDLE_LDS_READS.replace(on);
-    let r = f();
-    IDLE_LDS_READS.set(was);
-    r
+    crate::scope::with_cell(&IDLE_LDS_READS, on, f)
 }
 
 /// Runs `f` with console wave64 programs on 32-lane hosts lowered with each
@@ -2502,10 +2504,7 @@ pub(super) fn with_idle_lds_reads<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// say, with one wave per thread group) gets its half's result. It is used
 /// only for programs that do not translate otherwise.
 pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
-    let was = LOCAL_WAVES.replace(true);
-    let r = f();
-    LOCAL_WAVES.set(was);
-    r
+    crate::scope::with_cell(&LOCAL_WAVES, true, f)
 }
 
 /// The refusal of a descriptor load that no instruction uses.
@@ -2522,10 +2521,7 @@ thread_local! {
 /// harmless where nothing needs its dwords, and those programs must keep translating as
 /// they did.
 pub(super) fn with_measured_descriptors<R>(f: impl FnOnce() -> R) -> R {
-    let was = MEASURED.replace(true);
-    let r = f();
-    MEASURED.set(was);
-    r
+    crate::scope::with_cell(&MEASURED, true, f)
 }
 
 thread_local! {
@@ -2542,10 +2538,7 @@ thread_local! {
 /// depth-tested before it runs (a killed pixel must not write depth or
 /// stencil). Every other translation is as before.
 pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
-    let was = QUAD_MASK.replace(true);
-    let r = f();
-    QUAD_MASK.set(was);
-    r
+    crate::scope::with_cell(&QUAD_MASK, true, f)
 }
 
 /// Runs `f` with console wave64 compute programs lowered as for a host of 64-lane waves and
@@ -2554,10 +2547,7 @@ pub(super) fn with_quad_mask<R>(f: impl FnOnce() -> R) -> R {
 /// For the program as the console runs it (every branch on a lane mask taken by the wave,
 /// [`crate::structure::structure_wide`]); other programs are refused by the rewrite.
 pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
-    let was = LANE_PAIRS.replace(true);
-    let r = f();
-    LANE_PAIRS.set(was);
-    r
+    crate::scope::with_cell(&LANE_PAIRS, true, f)
 }
 
 /// Whether an instruction of this name samples with implicit derivatives, which the console
@@ -5023,6 +5013,26 @@ impl<'a> Lower<'a> {
         self.s.m.cast(self.cur, Cast::Bitcast, f, self.s.t.i32)
     }
 
+    /// Source `k` as bits, with any SDWA selection and bitwise `abs`/`neg`
+    /// modifiers (sign-bit moves that preserve denormals and NaN payloads).
+    fn modified_src_bits(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let op = v.src.get(k).ok_or("a missing operand")?;
+        let mut x = self.src_bits(inst, k, op)?;
+        let c = self.cur;
+        if v.abs >> k & 1 != 0 {
+            let m = self.s.m.i32(0x7FFF_FFFF);
+            x = self.s.m.bin(c, Bin::And, x, m);
+        }
+        if v.neg >> k & 1 != 0 {
+            let m = self.s.m.i32(0x8000_0000);
+            x = self.s.m.bin(c, Bin::Xor, x, m);
+        }
+        Ok(x)
+    }
+
     /// The SDWA operand selection of source `k`: a byte or word of the
     /// dword, zero- or sign-extended (none: the whole dword).
     fn sdwa_src(inst: &Inst, k: usize) -> Option<(u8, bool)> {
@@ -5121,14 +5131,19 @@ impl<'a> Lower<'a> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
-        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let op = v.src.get(k).ok_or("a missing operand")?;
         if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 {
             return Err("integer operand modifiers");
         }
+        self.src_bits(inst, k, op)
+    }
+
+    /// The raw selected operand before applying any source modifiers.
+    fn src_bits(&mut self, inst: &Inst, k: usize, op: &Operand) -> Result<V, Why> {
         match self.src0 {
             Some(x) if k == 0 => Ok(x),
             _ => {
-                let x = self.operand(inst, &op)?;
+                let x = self.operand(inst, op)?;
                 Ok(match Self::sdwa_src(inst, k) {
                     Some((sel, sext)) => self.select_bits(x, sel, sext),
                     None => x,
@@ -10809,11 +10824,11 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_mov_b32" => {
-                if v.abs != 0 || v.neg != 0 || v.clamp || v.omod != 0 {
-                    let a = f(self, 0)?;
+                let a = self.modified_src_bits(inst, 0)?;
+                if v.clamp || v.omod != 0 {
+                    let a = self.as_float(a);
                     return float(self, a);
                 }
-                let a = s(self, 0)?;
                 int(self, a)
             }
             "v_add_f32" | "v_sub_f32" | "v_subrev_f32" | "v_mul_f32" | "v_mul_legacy_f32"
@@ -11085,10 +11100,9 @@ impl<'a> Lower<'a> {
             "v_cvt_i32_f32" | "v_cvt_u32_f32" | "v_cvt_flr_i32_f32" | "v_cvt_rpi_i32_f32" => {
                 let mut a = f(self, 0)?;
                 if name == "v_cvt_rpi_i32_f32" {
-                    let h = self.s.m.f32(0.5f32.to_bits());
-                    a = self.s.m.bin(c, Bin::Add, a, h);
-                }
-                if name != "v_cvt_i32_f32" && name != "v_cvt_u32_f32" {
+                    // Floor the exact `x + 0.5` ([`round_rpi`]).
+                    a = round_rpi(&mut self.s, c, a);
+                } else if name == "v_cvt_flr_i32_f32" {
                     a = self.unary(27, a);
                 }
                 // D3D's conversions saturate and give 0 for NaN, as the
@@ -11320,12 +11334,9 @@ impl<'a> Lower<'a> {
                     }
                     None => return Err(UNTRACKED),
                 };
-                if v.abs != 0 || v.neg != 0 {
-                    let (a, bb) = (f(self, 0)?, f(self, 1)?);
-                    let r = self.s.m.select(c, cond, bb, a);
-                    return float(self, r);
-                }
-                let (a, bb) = (s(self, 0)?, s(self, 1)?);
+                // Sign-bit moves on the bits a select passes through
+                // (a host `fabs`/`fneg` may flush a denormal or quiet an sNaN).
+                let (a, bb) = (self.modified_src_bits(inst, 0)?, self.modified_src_bits(inst, 1)?);
                 let r = self.s.m.select(c, cond, bb, a);
                 int(self, r)
             }
@@ -13530,9 +13541,12 @@ impl<'a> Lower<'a> {
             // The coordinates the host's sampler takes, of the coordinate VGPRs' values `raw`
             // (from `coord_base`): the f16 halves under a16, a cube's direction, texel
             // coordinates divided by the size of level 0.
+            // A level query (`image_get_lod`, op 81) takes only spatial
+            // coordinates — no array slice VGPR is passed by the shader.
+            let read_coords = if op == 81 { spatial } else { coords };
             let make_coords = |l: &mut Self, raw: &[V]| -> Vec<V> {
                 let mut cs = vec![fu; 4];
-                for (k, slot) in cs.iter_mut().enumerate().take(coords) {
+                for (k, slot) in cs.iter_mut().enumerate().take(read_coords) {
                     let mut x = raw[if *a16 { k / 2 } else { k }];
                     if *a16 {
                         let c = l.cur;
@@ -13560,7 +13574,11 @@ impl<'a> Lower<'a> {
                 }
                 cs
             };
-            let coord_regs = if *a16 { coords.div_ceil(2) } else { coords };
+            let coord_regs = if *a16 {
+                read_coords.div_ceil(2)
+            } else {
+                read_coords
+            };
             let raw = (0..coord_regs)
                 .map(|j| addr_u32(self, coord_base + j))
                 .collect::<Result<Vec<_>, _>>()?;
@@ -16006,6 +16024,14 @@ mod int_image_load_tests {
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+        let native = image_program(&[&load[..], body].concat());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        lower_program(&native, &p)
+    }
+
+    /// The fixture's compute program around `body`: its tables loaded, v1..v4 set, then `body`,
+    /// then v0 stored to the UAV.
+    fn image_program(body: &[u32]) -> NativeProgram {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16015,12 +16041,11 @@ mod int_image_load_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(&load);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
 
-        let native = NativeProgram {
+        NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
             vgprs: 8,
@@ -16077,15 +16102,17 @@ mod int_image_load_tests {
                 threads: [1, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+        }
+    }
+
+    fn lower_program(native: &NativeProgram, p: &ir::Program) -> super::Lowered {
+        let st = structure::structure(p).expect("structure");
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))
             .expect("resource::track");
-        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let stage_io = io::raise(p, native).expect("io::raise");
         super::lower(&super::Parts {
-            native: &native,
-            p: &p,
+            native,
+            p,
             st: &st,
             io: &stage_io,
             res: &res,
@@ -16764,6 +16791,173 @@ mod int_image_load_tests {
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
+
+    #[test]
+    fn v_mov_b32_abs_neg_uses_bitwise_mask_without_float_unary_abs() {
+        // VOP3 `v_mov_b32_e64 v0, -|v5|` (op 0x181, abs bit 0 = 1, neg bit 0 = 1).
+        let w0 = (0x35u32 << 26) | (0x181u32 << 16) | (1u32 << 8) | 0u32;
+        let w1 = (1u32 << 29) | (256 + 5);
+        let names = dxil_names(&emit_image_load_cs(&[w0, w1]));
+        assert!(
+            !names.iter().any(|n| n == "dx.op.unary.f32"),
+            "bitwise abs/neg on v_mov_b32 must not emit float Fabs: {names:?}"
+        );
+    }
+
+    #[test]
+    fn v_cvt_rpi_i32_f32_lowers_cleanly_with_floor_and_frac_compare() {
+        // VOP1 `v_cvt_rpi_i32_f32 v0, v5` (VOP1 opcode 0x0c).
+        let names = dxil_names(&emit_image_load_cs(&[vop1(0x0c, 0, 256 + 5)]));
+        assert!(
+            names.iter().any(|n| n == "dx.op.unary.f32"),
+            "v_cvt_rpi_i32_f32 should emit floor (dx.op.unary.f32): {names:?}"
+        );
+    }
+
+    // The tests below are vodka v0.7.0's (`emit/lower/translation_tests.rs`), on this
+    // module's fixture.
+
+    /// The raw bits of the value `build` makes in a shader of its own: the short, straight-line
+    /// expression it emits is evaluated from the DXIL records (LLVM operand ids count back from
+    /// the next value), so that sign, NaN payload and the two zeros are seen without a GPU.
+    fn scalar_bits(build: impl FnOnce(&mut super::Shader, usize) -> super::V) -> u32 {
+        let mut shader = super::Shader::new(false);
+        let c = shader.entry;
+        let result = build(&mut shader, c);
+        shader.m.terminate(c, super::Term::Ret);
+        let mut values = Vec::<u32>::new();
+        let mut constants = 0;
+        dxil_records(&shader.m.write(), |block, code, ops| {
+            let read = |i: usize| values[values.len() - ops[i] as usize];
+            let f = |i| f32::from_bits(read(i));
+            let bits = match (block, code) {
+                (Some(11), 4) => {
+                    let n = (ops[0] >> 1) as u32;
+                    if ops[0] & 1 == 0 { n } else { n.wrapping_neg() }
+                }
+                (Some(11), 6) => ops[0] as u32,
+                (Some(12), 1) => {
+                    constants = values.len();
+                    return;
+                }
+                (Some(12), 2) if ops[2] == super::Bin::Sub as u64 => (f(0) - f(1)).to_bits(),
+                (Some(12), 2) if ops[2] == super::Bin::Add as u64 => (f(0) + f(1)).to_bits(),
+                (Some(12), 3) if ops[2] == super::Cast::Bitcast as u64 => read(0),
+                (Some(12), 28) if ops[2] == u64::from(super::pred::OLE) => u32::from(f(0) <= f(1)),
+                (Some(12), 28) if ops[2] == u64::from(super::pred::OGE) => u32::from(f(0) >= f(1)),
+                (Some(12), 29) => read(usize::from(read(2) == 0)),
+                (Some(12), 34) if read(4) == 27 => f(5).floor().to_bits(),
+                (Some(12), 10) => return,
+                (Some(12), _) => panic!("unexpected scalar instruction {code}: {ops:?}"),
+                _ => return,
+            };
+            values.push(bits);
+        });
+        match result {
+            super::V::Inst(i) => values[constants + i as usize],
+            super::V::Const(i) => values[i as usize],
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn round_rpi_handles_both_sides_of_ties_and_large_odd_integers() {
+        for x in [-8_388_609.0f32, -1.5, -0.5, 0.5, 1.5, 8_388_609.0, 16_777_215.0] {
+            for a in [x.next_down(), x, x.next_up()] {
+                let bits = scalar_bits(|s, c| {
+                    let input = s.m.f32(a.to_bits());
+                    super::round_rpi(s, c, input)
+                });
+                // The exact sum in f64, then the floor: what the hardware's conversion gives.
+                assert_eq!(f32::from_bits(bits) as i32, (f64::from(a) + 0.5).floor() as i32, "{a}");
+            }
+        }
+    }
+
+    #[test]
+    fn move_and_select_modifiers_match_integer_masks() {
+        // v_mov_b32 v0, -abs(v1) must clear the sign before flipping it.
+        let [lo, hi] = vop3(0x181, 0, 257, 0, 0);
+        let mov = emit_image_load_cs(&[lo | 1 << 8, hi | 1 << 29]);
+        let [a0, a1] = vop3(0x11b, 6, 257, 255, 0);
+        let [x0, x1] = vop3(0x11d, 0, 262, 255, 0);
+        let masks = emit_image_load_cs(&[a0, a1, 0x7fff_ffff, x0, x1, 0x8000_0000]);
+        assert!(mov == masks, "modified move differs from AND then XOR");
+
+        // v_cndmask_b32 v0, -v1, abs(v2), vcc. The mask is a separate operand.
+        let cmp = 0x7c00_0000 | 0xc2 << 17 | 3 << 9 | 128;
+        let [lo, hi] = vop3(0x101, 0, 257, 258, 106);
+        let selected = emit_image_load_cs(&[cmp, lo | 2 << 8, hi | 1 << 29]);
+        let [x0, x1] = vop3(0x11d, 6, 257, 255, 0);
+        let [a0, a1] = vop3(0x11b, 7, 258, 255, 0);
+        let masks = emit_image_load_cs(&[cmp, x0, x1, 0x8000_0000, a0, a1, 0x7fff_ffff, vop2(1, 0, 7, 262)]);
+        assert!(selected == masks, "select modified the wrong arm or used float arithmetic");
+    }
+
+    #[test]
+    fn move_modifiers_follow_sdwa_and_dpp() {
+        // v_mov_b32 v0, -v1 with either SDWA (high word) or DPP (quad permutation).
+        // The same selection followed by a separate XOR must give the same DXIL.
+        for (src, ext) in [(0xf9, 5 << 16 | 6 << 8 | 1), (0xfa, 0xff00_0000 | 0xb1 << 8 | 1)] {
+            let mov = emit_image_load_cs(&[vop1(1, 0, src), ext | 1 << 20]);
+            let [x0, x1] = vop3(0x11d, 0, 262, 255, 0);
+            let masks = emit_image_load_cs(&[vop1(1, 6, src), ext, x0, x1, 0x8000_0000]);
+            assert!(mov == masks, "wrong modifier order on src0 {src:#x}");
+        }
+    }
+
+    /// `image_get_lod` of a 1D or 2D array (vodka v0.7.0 `array_lod_reads_only_spatial_vgprs`):
+    /// the decoder reads the spatial coordinates only, one VGPR (1D, or 2D under a16) or two
+    /// (2D), and the query lowers to `calculateLOD`.
+    #[test]
+    fn array_lod_reads_only_spatial_vgprs() {
+        use crate::emit::validator::Validator;
+        use crate::gfx10::{Fields, Operand};
+
+        let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
+        for (dim, a16, count) in [(4u32, false, 1u8), (5, false, 2), (4, true, 1), (5, true, 1)] {
+            // End exactly at v255. A phantom array slice would make IR
+            // construction reject the query before the emitter can see it.
+            let first = (256_u16 - u16::from(count)) as u8;
+            let mut body: Vec<_> = (12..16).map(|s| s_mov_b32(s, 128)).collect();
+            for i in 0..count {
+                body.push(vop1(0x001, first + i, u16::from(i)));
+            }
+            // image_get_lod v0, v[first..], s[16:23], s[12:15] dmask 0x1
+            body.extend([
+                0x3c << 26 | 0x60 << 18 | 1 << 8 | dim << 3,
+                u32::from(a16) << 30 | 3 << 21 | 4 << 16 | u32::from(first),
+            ]);
+            let mut native = image_program(&body);
+            native.vgprs = 256;
+            native.stage = HwStage::Ps;
+            native.io = StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0,
+                patches: vec![],
+            };
+            let p = ir::build(&native.code, false, native.vgprs).unwrap();
+            let lod = p.blocks[0]
+                .insts
+                .iter()
+                .find(|i| i.name() == "image_get_lod")
+                .unwrap();
+            let Fields::Image { addr, .. } = &lod.fields else {
+                unreachable!()
+            };
+            assert!(
+                matches!(addr.as_slice(), [Operand::Vector { reg, dwords }] if *reg == first && *dwords == count),
+                "dim {dim}, a16 {a16}: {addr:?}"
+            );
+            let mut dxil = lower_program(&native, &p).dxil;
+            assert!(dxil_names(&dxil).iter().any(|n| n == "dx.op.calculateLOD.f32"));
+            if let Some(v) = &mut validator {
+                v.validate(&mut dxil).expect("array LOD DXIL");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -16828,6 +17022,53 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod panic_restore_tests {
+    use super::*;
+
+    fn unwinds(f: impl FnOnce()) {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err());
+    }
+
+    #[test]
+    fn lowering_modes_restore_their_thread_local_flags_after_unwind() {
+        unwinds(|| with_made(|| panic!("made")));
+        assert!(!MADE.get());
+
+        unwinds(|| with_console_branches(|| panic!("console branches")));
+        assert!(!CONSOLE_BRANCHES.get());
+
+        unwinds(|| with_local_waves_any(|| panic!("local waves any")));
+        assert!(!LOCAL_ANY.get());
+        assert!(!LOCAL_WAVES.get());
+
+        unwinds(|| with_idle_lds_reads(true, || panic!("idle LDS reads")));
+        assert!(!IDLE_LDS_READS.get());
+
+        unwinds(|| with_local_waves(|| panic!("local waves")));
+        assert!(!LOCAL_WAVES.get());
+
+        unwinds(|| with_measured_descriptors(|| panic!("measured descriptors")));
+        assert!(!MEASURED.get());
+
+        unwinds(|| with_quad_mask(|| panic!("quad mask")));
+        assert!(!QUAD_MASK.get());
+
+        unwinds(|| with_lane_pairs(|| panic!("lane pairs")));
+        assert!(!LANE_PAIRS.get());
+    }
+
+    #[test]
+    fn nested_lowering_modes_restore_the_previous_value_after_unwind() {
+        with_made(|| {
+            assert!(made_on());
+            unwinds(|| with_made(|| panic!("nested made")));
+            assert!(made_on());
+        });
+        assert!(!made_on());
     }
 }
 

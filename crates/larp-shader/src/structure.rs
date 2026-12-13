@@ -1019,10 +1019,7 @@ thread_local! {
 /// lane-mask branch is taken ([`Atom::QuadLive`] not made): for a program whose form with
 /// them going on with their quad does not translate.
 pub fn without_live_quads<T>(f: impl FnOnce() -> T) -> T {
-    let was = LIVE_QUADS.replace(false);
-    let r = f();
-    LIVE_QUADS.set(was);
-    r
+    crate::scope::with_cell(&LIVE_QUADS, false, f)
 }
 
 /// Builds the per-lane form of `program`.
@@ -2426,5 +2423,14 @@ mod tests {
                 assert_eq!(b.given(f, known), want, "given wrapper({f:?}, {known:?})");
             }
         }
+    }
+
+    #[test]
+    fn without_live_quads_restores_its_thread_local_flag_after_unwind() {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            without_live_quads(|| panic!("without live quads"));
+        }));
+        assert!(result.is_err());
+        assert!(LIVE_QUADS.get());
     }
 }
