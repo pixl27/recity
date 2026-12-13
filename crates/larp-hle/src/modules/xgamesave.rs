@@ -26,6 +26,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -486,8 +487,28 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 
 impl Update {
     /// Applies the update as one new version of the container.
+    #[cfg(test)]
     fn submit(&self) -> HRESULT {
         let _saves = saves_lock();
+        self.apply()
+    }
+
+    /// The blobs the update writes and their bytes: each blob's last write,
+    /// unless a later deletion drops it (what [`Update::apply`] writes anew).
+    fn written(&self) -> (usize, usize) {
+        let mut last: Vec<(&str, usize)> = Vec::new();
+        for (name, data) in &self.changes {
+            last.retain(|(n, _)| n != name);
+            if let Some(data) = data {
+                last.push((name, data.len()));
+            }
+        }
+        (last.len(), last.iter().map(|(_, size)| size).sum())
+    }
+
+    /// [`Update::submit`]'s work, under the saves lock the caller holds: the
+    /// update's disk part.
+    fn apply(&self) -> HRESULT {
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1157,8 +1178,77 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 }
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    let submitted = Instant::now();
+    let Some(update) = get(update) else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    let saves = saves_lock();
+    let began = Instant::now();
+    let hr = update.apply();
+    let disk = began.elapsed();
+    drop(saves);
+    let caller = submitted.elapsed();
+    log_update(false, &caller_thread(), caller, began - submitted, disk, update.written(), hr);
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+}
+
+/// Milliseconds, to a tenth.
+fn ms(time: Duration) -> f64 {
+    (time.as_secs_f64() * 10_000.0).round() / 10.0
+}
+
+/// The calling thread as the log names it: the name its creator gave it
+/// (`SetThreadDescription`), if any, and its id.
+fn caller_thread() -> String {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadDescription};
+    // SAFETY: plain queries of the calling thread; the description is the
+    // system's string, freed with `LocalFree`.
+    unsafe {
+        let id = GetCurrentThreadId();
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let mut name = String::new();
+        if GetThreadDescription(GetCurrentThread(), &mut text) >= 0 && !text.is_null() {
+            let mut n = 0;
+            while *text.add(n) != 0 && n < 64 {
+                n += 1;
+            }
+            name = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text.cast());
+        }
+        if name.is_empty() { id.to_string() } else { format!("{name} ({id})") }
+    }
+}
+
+/// One line per submitted update, so that the log of a real session says
+/// whether saving holds up the thread that saves: `thread` submitted it,
+/// and spent `caller_ms` in the call (the whole update when it is written
+/// on that thread, `worker=false`); `wait_ms` passed from the call to the
+/// start of the update's disk part (the saves lock, and on the writer the
+/// updates ahead of it); `disk_ms` is that part (the container's and the
+/// quota's scans, the writes and their flushes, the rename, the old
+/// version's removal). No container name and no path (as vodka v0.7.0 has
+/// it for its save logs, #942).
+fn log_update(
+    worker: bool,
+    thread: &str,
+    caller: Duration,
+    wait: Duration,
+    disk: Duration,
+    (blobs, bytes): (usize, usize),
+    hr: HRESULT,
+) {
+    tracing::info!(
+        worker,
+        thread,
+        caller_ms = ms(caller),
+        wait_ms = ms(wait),
+        disk_ms = ms(disk),
+        blobs,
+        bytes,
+        hr = %format_args!("{:#010x}", hr as u32),
+        "game save: update"
+    );
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1197,6 +1287,9 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod log_tests;
 
 /// A process killed in the middle of a save leaves the old container or
 /// the new one, whole. The test runs the save in a child process (this test
