@@ -1039,9 +1039,17 @@ pub fn prepare() -> Result<String, String> {
     };
     // The model's folder, searched after the program's own (or `dlss\` beside `larp.exe`).
     let model = model_folder();
-    // Kept for the run: NGX may look in the folder after init returns.
+    // Frame Warp's runtime (`crate::framewarp`, while it is on), where it is
+    // in another folder: NGX finds a feature's library in these.
+    let latewarp = crate::framewarp::latewarp_search_dir()
+        .filter(|dir| model.as_deref().is_none_or(|m| !m.eq_ignore_ascii_case(dir)));
+    // Kept for the run: NGX may look in the folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
-        model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
+        model
+            .iter()
+            .chain(latewarp.iter())
+            .map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr())
+            .collect(),
     );
     let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {

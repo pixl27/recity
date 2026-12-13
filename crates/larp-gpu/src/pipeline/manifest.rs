@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 34] = [
+const RUNTIME_ONLY: [&str; 41] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -117,6 +117,16 @@ const RUNTIME_ONLY: [&str; 34] = [
     // (vodka v0.7.0 keeps the first in the identity).
     "LARP_MIP_BIAS",
     "LARP_DLSS_REACTIVE",
+    // Frame Warp (`crate::framewarp`, vodka v0.7.0 has it): a warp of the
+    // picture at its present, its tunables and where its runtime is; none
+    // reaches a pipeline's description.
+    "LARP_FRAME_WARP",
+    "LARP_FRAME_WARP_FG",
+    "LARP_FRAME_WARP_WITH_FG",
+    "LARP_FRAME_WARP_MAX_DEG",
+    "LARP_FRAME_WARP_INPUT_DELAY_MS",
+    "LARP_FRAME_WARP_TRACE",
+    "LARP_LATEWARP_PATH",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -861,6 +871,18 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
+        // Frame Warp's switches (`crate::framewarp`), by name.
+        for knob in [
+            "LARP_FRAME_WARP",
+            "LARP_FRAME_WARP_FG",
+            "LARP_FRAME_WARP_WITH_FG",
+            "LARP_FRAME_WARP_MAX_DEG",
+            "LARP_FRAME_WARP_INPUT_DELAY_MS",
+            "LARP_FRAME_WARP_TRACE",
+            "LARP_LATEWARP_PATH",
+        ] {
+            assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
+        }
         let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");

@@ -416,4 +416,18 @@ mod tests {
         s.advance();
         assert_eq!(s.buttons & B, B);
     }
+
+    #[test]
+    fn a_scripted_right_stick_is_the_look_input_frame_warp_reads() {
+        // walkS.txt's `stick r 1 0`: the pad state the title reads has it on
+        // slot 0, and the poll hands it to Frame Warp
+        // (`larp_gpu::framewarp`'s `a_scripted_right_stick_step_changes_the_aim`).
+        let mut s = scripted("0s stick r 1 0\n");
+        let pads: [Option<PadState>; 4] = std::array::from_fn(|slot| s.pad(slot));
+        assert_eq!(super::super::look_stick(&pads), (1.0, 0.0));
+        // Before its time the stick is at rest.
+        let mut early = scripted("100s stick r 1 0\n");
+        let pads: [Option<PadState>; 4] = std::array::from_fn(|slot| early.pad(slot));
+        assert_eq!(super::super::look_stick(&pads), (0.0, 0.0));
+    }
 }

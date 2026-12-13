@@ -16684,6 +16684,15 @@ impl Host {
         }
     }
 
+    /// The timestamp frequency (Hz) of the graphics queue or, with
+    /// `present`, of the present queue: Frame Warp's timers
+    /// (`crate::framewarp`).
+    pub(crate) fn timestamp_frequency(&self, present: bool) -> Option<u64> {
+        let queue = if present { &self.present_queue } else { &self.queues[crate::queues::GRAPHICS] };
+        // SAFETY: a live queue.
+        unsafe { queue.GetTimestampFrequency() }.ok().filter(|&hz| hz != 0)
+    }
+
     /// The present line's fence and the last value sent behind a present.
     pub(crate) fn present_fence(&self) -> (ID3D12Fence, u64) {
         let line = self.present_line.lock().unwrap_or_else(|e| e.into_inner());
@@ -19483,6 +19492,7 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
+        crate::framewarp::at_present(crate::dlssfg::generated_each());
         if !streamline
             && crate::dlssfg::present(
                 self,
@@ -19554,7 +19564,19 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
-            let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+            // Frame Warp (`crate::framewarp`): the title's picture turned by
+            // the look input since its camera, before the planes go over it;
+            // it is copied into ours first.
+            let warp = if streamline || !crate::framewarp::active() {
+                None
+            } else {
+                crate::framewarp::plan_direct(over.len(), read_now, [own.0, own.1], format)
+            };
+            let reads = if whole || warp.is_some() {
+                crate::barriers::ACCESS_COPY_SOURCE
+            } else {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -19562,6 +19584,9 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            let warped =
+                warp.and_then(|plan| crate::framewarp::record_direct(self, list, plan, texture, [own.0, own.1], format));
+            let picture = warped.as_ref().map_or(texture, |(shown, _)| shown);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
             let drawn = !whole || !over.is_empty();
@@ -19572,12 +19597,12 @@ impl Host {
             };
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
+                list.CopyResource(&back, picture);
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(self, list, &back, [width, height], format, picture, format, false);
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -19612,6 +19637,9 @@ impl Host {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             crate::cardzones::layer_close(list);
+            if let Some((_, held)) = warped {
+                copy.hold(held);
+            }
             copy.close();
             let flown = match slot {
                 Some(i) => {

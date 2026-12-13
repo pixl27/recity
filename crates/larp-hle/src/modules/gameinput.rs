@@ -276,6 +276,18 @@ impl PadState {
     }
 }
 
+/// The look stick of a poll for Frame Warp (`larp_gpu::framewarp`): the
+/// right stick held furthest from rest among the pads the title reads (the
+/// input script's on slot 0), `(0, 0)` with none.
+fn look_stick(pads: &[Option<PadState>]) -> (f32, f32) {
+    pads.iter()
+        .flatten()
+        .map(|p| (p.right_x, p.right_y))
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .max_by(|a, b| a.0.hypot(a.1).total_cmp(&b.0.hypot(b.1)))
+        .unwrap_or((0.0, 0.0))
+}
+
 /// The kind of device the player used last, for prompts that follow it
 /// (`LARP_PROMPTS=auto`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1149,6 +1161,15 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        // Frame Warp's look input (`larp_gpu::framewarp`): the right stick of
+        // the pads as the title reads them, the input script's merged in.
+        if larp_gpu::framewarp::active() {
+            larp_gpu::framewarp::set_menu_locked(blocked);
+            larp_gpu::framewarp::set_look_locked(crate::mousehook::radial_wheel_open());
+            larp_gpu::framewarp::set_vehicle(crate::vehicle::seat() != crate::vehicle::Seat::None);
+            let (x, y) = look_stick(&pads);
+            larp_gpu::framewarp::record_stick(x, y);
+        }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         LAST_POLL_US.store(now(), Ordering::Relaxed);

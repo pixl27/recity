@@ -43,6 +43,12 @@ pub fn run(
         keep_env.as_deref(),
         keep.as_deref(),
     ));
+    // Frame Warp (off by default; `LARP_FRAME_WARP` and `LARP_FRAME_WARP_FG`
+    // win), before NGX is made ready: it searches the runtime's folder too.
+    larp_gpu::framewarp::configure(
+        larp_hle::settings::layer_value(&settings, "frame_warp").as_deref(),
+        larp_hle::settings::layer_value(&settings, "frame_warp_fg").as_deref(),
+    );
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.

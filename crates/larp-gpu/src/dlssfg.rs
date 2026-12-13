@@ -901,6 +901,9 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+    /// The look input the title had taken when the camera was read
+    /// (`crate::framewarp`).
+    consumed: crate::framewarp::ConsumedInput,
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
@@ -1012,8 +1015,9 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline's frame generation (`crate::slfg`) tags the same copies;
+    // Frame Warp (`crate::framewarp`) reads the depth and the camera.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::framewarp::active() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1056,7 +1060,12 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        consumed: crate::framewarp::snapshot_consumed(),
     };
+    if crate::framewarp::active() {
+        let view = inputs.camera.as_ref().filter(|_| !inputs.reset).and_then(|c| View::of(c, &inputs));
+        crate::framewarp::publish_view(view, inputs.consumed);
+    }
     let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list may record another upscaler dispatch before it is submitted.
@@ -1067,6 +1076,25 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     pending.push((key, inputs));
     PENDING_ANY.store(true, Relaxed);
+}
+
+/// The inputs of the dispatch last submitted, with its camera, for Frame
+/// Warp's present without frame generation (`crate::framewarp`); none while
+/// frame generation runs (its present takes them).
+pub(crate) fn take_for_framewarp() -> Option<crate::framewarp::WarpFrameInputs> {
+    if generated_each() != 0 {
+        return None;
+    }
+    let inputs = held(&SUBMITTED).take()?;
+    let view = inputs.camera.as_ref().and_then(|c| View::of(c, &inputs))?;
+    Some(crate::framewarp::WarpFrameInputs {
+        depth: inputs.copies.depth.clone(),
+        depth_size: inputs.render,
+        depth_inverted: inputs.depth_inverted,
+        reset: inputs.reset,
+        view,
+        consumed: inputs.consumed,
+    })
 }
 
 fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
@@ -1113,7 +1141,7 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
 }
 
-type M4 = [[f64; 4]; 4];
+pub(crate) type M4 = [[f64; 4]; 4];
 
 fn mul(a: &M4, b: &M4) -> M4 {
     let mut out = [[0.0; 4]; 4];
@@ -1131,19 +1159,19 @@ fn single(m: &M4) -> [[f32; 4]; 4] {
 
 /// A camera as the feature wants it. Vectors are rows and a matrix stands
 /// to their right, as in the title: translation in the fourth row.
-#[derive(Clone, Copy)]
-struct View {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct View {
     /// Camera space to the world, and back.
-    to_world: M4,
-    from_world: M4,
+    pub(crate) to_world: M4,
+    pub(crate) from_world: M4,
     /// Camera space to clip space without jitter, and back.
-    to_clip: M4,
-    from_clip: M4,
-    near: f32,
-    far: f32,
+    pub(crate) to_clip: M4,
+    pub(crate) from_clip: M4,
+    pub(crate) near: f32,
+    pub(crate) far: f32,
     /// Radians.
-    fov: f32,
-    aspect: f32,
+    pub(crate) fov: f32,
+    pub(crate) aspect: f32,
 }
 
 impl View {
@@ -3546,6 +3574,34 @@ pub(crate) fn present(
     let hudless = if over.is_empty() { hudless } else { None };
     // On the present queue, the set's last show may still be to read it.
     let after = p.own_queue.then_some(p.released[slot]);
+    // Frame Warp (`crate::framewarp`), `frame_warp_fg = real` (vodka's): the
+    // title's picture, once generated from, turned by the look input since
+    // its camera; the generated ones are not.
+    let warp = if crate::framewarp::active() {
+        use crate::framewarp::{FgMode, Kind, Unwarped, note_unwarped};
+        match crate::framewarp::fg_mode() {
+            FgMode::Off => {
+                note_unwarped(Kind::Title, Unwarped::FgOff, 1);
+                note_unwarped(Kind::Generated, Unwarped::FgOff, u64::from(each));
+                None
+            }
+            FgMode::Real | FgMode::All => {
+                note_unwarped(Kind::Generated, Unwarped::FgReal, u64::from(each));
+                let frame = crate::framewarp::WarpFrameInputs {
+                    depth: inputs.copies.depth.clone(),
+                    depth_size: inputs.render,
+                    depth_inverted: inputs.depth_inverted,
+                    reset,
+                    view,
+                    consumed: inputs.consumed,
+                };
+                crate::framewarp::plan_real(over.len(), frame, size, format)
+            }
+        }
+    } else {
+        None
+    };
+    let mut warp_held = None;
     let ran = p.run(host, CARD_KEPT, after, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -3669,11 +3725,17 @@ pub(crate) fn present(
                     )]);
                 }
             }
+            if let Some(plan) = warp {
+                warp_held = Some(crate::framewarp::record_real(host, list, plan, &pictures.kept, size, format));
+            }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    if let Some(held) = warp_held {
+        p.retire(held);
+    }
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

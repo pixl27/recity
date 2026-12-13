@@ -274,7 +274,18 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Frame Warp (NVIDIA Reflex 2, nvngx_latewarp.dll in dlss\\ or named by LARP_LATEWARP_PATH; RTX cards):\n\
+         ; the picture turned, right before it is shown, by the mouse or stick motion that came after its camera.\n\
+         ; Only a picture whose interface the title lays over it as a plane of its own is turned.\n\
+         ; Values: default (off), off, on. Takes effect at the next start. LARP_FRAME_WARP wins over it.\n\
+         frame_warp = default\n\
+         \n\
+         ; Frame Warp under frame generation: off (nothing is turned while it runs), real (the title's own\n\
+         ; pictures), all (every picture shown, the generated ones too).\n\
+         ; Values: default (off), off, real, all. Takes effect at the next start. LARP_FRAME_WARP_FG wins over it.\n\
+         frame_warp_fg = default\n",
     );
     out
 }
