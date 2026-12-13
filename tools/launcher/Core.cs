@@ -45,10 +45,11 @@ public sealed class Config
     /// </summary>
     public string FrameWarp { get; set; } = "off";
     /// <summary>
-    /// Frame generation's card pacing (larp's LARP_FG_CARD_PACE): "off", or "8" for the target measured on 13-14/12
-    /// (CardPace.Switches). On by default: about 30 ms less from the pads to the screen, no fps cost measured.
+    /// Frame generation's card pacing (larp's LARP_FG_CARD_PACE, targets measured on 13-14/12; CardPace.Switches):
+    /// "off", "12" (the default: about 20 ms less from the pads to the screen, no fps or
+    /// evenness cost measured) or "8" (about 30 ms less, but slower in the heaviest scenes).
     /// </summary>
-    public string CardPace { get; set; } = "8";
+    public string CardPace { get; set; } = "12";
     /// <summary>
     /// Larp's own switches (LARP_NAME → value, docs/environment-variables.md) given to the game at each start,
     /// e.g. "LARP_STATE_DEDUP": "0". Written by hand in launcher.json: the launcher clears every LARP_* variable
@@ -442,18 +443,20 @@ public static class FrameWarp
 
 /// <summary>
 /// Frame generation's card pacing (larp's crates/larp-gpu/src/cardpace.rs): while frames are generated, the
-/// game's tick sleeps before reading the pads for as long as keeps about 8 ms of the game's work of a frame still
-/// queued on the card when the next frame begins, instead of up to a whole frame. Measured on 13-14/12 (bench
-/// E:\larp\jeu-fw, XeSS, the walk, each run against the control next to it): pads read to the game's picture on the
-/// screen p50 at 3x 100.5 ms against 133.9 (s7_8, s7_c), under the multiplier auto 105.5 and 104.9 against 134.8
-/// and 138.5 at 3x, 120.3 and 115.2 against 160.0 at 4x (s8_p, s8_pb, s8_c, s8_cb); the game's frame time at
-/// equal draws -0.43 ms (in the noise), the card busy 98.5-98.7 % of the time against 98.7-99.0.
+/// game's tick sleeps before reading the pads for as long as keeps about 12 ms ("12", Réduite) or 8 ms ("8",
+/// Minimale) of the game's work of a frame still queued on the card when the next frame begins, instead of up to a
+/// whole frame. Measured on 14/12 (bench E:\larp\jeu-fw, XeSS 3x, the walk, runs on its route, series 11 against
+/// b11_cb and series 10 against a10_c/a10_o): pads read to the game's picture on the screen p50 / p90
+/// - 12 ms: 117.8 and 119.2 / 141.0 and 140.2 ms against 139.1 / 153.1; frame time at equal draws -0.27 ms and
+///   -1.0 to +1.2 in the bins over 8,500 draws; shown gaps within 3 ms 89.5 and 85.7 % against 88.2 and 82.5;
+/// - 8 ms: 107.6, 108.5, 110.8 / 133-135 against 137-141 / 148-153; frame time +0.4 to +0.6 ms on average but
+///   +2.2 to +3.8 in the bins over 8,500 draws (every series since 13/12), gaps within 3 ms 2 to 8 points lower.
 /// </summary>
 public static class CardPace
 {
     /// <summary>The variable a start gives for `choice`.</summary>
     public static List<KeyValuePair<string, string>> Switches(string choice) =>
-        new() { new("LARP_FG_CARD_PACE", choice == "8" ? "8" : "off") };
+        new() { new("LARP_FG_CARD_PACE", choice is "12" or "8" ? choice : "off") };
 }
 
 /// <summary>

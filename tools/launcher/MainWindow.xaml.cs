@@ -229,10 +229,11 @@ public partial class MainWindow : Window
             Switch(() => c.Vsync, v => { c.Vsync = v; Keep(); }));
         Row(RowReflex, "NVIDIA Reflex", "Moins de latence à la manette. Boost garde la carte à fond.",
             Seg(() => c.Reflex, v => { c.Reflex = v; Keep(); }, null, ("off", "Off", true, ""), ("on", "On", true, ""), ("boost", "Boost", true, "")));
-        Row(RowCardPace, "Latence de la génération d'images", "Avec la génération d'images, le jeu peut laisser une image entière en attente sur la carte. Réduite : larp retarde la lecture de la manette juste assez pour que la carte n'ait plus qu'environ 8 ms de travail d'avance. Mesuré ici en XeSS, multiplicateur auto, en marchant : 105 ms de la manette à l'écran au lieu de 135 à 138 en 3x, 115 à 120 au lieu de 160 en 4x, fps inchangés. Compte au prochain lancement.",
+        Row(RowCardPace, "Latence de la génération d'images", "Avec la génération d'images, le jeu peut laisser une image entière en attente sur la carte. larp retarde la lecture de la manette juste assez pour que la carte n'ait plus que 12 ms (Réduite) ou 8 ms (Minimale) de travail d'avance. Mesuré ici en XeSS 3x en marchant, de la manette à l'écran : 139 ms en Normale, 118 en Réduite sans perte de fps ni de régularité, 108 à 111 en Minimale mais plus lent dans les scènes les plus chargées. Compte au prochain lancement.",
             Seg(() => config.CardPace, v => { config.CardPace = v; config.Save(); }, null,
                 ("off", "Normale", true, "Le jeu envoie son travail dès qu'il peut : jusqu'à une image entière attend la carte"),
-                ("8", "Réduite", true, "30 à 40 ms de moins de la manette à l'écran ; la carte reste occupée 98 à 99 % du temps, comme sans ; les images générées un peu moins régulières (2 à 8 points d'écarts à 3 ms près en moins, mesuré le 14/12)")));
+                ("12", "Réduite", true, "Environ 20 ms de moins de la manette à l'écran ; fps et régularité des images générées inchangés, même dans les scènes chargées (mesuré le 14/12)"),
+                ("8", "Minimale", true, "Environ 30 ms de moins ; mais dans les scènes les plus chargées 2 à 4 ms de plus par image (environ 1 fps) et des images générées un peu moins régulières (2 à 8 points d'écarts à 3 ms près en moins, mesuré le 14/12)")));
         var warp = FrameWarp.Ready(config.LarpDir);
         Row(RowFrameWarp, "NVIDIA Reflex 2 (Frame Warp)", "Chaque image affichée, les générées aussi, tourne au dernier moment vers où pointe le stick droit. Mesuré ici en XeSS 3x, stick à fond : 43 % du retard de la caméra en virage enlevé, fps inchangés ; en tournant vite, une fine bande au bord de l'écran se répète. Compte au prochain lancement.",
             Seg(() => config.FrameWarp, v => { config.FrameWarp = v; config.Save(); }, null,
@@ -337,7 +338,7 @@ public partial class MainWindow : Window
         Chip(c.Upscaler == "off" ? "Sans FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => $"DLSS FG {(c.Times == "auto" ? "Auto" : c.Times)}", "xess" => $"XeSS FG {(c.Times == "auto" ? "Auto" : c.Times)}", _ => "Sans FG" });
         if (c.Upscaler != "off" && c.Fg != "off" && c.More("frame_pacing") is not ("off" or "default"))
             Chip(c.More("frame_pacing") == "auto" ? "Cadence auto" : $"Tenu {c.More("frame_pacing")}");
-        if (c.Upscaler != "off" && c.Fg != "off" && config.CardPace == "8") Chip("Latence FG réduite");
+        if (c.Upscaler != "off" && c.Fg != "off" && config.CardPace is "12" or "8") Chip(config.CardPace == "8" ? "Latence FG minimale" : "Latence FG réduite");
         if (config.FrameWarp == "4") Chip("Reflex 2 · 4°");
         Chip(c.Vsync ? "VSync" : "Sans VSync");
         Chip(config.Fullscreen ? "Plein écran" : "Fenêtré");

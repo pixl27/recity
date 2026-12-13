@@ -23,8 +23,15 @@
 //!   against 148.9 (s7_84, s7_c4); under the multiplier auto, 3x 105.5 and
 //!   104.9 against 134.8 and 138.5, 4x 120.3 and 115.2 against 160.0
 //!   (s8_p, s8_pb against s8_c, s8_cb). The title's frame time at equal
-//!   draws -0.43 ms (43 lines of s8), +0.33 (s7, 3x), +0.75 (s7, 4x): in
-//!   the noise; the card busy 98.5-98.7 % of the time against 98.7-99.0.
+//!   draws -0.43 to +0.75 ms on average (s7, s8, s10, s11), but +2.1 to
+//!   +4.6 ms in the bins over 8,500 draws in every series: the heaviest
+//!   scenes lose about a frame a second. Shown gaps within 3 ms of even
+//!   2 to 8 points fewer (fgjudder, fixed 3x).
+//! - target 12 ms (series 11, fixed 3x, runs on the walk's route): 117.8
+//!   and 119.2 ms p50 (141.0, 140.2 p90) against 139.1 (153.1); frame time
+//!   at equal draws -0.27 ms, -1.0 to +1.2 in the bins over 8,500 draws;
+//!   gaps within 3 ms 89.5 and 85.7 % against 88.2 and 82.5; the card busy
+//!   98.4-99.3 %. No cost found: the launcher's default.
 //! - target 4 ms: +2.5 ms a frame (s7_4); a binary first version (the mark
 //!   passed or not): +5.7 to +6.3 ms, the card busy 90-92 % (c6_pb, c6_p4).
 //! - raising the sleep by a quarter of the excess instead of 0.2 ms (s8_g,
@@ -33,7 +40,7 @@
 //!   in nine. Not kept.
 //!
 //! Off by default; the launcher's "Latence de la génération d'images" row
-//! gives `LARP_FG_CARD_PACE=8`.
+//! gives `LARP_FG_CARD_PACE=12` (Réduite, its default) or `8` (Minimale).
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
