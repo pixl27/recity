@@ -16048,6 +16048,14 @@ mod int_image_load_tests {
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+        let native = image_program(&[&load[..], body].concat());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        lower_program(&native, &p)
+    }
+
+    /// The fixture's compute program around `body`: its tables loaded, v1..v4 set, then `body`,
+    /// then v0 stored to the UAV.
+    fn image_program(body: &[u32]) -> NativeProgram {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16057,12 +16065,11 @@ mod int_image_load_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(&load);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
 
-        let native = NativeProgram {
+        NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
             vgprs: 8,
@@ -16119,15 +16126,17 @@ mod int_image_load_tests {
                 threads: [1, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+        }
+    }
+
+    fn lower_program(native: &NativeProgram, p: &ir::Program) -> super::Lowered {
+        let st = structure::structure(p).expect("structure");
+        let res = resource::track(p, &native.layout, native.stage, Some(&st))
             .expect("resource::track");
-        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let stage_io = io::raise(p, native).expect("io::raise");
         super::lower(&super::Parts {
-            native: &native,
-            p: &p,
+            native,
+            p,
             st: &st,
             io: &stage_io,
             res: &res,
@@ -16918,6 +16927,59 @@ mod int_image_load_tests {
             let [x0, x1] = vop3(0x11d, 0, 262, 255, 0);
             let masks = emit_image_load_cs(&[vop1(1, 6, src), ext, x0, x1, 0x8000_0000]);
             assert!(mov == masks, "wrong modifier order on src0 {src:#x}");
+        }
+    }
+
+    /// `image_get_lod` of a 1D or 2D array (vodka v0.7.0 `array_lod_reads_only_spatial_vgprs`):
+    /// the decoder reads the spatial coordinates only, one VGPR (1D, or 2D under a16) or two
+    /// (2D), and the query lowers to `calculateLOD`.
+    #[test]
+    fn array_lod_reads_only_spatial_vgprs() {
+        use crate::emit::validator::Validator;
+        use crate::gfx10::{Fields, Operand};
+
+        let mut validator = Validator::default_path().map(|path| Validator::load(Some(&path)).unwrap());
+        for (dim, a16, count) in [(4u32, false, 1u8), (5, false, 2), (4, true, 1), (5, true, 1)] {
+            // End exactly at v255. A phantom array slice would make IR
+            // construction reject the query before the emitter can see it.
+            let first = (256_u16 - u16::from(count)) as u8;
+            let mut body: Vec<_> = (12..16).map(|s| s_mov_b32(s, 128)).collect();
+            for i in 0..count {
+                body.push(vop1(0x001, first + i, u16::from(i)));
+            }
+            // image_get_lod v0, v[first..], s[16:23], s[12:15] dmask 0x1
+            body.extend([
+                0x3c << 26 | 0x60 << 18 | 1 << 8 | dim << 3,
+                u32::from(a16) << 30 | 3 << 21 | 4 << 16 | u32::from(first),
+            ]);
+            let mut native = image_program(&body);
+            native.vgprs = 256;
+            native.stage = HwStage::Ps;
+            native.io = StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                cb_shader_mask: 0,
+                patches: vec![],
+            };
+            let p = ir::build(&native.code, false, native.vgprs).unwrap();
+            let lod = p.blocks[0]
+                .insts
+                .iter()
+                .find(|i| i.name() == "image_get_lod")
+                .unwrap();
+            let Fields::Image { addr, .. } = &lod.fields else {
+                unreachable!()
+            };
+            assert!(
+                matches!(addr.as_slice(), [Operand::Vector { reg, dwords }] if *reg == first && *dwords == count),
+                "dim {dim}, a16 {a16}: {addr:?}"
+            );
+            let mut dxil = lower_program(&native, &p).dxil;
+            assert!(dxil_names(&dxil).iter().any(|n| n == "dx.op.calculateLOD.f32"));
+            if let Some(v) = &mut validator {
+                v.validate(&mut dxil).expect("array LOD DXIL");
+            }
         }
     }
 }
