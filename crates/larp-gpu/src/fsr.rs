@@ -353,8 +353,9 @@ pub(crate) fn query(ctx: &Context, desc: *mut u8) -> Option<u32> {
 }
 
 /// `FfxApiResourceState` bits as the legacy D3D12 states the runtime's
-/// barriers give them (`ffxGetDX12StateFromResourceState`).
-fn legacy_state(state: u32) -> u32 {
+/// barriers give them (`ffxGetDX12StateFromResourceState`); also for the
+/// reactive mask `crate::dlss` moves for DLSS.
+pub(crate) fn legacy_state(state: u32) -> u32 {
     const MAP: [(u32, u32); 9] = [
         (ffx::STATE_UNORDERED_ACCESS, 0x8),
         (ffx::STATE_COMPUTE_READ, 0x40),

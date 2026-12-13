@@ -49,7 +49,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Resource};
 use windows::core::Interface;
 
 use crate::object::This;
@@ -1232,6 +1232,103 @@ static QUERIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// The last dispatch's render and output size.
 static SIZES: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
 
+/// Where the title's reactive mask is in `ffxDispatchDescUpscale`: after
+/// the colour, depth, motion vectors and exposure (`FfxApiResource` each,
+/// from 0x18), before the transparency and composition mask and the output
+/// (0x138).
+const REACTIVE: usize = 0xD8;
+const _: () = {
+    assert!(std::mem::size_of::<crate::ffx::Resource>() == 0x30);
+    assert!(std::mem::offset_of!(crate::ffx::Resource, state) == 0x28);
+    assert!(0x18 + 4 * std::mem::size_of::<crate::ffx::Resource>() == REACTIVE);
+    assert!(REACTIVE + 2 * std::mem::size_of::<crate::ffx::Resource>() == 0x138);
+};
+
+/// Since the start: DLSS dispatches that came to an evaluation's inputs,
+/// those of them whose description named a reactive mask, and evaluations
+/// that succeeded with it passed ([`Mask`]).
+static MASK_DISPATCHES: AtomicU64 = AtomicU64::new(0);
+static MASK_GIVEN: AtomicU64 = AtomicU64::new(0);
+static MASK_PASSED: AtomicU64 = AtomicU64::new(0);
+/// An evaluation with the mask failed: it is not passed again in this run.
+static MASK_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// `LARP_DLSS_REACTIVE`: the title's reactive mask goes to DLSS as
+/// `DLSS.Input.Bias.Current.Color.Mask` (on unless `0` or `off`; read once).
+fn reactive_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_DLSS_REACTIVE"))
+}
+
+/// What a DLSS evaluation does with the title's reactive mask (the
+/// FidelityFX description's, whose values say where the history is to be
+/// trusted less, as DLSS's bias towards the current colour does; vodka
+/// v0.7.0, accc12ae).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mask {
+    /// `LARP_DLSS_REACTIVE=0`: the parameter is never set.
+    Off,
+    /// The parameter set to null, and why.
+    Null(NoMask),
+    /// Passed; `moved`: the title states it in a state no compute shader
+    /// reads (its mask pass's), so it is moved to one for the evaluation
+    /// and back, as `crate::fsr` does for FSR.
+    Pass { moved: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoMask {
+    /// The title named none.
+    NotGiven,
+    /// An evaluation with it failed earlier in the run.
+    Refused,
+    /// No host copy (a buffer, or a texture the host refused).
+    NoHostCopy,
+    /// Not a 2D texture.
+    NotTexture2D,
+    /// Smaller than the render size, which DLSS reads of every input.
+    TooSmall,
+}
+
+/// [`Mask`] for a dispatch: the switch (`on`), an earlier failure
+/// (`refused`), whether the title named a mask (`given`), its host copy's
+/// shape (2D, width, height), the render size and the `FfxApiResourceState`
+/// the title states the mask in.
+fn mask_use(on: bool, refused: bool, given: bool, host: Option<(bool, u64, u32)>, render: [u32; 2], stated: u32) -> Mask {
+    if !on {
+        return Mask::Off;
+    }
+    let why = if !given {
+        NoMask::NotGiven
+    } else if refused {
+        NoMask::Refused
+    } else {
+        match host {
+            None => NoMask::NoHostCopy,
+            Some((false, ..)) => NoMask::NotTexture2D,
+            Some((true, width, height)) if width < u64::from(render[0]) || height < render[1] => NoMask::TooSmall,
+            Some(_) => return Mask::Pass { moved: stated & crate::ffx::STATE_COMPUTE_READ == 0 },
+        }
+    };
+    Mask::Null(why)
+}
+
+/// The line on the reactive mask, said with the title's mip bias a minute
+/// after the first dispatch: how often the title named one and DLSS got it.
+fn mask_counts_line() -> Option<String> {
+    let dispatches = MASK_DISPATCHES.load(Relaxed);
+    (dispatches > 0).then(|| {
+        format!(
+            "DLSS: the title's reactive mask (LARP_DLSS_REACTIVE {}) named in {} of {dispatches} DLSS dispatches, \
+             passed to {} evaluations that succeeded{}",
+            if reactive_wanted() { "on" } else { "off" },
+            MASK_GIVEN.load(Relaxed),
+            MASK_PASSED.load(Relaxed),
+            if MASK_REFUSED.load(Relaxed) { "; refused after an evaluation with it failed" } else { "" },
+        )
+    })
+}
+
 /// When the first upscaler dispatch came, and whether the line said a
 /// minute after it is said.
 static FIRST_DISPATCH: OnceLock<std::time::Instant> = OnceLock::new();
@@ -1676,6 +1773,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+    // The title's reactive mask, with its description and the state the
+    // title states it in ([`Mask`]).
+    let reactive: crate::ffx::Resource = read(desc, REACTIVE);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1700,10 +1800,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         crate::mip_bias::set_scale(Some(render[0] as f32 / upscale[0] as f32));
     }
     // Whether the title already biases its samplers for the render scale
-    // (`crate::mip_bias`).
+    // (`crate::mip_bias`), and how often it named a reactive mask.
     if a_minute_after_the_first_dispatch() {
         tracing::info!("{}", crate::mip_bias::title_bias_line(render[0], upscale[0]));
         crate::mip_bias::summarise_now();
+        if let Some(line) = mask_counts_line() {
+            tracing::info!("{line}");
+        }
     }
     {
         let mut j = JITTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -1768,6 +1871,41 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        // The title's reactive mask: its host copy is looked at (made, if it
+        // is not there) only with the switch on.
+        let mask_title = reactive.resource as This;
+        let mask_host = (reactive_wanted() && !mask_title.is_null())
+            .then(|| crate::resource::host_resource(mask_title))
+            .flatten()
+            // SAFETY: a live host texture.
+            .map(|r| unsafe { r.GetDesc() });
+        let mask = mask_use(
+            reactive_wanted(),
+            MASK_REFUSED.load(Relaxed),
+            !mask_title.is_null(),
+            mask_host.map(|d| (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D, d.Width, d.Height)),
+            render,
+            reactive.state,
+        );
+        MASK_DISPATCHES.fetch_add(1, Relaxed);
+        MASK_GIVEN.fetch_add(u64::from(!mask_title.is_null()), Relaxed);
+        {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                let d = reactive.description;
+                tracing::info!(
+                    given = !mask_title.is_null(),
+                    title_format = d.format,
+                    title_size = format_args!("{}x{}", d.width, d.height),
+                    title_state = format_args!("{:#x}", reactive.state),
+                    host = %mask_host.map_or("none looked at".to_owned(), |h| format!("{:?} {}x{}", h.Format, h.Width, h.Height)),
+                    render = format_args!("{}x{}", render[0], render[1]),
+                    decision = ?mask,
+                    "DLSS: the title's reactive mask (FidelityFX dispatch +0xD8) at the first DLSS dispatch, for \
+                     DLSS.Input.Bias.Current.Color.Mask (LARP_DLSS_REACTIVE=0 leaves it out; said once)"
+                );
+            }
+        }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
         // The feature for these sizes, made on this list if it is not yet.
@@ -1826,6 +1964,22 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             None => out,
         };
+        // The mask readable for the evaluation where the title states it
+        // otherwise, as `crate::fsr` moves it, and back right after: no
+        // return between the two.
+        let moved = match mask {
+            Mask::Pass { moved: true } => {
+                let from = crate::fsr::legacy_state(reactive.state);
+                let to = crate::fsr::legacy_state(crate::ffx::STATE_COMPUTE_READ);
+                crate::barriers::title_transition(list, mask_title as usize, u32::MAX, from, to);
+                Some((from, to))
+            }
+            _ => None,
+        };
+        let mask_input = match mask {
+            Mask::Pass { .. } => input(list, mask_title),
+            _ => None,
+        };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
         crate::cardzones::own(list, CARD_UPSCALING);
         let (result, reset) = {
@@ -1846,6 +2000,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             map.set_resource(c"Depth", depth);
             map.set_resource(c"MotionVectors", vectors);
             map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+            // Set at every evaluation while the switch is on, null included:
+            // the feature's map keeps what it was last given.
+            if mask != Mask::Off {
+                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", mask_input.unwrap_or(std::ptr::null_mut()));
+            }
             map.set_f32(c"Jitter.Offset.X", jitter[0]);
             map.set_f32(c"Jitter.Offset.Y", jitter[1]);
             map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
@@ -1867,6 +2026,19 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             feature.history.evaluated(dispatch, result);
             (result, reset)
         };
+        if let Some((from, to)) = moved {
+            crate::barriers::title_transition(list, mask_title as usize, u32::MAX, to, from);
+        }
+        if mask_input.is_some() {
+            if succeeded(result) {
+                MASK_PASSED.fetch_add(1, Relaxed);
+            } else if !MASK_REFUSED.swap(true, Relaxed) {
+                tracing::warn!(
+                    result = %result_text(result),
+                    "DLSS: an evaluation with the title's reactive mask failed; the mask is not passed again in this run"
+                );
+            }
+        }
         // NGX left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the feature: released only after it.
@@ -2014,6 +2186,55 @@ mod tests {
         assert_eq!(dlss_mip_scale(selected(DLSS, 0.0), None), None);
         assert_eq!(dlss_mip_scale(selected(DLSS, f32::NAN), None), None);
         assert_eq!(dlss_mip_scale(selected(DLSS, 0.5), Some(-1.0)), None);
+    }
+
+    /// What an evaluation does with the title's reactive mask.
+    #[test]
+    fn the_reactive_mask_is_passed_readable_or_left_out() {
+        use super::{Mask, NoMask, mask_use};
+        const COMMON: u32 = 1 << 0;
+        const UNORDERED: u32 = 1 << 1;
+        const COMPUTE_READ: u32 = 1 << 2;
+        const PIXEL_COMPUTE_READ: u32 = (1 << 3) | (1 << 2);
+        const RENDER_TARGET: u32 = 1 << 8;
+        let render = [1280, 720];
+        let at = Some((true, 1280, 720));
+        // The switch off: never set, whatever the title gave.
+        for host in [None, at] {
+            for given in [false, true] {
+                assert_eq!(mask_use(false, false, given, host, render, RENDER_TARGET), Mask::Off);
+            }
+        }
+        assert_eq!(mask_use(true, false, false, None, render, 0), Mask::Null(NoMask::NotGiven));
+        assert_eq!(mask_use(true, true, false, at, render, 0), Mask::Null(NoMask::NotGiven));
+        assert_eq!(mask_use(true, true, true, at, render, COMPUTE_READ), Mask::Null(NoMask::Refused));
+        assert_eq!(mask_use(true, false, true, None, render, COMPUTE_READ), Mask::Null(NoMask::NoHostCopy));
+        assert_eq!(
+            mask_use(true, false, true, Some((false, 1280, 720)), render, COMPUTE_READ),
+            Mask::Null(NoMask::NotTexture2D)
+        );
+        // Smaller than the render size on either side.
+        for host in [(true, 1279, 720), (true, 1280, 719), (true, 640, 360)] {
+            assert_eq!(mask_use(true, false, true, Some(host), render, COMPUTE_READ), Mask::Null(NoMask::TooSmall));
+        }
+        // As large or larger: passed; moved unless stated readable by compute.
+        for host in [(true, 1280, 720), (true, 1920, 1080)] {
+            let pass = |stated| mask_use(true, false, true, Some(host), render, stated);
+            assert_eq!(pass(COMPUTE_READ), Mask::Pass { moved: false });
+            assert_eq!(pass(PIXEL_COMPUTE_READ), Mask::Pass { moved: false });
+            assert_eq!(pass(UNORDERED | COMPUTE_READ), Mask::Pass { moved: false });
+            assert_eq!(pass(RENDER_TARGET), Mask::Pass { moved: true });
+            assert_eq!(pass(UNORDERED), Mask::Pass { moved: true });
+            assert_eq!(pass(COMMON), Mask::Pass { moved: true });
+            assert_eq!(pass(0), Mask::Pass { moved: true });
+        }
+        // The legacy states of the move (d3d12.h): render target 0x4,
+        // unordered access 0x8, non-pixel shader resource 0x40, common 0.
+        let legacy = crate::fsr::legacy_state;
+        assert_eq!(
+            [legacy(RENDER_TARGET), legacy(UNORDERED), legacy(COMPUTE_READ), legacy(COMMON)],
+            [0x4, 0x8, 0x40, 0]
+        );
     }
 }
 

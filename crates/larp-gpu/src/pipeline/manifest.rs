@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 33] = [
+const RUNTIME_ONLY: [&str; 34] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -111,10 +111,12 @@ const RUNTIME_ONLY: [&str; 33] = [
     // pipeline's description.
     "LARP_SAVE_WORKER",
     // The bias added to the samplers the title makes in its sampler heaps
-    // (`crate::mip_bias`, never a root signature's static samplers): it
-    // reaches no pipeline's description, so its A/B keeps the manifest
-    // (vodka v0.7.0 keeps it in the identity).
+    // (`crate::mip_bias`, never a root signature's static samplers) and the
+    // reactive mask handed to DLSS's evaluation (`crate::dlss`): neither
+    // reaches a pipeline's description, so their A/B keeps the manifest
+    // (vodka v0.7.0 keeps the first in the identity).
     "LARP_MIP_BIAS",
+    "LARP_DLSS_REACTIVE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -763,6 +765,7 @@ mod tests {
             ("LARP_MENU_INPUT_HOLD", "1"),
             ("LARP_MIP_BIAS", "auto"),
             ("LARP_MIP_BIAS", "0"),
+            ("LARP_DLSS_REACTIVE", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
