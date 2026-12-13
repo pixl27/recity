@@ -41,6 +41,10 @@ public sealed class Config
     /// </summary>
     public int StreamBudgetMb { get; set; } = 0;
     /// <summary>
+    /// NVIDIA Reflex 2 Frame Warp (larp's frame_warp): "off", or "4" for the cap measured on 13/12 (FrameWarp.Switches).
+    /// </summary>
+    public string FrameWarp { get; set; } = "off";
+    /// <summary>
     /// Larp's own switches (LARP_NAME → value, docs/environment-variables.md) given to the game at each start,
     /// e.g. "LARP_STATE_DEDUP": "0". Written by hand in launcher.json: the launcher clears every LARP_* variable
     /// it inherits, so this is the only way a switch reaches a game started from here. The folders, the log
@@ -401,6 +405,37 @@ public sealed class Choices
 }
 
 /// <summary>
+/// NVIDIA Reflex 2 Frame Warp: larp turns each shown picture, the generated ones too, to the camera the right
+/// stick asks for at its show (NGX feature 15, nvngx_latewarp.dll beside larp.exe or in its dlss\ folder).
+/// "4" is the cap the player chose on 13/12: LARP_FRAME_WARP_MAX_DEG 15, about 4 degrees at most in third
+/// person at 22 fps, turned about the lens (LARP_FRAME_WARP_ORBIT=off: no holes around the character).
+/// Measured that day on full-stick turns under XeSS 3x (bench E:\larp\jeu-fw, run gO15a): 43 % of the turn's
+/// latency removed, a thin strip at the screen's edge repeated while turning fast, no fps change.
+/// </summary>
+public static class FrameWarp
+{
+    public const string Dll = "nvngx_latewarp.dll";
+
+    public static bool Ready(string larpDir) =>
+        File.Exists(Path.Combine(larpDir, Dll)) || File.Exists(Path.Combine(larpDir, "dlss", Dll));
+
+    /// <summary>The variables a start gives for `choice`: off when it is off or the DLL is missing.</summary>
+    public static List<KeyValuePair<string, string>> Switches(string choice, string larpDir)
+    {
+        var on = choice == "4" && Ready(larpDir);
+        if (choice == "4" && !on) Log.Line($"frame warp: {Dll} not found beside {larpDir}, started off");
+        var s = new List<KeyValuePair<string, string>> { new("LARP_FRAME_WARP", on ? "on" : "off") };
+        if (on)
+        {
+            s.Add(new("LARP_FRAME_WARP_FG", "all"));
+            s.Add(new("LARP_FRAME_WARP_ORBIT", "off"));
+            s.Add(new("LARP_FRAME_WARP_MAX_DEG", "15"));
+        }
+        return s;
+    }
+}
+
+/// <summary>
 /// DLSS frame generation on an RTX 30 / 20 card through dlssg_for_sm86 (github.com/sdli1995/dlssg_for_sm86),
 /// set beside larp.exe by install-jeu.ps1: its proxy winmm.dll (larp loads a winmm.dll beside it first), its
 /// INI and its dlssg_sm86\ folder, plus NVIDIA's nvngx_dlssg.dll, which NGX has to find in larp.exe's folder
@@ -717,8 +752,11 @@ public static class Game
         // xinput: SDL3 looked for in a folder without it, so larp reads Xbox pads through XInput.
         if (c.Pads == "xinput") psi.Environment["LARP_SDL_PATH"] = Path.Combine(c.LarpDir, "sans-sdl");
         if (c.PerfPanel) psi.Environment["LARP_PERF_OVERLAY"] = "1";
+        // Named at every start too: the launcher's choice wins over settings.ini's frame_warp.
+        var warp = FrameWarp.Switches(c.FrameWarp, c.LarpDir);
+        foreach (var w in warp) psi.Environment[w.Key] = w.Value;
 
-        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}{budget}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; switches from launcher.json: {(extra.Count == 0 ? "none" : string.Join(", ", extra.Select(e => $"{e.Key}={e.Value}")))}; log {err}");
+        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}{budget}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; frame warp {string.Join(" ", warp.Select(w => $"{w.Key}={w.Value}"))}; switches from launcher.json: {(extra.Count == 0 ? "none" : string.Join(", ", extra.Select(e => $"{e.Key}={e.Value}")))}; log {err}");
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("cmd ne démarre pas");
         return err;
     }

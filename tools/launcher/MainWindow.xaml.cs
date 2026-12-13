@@ -229,6 +229,13 @@ public partial class MainWindow : Window
             Switch(() => c.Vsync, v => { c.Vsync = v; Keep(); }));
         Row(RowReflex, "NVIDIA Reflex", "Moins de latence à la manette. Boost garde la carte à fond.",
             Seg(() => c.Reflex, v => { c.Reflex = v; Keep(); }, null, ("off", "Off", true, ""), ("on", "On", true, ""), ("boost", "Boost", true, "")));
+        var warp = FrameWarp.Ready(config.LarpDir);
+        Row(RowFrameWarp, "NVIDIA Reflex 2 (Frame Warp)", "Chaque image affichée, les générées aussi, tourne au dernier moment vers où pointe le stick droit. Mesuré ici en XeSS 3x, stick à fond : 43 % du retard de la caméra en virage enlevé, fps inchangés ; en tournant vite, une fine bande au bord de l'écran se répète. Compte au prochain lancement.",
+            Seg(() => config.FrameWarp, v => { config.FrameWarp = v; config.Save(); }, null,
+                ("off", "Off", true, ""),
+                ("4", "4°", warp, warp
+                    ? "Jusqu'à environ 4° de rotation par image (vue à la 3e personne, 22 fps), autour de l'objectif : pas de trous autour du personnage. Plus d'angle enlèverait plus de retard, mais la bande répétée du bord devient large (250 à 380 px mesurés vers 10°)."
+                    : "Il faut nvngx_latewarp.dll à côté de larp.exe")));
 
         Row(RowFullscreen, "Plein écran", "La fenêtre couvre l'écran, sans bord, dès le démarrage. Alt+Entrée bascule en jeu.",
             Switch(() => config.Fullscreen, v => { config.Fullscreen = v; config.Save(); }));
@@ -326,6 +333,7 @@ public partial class MainWindow : Window
         Chip(c.Upscaler == "off" ? "Sans FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => $"DLSS FG {(c.Times == "auto" ? "Auto" : c.Times)}", "xess" => $"XeSS FG {(c.Times == "auto" ? "Auto" : c.Times)}", _ => "Sans FG" });
         if (c.Upscaler != "off" && c.Fg != "off" && c.More("frame_pacing") is not ("off" or "default"))
             Chip(c.More("frame_pacing") == "auto" ? "Cadence auto" : $"Tenu {c.More("frame_pacing")}");
+        if (config.FrameWarp == "4") Chip("Reflex 2 · 4°");
         Chip(c.Vsync ? "VSync" : "Sans VSync");
         Chip(config.Fullscreen ? "Plein écran" : "Fenêtré");
         if (NvHeap.Last.Known) Chip($"Tas {(NvHeap.Last.Mb == 0 ? 512 : NvHeap.Last.Mb)} Mio");
