@@ -1,0 +1,271 @@
+//! `LARP_FG_CARD_PACE`: while the layer's frame generation runs
+//! (`crate::dlssfg`), the title's update thread sleeps before each game tick
+//! (after `LARP_TICK_DELAY`'s sleep, `crate::reflex::tick_begin`) for as long
+//! as keeps the card's queue short, so the pads are read that much later.
+//!
+//! What is steered on: how long the title's next frame's work waits on the
+//! card. At each frame's present a mark of ours is signalled on the graphics
+//! queue behind the title's work of that frame and ahead of our generation
+//! list ([`title_done`]); when the next frame begins (its origin event,
+//! `crate::frame::wait`, where the title's submit thread starts sending its
+//! work) a thread of ours times how long after that the card passes the
+//! mark ([`frame_begins`]): the title's work of the frame before still to
+//! run ahead of the new one. Above the target, the sleep grows by
+//! [`UP_US`]; at or below, it shrinks by [`DOWN_US`]: so about one frame in
+//! nine begins with less than the target queued, the others with more.
+//!
+//! Without it nothing holds the title's work back under frame generation
+//! (the present only queues the frame) and a whole frame of it can wait on
+//! a busy card. Bench of 13-14/12 (RTX 3060 Ti, XeSS, the walk, 190-295 s;
+//! each run against the control run next to it), pads read to the title's
+//! picture on the screen, p50:
+//! - target 8 ms: 3x 100.5 ms against 133.9 (runs s7_8, s7_c), 4x 118.3
+//!   against 148.9 (s7_84, s7_c4); under the multiplier auto, 3x 105.5 and
+//!   104.9 against 134.8 and 138.5, 4x 120.3 and 115.2 against 160.0
+//!   (s8_p, s8_pb against s8_c, s8_cb). The title's frame time at equal
+//!   draws -0.43 ms (43 lines of s8), +0.33 (s7, 3x), +0.75 (s7, 4x): in
+//!   the noise; the card busy 98.5-98.7 % of the time against 98.7-99.0.
+//! - target 4 ms: +2.5 ms a frame (s7_4); a binary first version (the mark
+//!   passed or not): +5.7 to +6.3 ms, the card busy 90-92 % (c6_pb, c6_p4).
+//! - raising the sleep by a quarter of the excess instead of 0.2 ms (s8_g,
+//!   s8_gb): -37 to -40 ms at 3x but +2.1 ms a frame, the card busy
+//!   95.7-96.8 %: about half the frames then begin under the target, not one
+//!   in nine. Not kept.
+//!
+//! Off by default; the launcher's "Latence de la génération d'images" row
+//! gives `LARP_FG_CARD_PACE=8`.
+
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+/// The queue aimed at, in microseconds (`LARP_FG_CARD_PACE=<ms>`, 0 to 30;
+/// `on`: [`TARGET_DEFAULT_US`]); none: off.
+fn target_us() -> Option<u32> {
+    static TARGET: OnceLock<Option<u32>> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        let target = target_from(std::env::var("LARP_FG_CARD_PACE").ok().as_deref());
+        if let Some(us) = target {
+            tracing::info!(
+                target_ms = f64::from(us) / 1e3,
+                "frame generation: the tick sleeps for the card (LARP_FG_CARD_PACE), steered to keep about this much of \
+                 the title's work of a frame queued on the card when the next frame begins"
+            );
+        }
+        target
+    })
+}
+
+const TARGET_DEFAULT_US: u32 = 8_000;
+
+/// The least target: a queue this short is the timing thread's own wake.
+const WAKE_US: u32 = 300;
+
+fn target_from(text: Option<&str>) -> Option<u32> {
+    let text = text?.trim();
+    if text.eq_ignore_ascii_case("on") {
+        return Some(TARGET_DEFAULT_US);
+    }
+    let ms = text.parse::<f64>().ok().filter(|ms| (0.0..=30.0).contains(ms))?;
+    Some((ms * 1e3).round() as u32)
+}
+
+pub(crate) fn on() -> bool {
+    target_us().is_some()
+}
+
+/// The sleep before each tick in microseconds, its steps up and down, and
+/// its most.
+static SLEEP_US: AtomicU32 = AtomicU32::new(0);
+const UP_US: u32 = 200;
+const DOWN_US: u32 = 1_600;
+const MOST_US: u32 = 40_000;
+
+/// The next sleep, from the one before and whether the title's work of the
+/// frame before was queued on the card longer than the target when the next
+/// frame began: up by [`UP_US`] if so, down by [`DOWN_US`] if not.
+fn steer(sleep_us: u32, over: bool) -> u32 {
+    if over { sleep_us.saturating_add(UP_US).min(MOST_US) } else { sleep_us.saturating_sub(DOWN_US) }
+}
+
+/// A mark on the card: our fence and its value behind the title's work of a
+/// frame.
+struct Mark(ID3D12Fence, u64);
+
+// SAFETY: a fence is free-threaded.
+unsafe impl Send for Mark {}
+
+/// The mark of the frame last presented, until the next frame begins.
+static LAST: Mutex<Option<Mark>> = Mutex::new(None);
+
+/// At a present under frame generation (`crate::dlssfg::present`): `fence`
+/// passes `value` once the card has run the title's work of this frame.
+pub(crate) fn title_done(fence: &ID3D12Fence, value: u64) {
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(Mark(fence.clone(), value));
+}
+
+/// What the timing thread is given: when a frame began and the mark of the
+/// one before.
+struct Begun(Instant, Mark);
+
+fn timer() -> Option<&'static Mutex<Sender<Begun>>> {
+    static TIMER: OnceLock<Option<Mutex<Sender<Begun>>>> = OnceLock::new();
+    TIMER
+        .get_or_init(|| {
+            let (send, receive) = channel();
+            match std::thread::Builder::new().name("larp: frame generation card pace".into()).spawn(move || time(receive)) {
+                Ok(_) => Some(Mutex::new(send)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "frame generation: no thread to time the card (LARP_FG_CARD_PACE off)");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// The sleep steered by one more frame (see [`steer`]).
+fn steer_by(over: bool) {
+    let _ = SLEEP_US.fetch_update(Relaxed, Relaxed, |us| Some(steer(us, over)));
+}
+
+/// The title's submit thread begins a frame (its origin event): the mark of
+/// the frame before goes to the timing thread with this moment.
+pub(crate) fn frame_begins() {
+    if !on() {
+        return;
+    }
+    if crate::dlssfg::generated_each() == 0 {
+        SLEEP_US.store(0, Relaxed);
+        return;
+    }
+    let Some(mark) = LAST.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+        // The frame before stepped aside (menus, loading: nothing generated,
+        // no mark): the sleep winds down as under the target, so it does not
+        // stay where the last generated frame left it.
+        UNMEASURED.fetch_add(1, Relaxed);
+        steer_by(false);
+        return;
+    };
+    let begun = Begun(Instant::now(), mark);
+    if let Some(timer) = timer() {
+        let _ = timer.lock().unwrap_or_else(PoisonError::into_inner).send(begun);
+    }
+}
+
+/// Since the last line: frames whose queue was over the target, at or under
+/// it, and not measured (no mark, or not passed within 200 ms), the queues in
+/// microseconds, the sleeps and their microseconds.
+static OVER: AtomicU64 = AtomicU64::new(0);
+static UNDER: AtomicU64 = AtomicU64::new(0);
+static UNMEASURED: AtomicU64 = AtomicU64::new(0);
+static QUEUES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static SLEEPS: AtomicU64 = AtomicU64::new(0);
+static SLEPT_US: AtomicU64 = AtomicU64::new(0);
+
+/// The timing thread: for each frame begun, waits (at most 200 ms) for the
+/// card to pass the mark of the frame before, and steers the sleep by how
+/// long after the frame began that was.
+fn time(receive: Receiver<Begun>) {
+    // SAFETY: plain event creation (auto-reset).
+    let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
+        tracing::warn!("frame generation: no event to time the card (LARP_FG_CARD_PACE off)");
+        return;
+    };
+    let event: HANDLE = event;
+    let target = target_us().unwrap_or(TARGET_DEFAULT_US);
+    while let Ok(Begun(began, Mark(fence, value))) = receive.recv() {
+        // SAFETY: our fence and event.
+        let passed = unsafe {
+            fence.GetCompletedValue() >= value
+                || (fence.SetEventOnCompletion(value, event).is_ok() && WaitForSingleObject(event, 200).0 == 0)
+        };
+        if !passed {
+            // A stall (loading) or a lost fence: nothing to steer on; the
+            // sleep winds down.
+            UNMEASURED.fetch_add(1, Relaxed);
+            steer_by(false);
+            continue;
+        }
+        let queued = u32::try_from(began.elapsed().as_micros()).unwrap_or(u32::MAX);
+        // (A mark passed before the frame began reads as this thread's wake,
+        // some tens of microseconds: under any target.)
+        let over = queued > target.max(WAKE_US);
+        if over { &OVER } else { &UNDER }.fetch_add(1, Relaxed);
+        {
+            let mut queues = QUEUES.lock().unwrap_or_else(PoisonError::into_inner);
+            if queues.len() < 4096 {
+                queues.push(queued);
+            }
+        }
+        steer_by(over);
+    }
+}
+
+/// Before a game tick, on the update thread, while frame generation runs:
+/// the sleep.
+pub(crate) fn sleep() {
+    if !on() || crate::dlssfg::generated_each() == 0 {
+        return;
+    }
+    let us = SLEEP_US.load(Relaxed);
+    if us == 0 {
+        return;
+    }
+    let _zone = larp_tracy::zone!("frame generation: the tick's sleep for the card (LARP_FG_CARD_PACE)");
+    let before = Instant::now();
+    std::thread::sleep(Duration::from_micros(u64::from(us)));
+    SLEEPS.fetch_add(1, Relaxed);
+    SLEPT_US.fetch_add(before.elapsed().as_micros() as u64, Relaxed);
+}
+
+/// The line of the last ten seconds (from `crate::dlssfg`'s pacing line).
+pub(crate) fn log_line() {
+    if !on() {
+        return;
+    }
+    let mut queues = std::mem::take(&mut *QUEUES.lock().unwrap_or_else(PoisonError::into_inner));
+    queues.sort_unstable();
+    let q = |p: f64| queues.get(((queues.len() as f64 - 1.0) * p).round() as usize).map_or(f64::NAN, |&us| f64::from(us) / 1e3);
+    let sleeps = SLEEPS.swap(0, Relaxed);
+    tracing::info!(
+        over = OVER.swap(0, Relaxed),
+        under = UNDER.swap(0, Relaxed),
+        unmeasured = UNMEASURED.swap(0, Relaxed),
+        queued_ms = %format_args!("{:.1}/{:.1}/{:.1}", q(0.1), q(0.5), q(0.9)),
+        sleeps,
+        sleep_mean_ms = %format_args!("{:.1}", SLEPT_US.swap(0, Relaxed).checked_div(sleeps).unwrap_or(0) as f64 / 1e3),
+        sleep_now_ms = %format_args!("{:.1}", f64::from(SLEEP_US.load(Relaxed)) / 1e3),
+        "frame generation: the tick's sleep for the card (LARP_FG_CARD_PACE) since the last line: frames begun with \
+         the title's work of the one before queued over and under the target, that queue p10/p50/p90"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DOWN_US, MOST_US, UP_US, steer, target_from};
+
+    #[test]
+    fn the_target_is_read_in_milliseconds() {
+        assert_eq!(target_from(None), None);
+        assert_eq!(target_from(Some("off")), None);
+        assert_eq!(target_from(Some("on")), Some(8_000));
+        assert_eq!(target_from(Some("0")), Some(0));
+        assert_eq!(target_from(Some(" 2.5 ")), Some(2_500));
+        assert_eq!(target_from(Some("31")), None);
+    }
+
+    #[test]
+    fn the_sleep_grows_slowly_over_the_target_and_shrinks_fast_under_it() {
+        assert_eq!(steer(0, true), UP_US);
+        assert_eq!(steer(10_000, true), 10_000 + UP_US);
+        assert_eq!(steer(10_000, false), 10_000 - DOWN_US);
+        assert_eq!(steer(1_000, false), 0);
+        assert_eq!(steer(MOST_US, true), MOST_US);
+    }
+}

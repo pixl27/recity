@@ -45,6 +45,11 @@ public sealed class Config
     /// </summary>
     public string FrameWarp { get; set; } = "off";
     /// <summary>
+    /// Frame generation's card pacing (larp's LARP_FG_CARD_PACE): "off", or "8" for the target measured on 13-14/12
+    /// (CardPace.Switches). On by default: about 30 ms less from the pads to the screen, no fps cost measured.
+    /// </summary>
+    public string CardPace { get; set; } = "8";
+    /// <summary>
     /// Larp's own switches (LARP_NAME → value, docs/environment-variables.md) given to the game at each start,
     /// e.g. "LARP_STATE_DEDUP": "0". Written by hand in launcher.json: the launcher clears every LARP_* variable
     /// it inherits, so this is the only way a switch reaches a game started from here. The folders, the log
@@ -436,6 +441,22 @@ public static class FrameWarp
 }
 
 /// <summary>
+/// Frame generation's card pacing (larp's crates/larp-gpu/src/cardpace.rs): while frames are generated, the
+/// game's tick sleeps before reading the pads for as long as keeps about 8 ms of the game's work of a frame still
+/// queued on the card when the next frame begins, instead of up to a whole frame. Measured on 13-14/12 (bench
+/// E:\larp\jeu-fw, XeSS, the walk, each run against the control next to it): pads read to the game's picture on the
+/// screen p50 at 3x 100.5 ms against 133.9 (s7_8, s7_c), under the multiplier auto 105.5 and 104.9 against 134.8
+/// and 138.5 at 3x, 120.3 and 115.2 against 160.0 at 4x (s8_p, s8_pb, s8_c, s8_cb); the game's frame time at
+/// equal draws -0.43 ms (in the noise), the card busy 98.5-98.7 % of the time against 98.7-99.0.
+/// </summary>
+public static class CardPace
+{
+    /// <summary>The variable a start gives for `choice`.</summary>
+    public static List<KeyValuePair<string, string>> Switches(string choice) =>
+        new() { new("LARP_FG_CARD_PACE", choice == "8" ? "8" : "off") };
+}
+
+/// <summary>
 /// DLSS frame generation on an RTX 30 / 20 card through dlssg_for_sm86 (github.com/sdli1995/dlssg_for_sm86),
 /// set beside larp.exe by install-jeu.ps1: its proxy winmm.dll (larp loads a winmm.dll beside it first), its
 /// INI and its dlssg_sm86\ folder, plus NVIDIA's nvngx_dlssg.dll, which NGX has to find in larp.exe's folder
@@ -755,8 +776,10 @@ public static class Game
         // Named at every start too: the launcher's choice wins over settings.ini's frame_warp.
         var warp = FrameWarp.Switches(c.FrameWarp, c.LarpDir);
         foreach (var w in warp) psi.Environment[w.Key] = w.Value;
+        var pace = CardPace.Switches(c.CardPace);
+        foreach (var w in pace) psi.Environment[w.Key] = w.Value;
 
-        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}{budget}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; frame warp {string.Join(" ", warp.Select(w => $"{w.Key}={w.Value}"))}; switches from launcher.json: {(extra.Count == 0 ? "none" : string.Join(", ", extra.Select(e => $"{e.Key}={e.Value}")))}; log {err}");
+        Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}{budget}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; frame warp {string.Join(" ", warp.Select(w => $"{w.Key}={w.Value}"))}; card pace {string.Join(" ", pace.Select(w => $"{w.Key}={w.Value}"))}; switches from launcher.json: {(extra.Count == 0 ? "none" : string.Join(", ", extra.Select(e => $"{e.Key}={e.Value}")))}; log {err}");
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("cmd ne démarre pas");
         return err;
     }

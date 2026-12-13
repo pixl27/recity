@@ -403,6 +403,7 @@ pub fn tick_begin() {
         slept(before.elapsed().as_micros() as u64);
     }
     delay_tick();
+    crate::cardpace::sleep();
     TICK.store(frame, Relaxed);
     stamp(frame, Leg::Tick);
     if tick_waits_wanted() {

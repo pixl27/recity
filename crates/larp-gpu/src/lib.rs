@@ -55,6 +55,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+mod cardpace;
 mod fgtimes;
 /// NVIDIA Reflex 2 Frame Warp (`frame_warp`, `LARP_FRAME_WARP`), off by default.
 pub mod framewarp;

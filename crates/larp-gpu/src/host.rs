@@ -12582,6 +12582,14 @@ impl Host {
         Ok(())
     }
 
+    /// Signals `fence` with `value` on the graphics queue, behind everything
+    /// sent to it so far: frame generation's mark of the title's work of a
+    /// frame, ahead of its own list (`crate::dlssfg`, `LARP_FG_CARD_PACE`).
+    pub(crate) fn signal_own(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: our queue and the caller's fence.
+        unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value) }
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. `textures` are the title textures the copy or plane draws

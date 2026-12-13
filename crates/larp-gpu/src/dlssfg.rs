@@ -2079,98 +2079,6 @@ struct Presenting {
     failures: u32,
     /// Even pacing: the picture in the swap chain's buffer, to present.
     staged: Option<Staged>,
-    /// Our fence's values behind the generation of the last few frames,
-    /// oldest first ([`gate_frames`]).
-    made_ring: VecDeque<u64>,
-}
-
-/// The title's present under frame generation returns only once the card
-/// has made the pictures of the frame `k` frames before this one (0: this
-/// one's), which bounds how far the title's work runs ahead of the card:
-/// nothing else of ours holds the title there (the present only queues the
-/// frame), unlike a present to the swap chain, which waits once it has
-/// frames enough in flight. 1 by default; `LARP_FG_GATE=<k>` (0 to 3) or
-/// `off`. (Bench of 13/12, runs fl_c1 and fl_g1, XeSS 3x on the walk: with
-/// 1, pads read to the title's picture on the screen 111.5 ms p50 and
-/// 126.0 p90 against 118.7 and 151.9 without, the title at 26.0 frames a
-/// second against 24.6; a held present waited 2.8 ms on average.)
-fn gate_frames() -> Option<u32> {
-    static GATE: OnceLock<Option<u32>> = OnceLock::new();
-    *GATE.get_or_init(|| {
-        let k = gate_from(std::env::var("LARP_FG_GATE").ok().as_deref());
-        tracing::info!(
-            frames_back = ?k,
-            "frame generation: the title's present waits until the card has made the pictures of the frame this many \
-             frames back (LARP_FG_GATE; None: off)"
-        );
-        k
-    })
-}
-
-/// [`gate_frames`] from `LARP_FG_GATE`: unset or not understood, 1.
-fn gate_from(text: Option<&str>) -> Option<u32> {
-    const DEFAULT: u32 = 1;
-    let Some(text) = text.map(str::trim) else { return Some(DEFAULT) };
-    if text.eq_ignore_ascii_case("off") {
-        return None;
-    }
-    Some(text.parse::<u32>().ok().filter(|k| *k <= 3).unwrap_or(DEFAULT))
-}
-
-#[cfg(test)]
-mod gate_tests {
-    use super::gate_from;
-
-    #[test]
-    fn the_gate_is_one_frame_back_unless_asked_otherwise() {
-        assert_eq!(gate_from(None), Some(1));
-        assert_eq!(gate_from(Some("off")), None);
-        assert_eq!(gate_from(Some(" OFF ")), None);
-        assert_eq!(gate_from(Some("0")), Some(0));
-        assert_eq!(gate_from(Some("3")), Some(3));
-        assert_eq!(gate_from(Some("4")), Some(1));
-        assert_eq!(gate_from(Some("x")), Some(1));
-    }
-}
-
-/// The title's presents the gate held, and for how long in all and at most
-/// (microseconds), since the last pacing line.
-static GATED: AtomicU64 = AtomicU64::new(0);
-static GATED_US: AtomicU64 = AtomicU64::new(0);
-static GATED_LONGEST_US: AtomicU64 = AtomicU64::new(0);
-
-/// Waits (at most 100 ms) until `fence` has passed `value`.
-fn gate_wait(fence: &ID3D12Fence, value: u64) {
-    // SAFETY: our fence.
-    if unsafe { fence.GetCompletedValue() } >= value {
-        return;
-    }
-    thread_local! {
-        static EVENT: Option<windows::Win32::Foundation::HANDLE> =
-            // SAFETY: plain event creation (auto-reset).
-            unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.ok();
-    }
-    let started = Instant::now();
-    EVENT.with(|event| {
-        // SAFETY: our fence and event.
-        unsafe {
-            match event {
-                Some(event) if fence.SetEventOnCompletion(value, *event).is_ok() => {
-                    let _ = windows::Win32::System::Threading::WaitForSingleObject(*event, 100);
-                }
-                _ => {
-                    let until = started + Duration::from_millis(100);
-                    while fence.GetCompletedValue() < value && Instant::now() < until {
-                        std::thread::sleep(POLL);
-                    }
-                }
-            }
-        }
-    });
-    let us = started.elapsed().as_micros() as u64;
-    GATED.fetch_add(1, Relaxed);
-    GATED_US.fetch_add(us, Relaxed);
-    GATED_LONGEST_US.fetch_max(us, Relaxed);
 }
 
 /// A list of ours that shows a picture from the present queue, and the
@@ -2279,7 +2187,6 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             staged: None,
-            made_ring: VecDeque::new(),
         })
     }
 
@@ -3762,6 +3669,12 @@ pub(crate) fn present(
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
     // On the present queue, the set's last show may still be to read it.
+    // `crate::cardpace`: the card's mark once the title's work of this frame
+    // has run, ahead of our list.
+    if crate::cardpace::on() && host.signal_own(&p.fence, p.sent + 1).is_ok() {
+        p.sent += 1;
+        crate::cardpace::title_done(&p.fence, p.sent);
+    }
     let after = p.own_queue.then_some(p.released[slot]);
     // Frame Warp (`crate::framewarp`): the pacer turns this frame's pictures
     // at their shows, reading the frame's depth from our copy for this set
@@ -3999,20 +3912,8 @@ pub(crate) fn present(
         times,
     });
     p.slot ^= 1;
-    p.made_ring.push_back(made_by);
-    while p.made_ring.len() > 4 {
-        p.made_ring.pop_front();
-    }
-    let gate = gate_frames().and_then(|k| {
-        let len = p.made_ring.len();
-        (len > k as usize).then(|| (p.fence.clone(), p.made_ring[len - 1 - k as usize]))
-    });
     drop(presenting);
     WAITING.notify_one();
-    if let Some((fence, value)) = gate {
-        let _zone = larp_tracy::zone!("frame generation: the title's present held (LARP_FG_GATE)");
-        gate_wait(&fence, value);
-    }
     true
 }
 
@@ -4081,16 +3982,7 @@ fn log_pacing(card_interval: Duration, lead: Duration) {
         let ms = |us: u64| format!("{:.1}", us as f64 / 1000.0);
         let braked = BRAKED.swap(0, Relaxed);
         let braked_us = BRAKED_US.swap(0, Relaxed);
-        let gated = GATED.swap(0, Relaxed);
-        let gated_us = GATED_US.swap(0, Relaxed);
-        if gate_frames().is_some() {
-            tracing::info!(
-                gated,
-                gate_mean_ms = %ms(gated_us.checked_div(gated).unwrap_or(0)),
-                gate_longest_ms = %ms(GATED_LONGEST_US.swap(0, Relaxed)),
-                "frame generation: the title's presents held by LARP_FG_GATE since the last line"
-            );
-        }
+        crate::cardpace::log_line();
         tracing::info!(
             held = held_interval().unwrap_or(0),
             even = even().map_or(0, |even| even.within * 10 + even.across),
