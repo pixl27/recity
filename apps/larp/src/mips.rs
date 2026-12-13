@@ -492,6 +492,7 @@ fn warn(kind: Warn, what: impl FnOnce() -> String) {
 /// itself stops at a breakpoint. Said, then the process stops.
 fn unreached(address: u64, what: &str) -> ! {
     tracing::error!("mips: the title's branch at {address:#x} was reached ({what}), which is not transcribed; stopping");
+    larp_hle::modules::xgamesave::drain_before_stop("mips");
     std::process::abort()
 }
 

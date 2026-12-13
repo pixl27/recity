@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 31] = [
+const RUNTIME_ONLY: [&str; 32] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -107,6 +107,9 @@ const RUNTIME_ONLY: [&str; 31] = [
     // Whether the title's input is held through the startup build
     // (`super::make::holding_input`): read by the input gate alone.
     "LARP_MENU_INPUT_HOLD",
+    // Where the title's saves are written (`larp_hle` `xgamesave`): no
+    // pipeline's description.
+    "LARP_SAVE_WORKER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

@@ -77,6 +77,7 @@ fn stop(what: &str, why: &str) -> ! {
     let text = format!("copies back: {what}: {why}; stopping");
     tracing::error!("{text}");
     larp_loader::log_crash(&format!("larp: {text}"));
+    larp_hle::modules::xgamesave::drain_before_stop("copies back");
     std::process::abort()
 }
 

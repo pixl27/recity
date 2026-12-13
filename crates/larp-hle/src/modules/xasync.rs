@@ -1011,13 +1011,29 @@ fn complete_with_context(
 }
 
 fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, required_size: usize) {
+    if let Some(delivery) = publish_call(call, block, result, required_size, None) {
+        delivery.deliver();
+    }
+}
+
+/// [`complete_call`] up to the completion routine, which runs no title
+/// code: records the result (the first one wins) and wakes waiters. The
+/// routine is left to the returned [`Delivery`]. `held` is the block's
+/// queue when the caller kept a reference to it from the call's start.
+fn publish_call(
+    call: Arc<Call>,
+    block: *mut AsyncBlock,
+    result: HRESULT,
+    required_size: usize,
+    held: Option<&Arc<Queue>>,
+) -> Option<Delivery> {
     if result == E_PENDING {
-        return;
+        return None;
     }
     {
         let mut state = lock(&call.state);
         if state.completing {
-            return;
+            return None;
         }
         state.completing = true;
     }
@@ -1027,7 +1043,7 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
     // published below.
     let (completion_queue, routine) = unsafe {
         let routine = (*block).callback;
-        let q = routine.and_then(|_| queue((*block).queue));
+        let q = routine.and_then(|_| held.cloned().or_else(|| queue((*block).queue)));
         (q, routine)
     };
     let (status, size) = words(block);
@@ -1059,12 +1075,40 @@ fn complete_call(call: Arc<Call>, block: *mut AsyncBlock, result: HRESULT, requi
         state.done = true;
         call.finished.notify_all();
     }
-    if let Some(routine) = routine {
-        let task = Task::completion(block, routine);
-        match completion_queue {
-            Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
-            _ => task.run(true),
+    Some(Delivery {
+        block: block as usize,
+        queue: completion_queue,
+        routine,
+        work: None,
+    })
+}
+
+/// A published call's completion routine, still to be queued on the
+/// block's completion port or run (title code, so never under a lock).
+pub(super) struct Delivery {
+    block: usize,
+    queue: Option<Arc<Queue>>,
+    routine: Option<CompletionRoutine>,
+    /// The work slot a [`Pending`] call held on its queue, given back once
+    /// the routine is queued or has run.
+    work: Option<WorkGuard>,
+}
+
+impl Delivery {
+    /// Whether [`Delivery::deliver`] runs or queues a completion routine.
+    pub(super) fn has_routine(&self) -> bool {
+        self.routine.is_some()
+    }
+
+    pub(super) fn deliver(self) {
+        if let Some(routine) = self.routine {
+            let task = Task::completion(self.block as *mut AsyncBlock, routine);
+            match self.queue {
+                Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
+                _ => task.run(true),
+            }
         }
+        drop(self.work);
     }
 }
 
@@ -1287,6 +1331,82 @@ pub fn pending_with(
         drop(unsafe { Arc::from_raw(context) });
     }
     hr
+}
+
+/// A call begun with [`pending`]: `E_PENDING` to the title until
+/// [`Pending::publish`] gives its result (no result data, as for a call
+/// that only reports a status).
+pub(super) struct Pending {
+    block: usize,
+    /// The call's context; alive while this is, so the call is told from a
+    /// newer one on the same block.
+    state: Arc<PendingState>,
+    /// The block's queue, kept from the call's start: the title may close
+    /// its handle while the call is pending.
+    queue: Option<Arc<Queue>>,
+    /// A work slot of that queue: `XTaskQueueTerminate` (waiting) waits for
+    /// the call's completion routine as for work queued on it.
+    work: Option<WorkGuard>,
+}
+
+struct PendingState {
+    /// The call ended without [`Pending::publish`] (`XAsyncCancel`).
+    ended: AtomicBool,
+}
+
+/// Begins a call on `block` whose result comes later, from any thread,
+/// through [`Pending::publish`]. Refused (an error, no call begun) when the
+/// block is in use or its queue was terminated.
+pub(super) fn pending(block: *mut AsyncBlock, identity: *const c_void) -> Result<Pending, HRESULT> {
+    extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+        if op == OP_CLEANUP {
+            // SAFETY: the runtime passes valid provider data; the context is
+            // the reference `pending` gave the call, taken back once here.
+            let state = unsafe { Arc::from_raw((*data).context.cast_const().cast::<PendingState>()) };
+            state.ended.store(true, Ordering::Release);
+        }
+        S_OK
+    }
+    if block.is_null() {
+        return Err(E_INVALIDARG);
+    }
+    // SAFETY: the title's block, as for any call it begins.
+    let queue = queue(unsafe { (*block).queue });
+    let work = match &queue {
+        Some(queue) => Some(queue.accounting.try_acquire_work().ok_or(E_ABORT)?),
+        None => None,
+    };
+    let state = Arc::new(PendingState { ended: AtomicBool::new(false) });
+    let context = Arc::into_raw(state.clone());
+    let hr = XAsyncBegin(block, context.cast_mut().cast(), identity, std::ptr::null(), Some(provider));
+    if hr < 0 {
+        // SAFETY: refused before the call existed; still ours.
+        drop(unsafe { Arc::from_raw(context) });
+        return Err(hr);
+    }
+    Ok(Pending { block: block as usize, state, queue, work })
+}
+
+impl Pending {
+    /// Whether the call already ended without a result from us: canceled.
+    pub(super) fn ended(&self) -> bool {
+        self.state.ended.load(Ordering::Acquire)
+    }
+
+    /// Publishes `hr` as the call's result (waiters see it at once) unless
+    /// the call already ended, and returns the completion routine's delivery,
+    /// which runs title code.
+    pub(super) fn publish(self, hr: HRESULT) -> Delivery {
+        let Pending { block, state, queue, work } = self;
+        let address = block as *mut AsyncBlock;
+        let ours = call(address).filter(|c| c.context == Arc::as_ptr(&state) as usize);
+        let delivery = ours.and_then(|c| publish_call(c, address, hr, 0, queue.as_ref()));
+        // `state` lived up to here, so the context could not alias a newer call.
+        drop(state);
+        let mut delivery = delivery.unwrap_or(Delivery { block, queue: None, routine: None, work: None });
+        delivery.work = work;
+        delivery
+    }
 }
 
 /// The result of a call begun with [`finished_with`] for `identity`, as a

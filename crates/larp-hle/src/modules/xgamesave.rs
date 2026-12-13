@@ -25,7 +25,8 @@
 use std::ffi::{CString, c_char, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::xasync::{self, AsyncBlock, E_INVALIDARG};
 use super::xgameruntime::{
@@ -81,6 +82,63 @@ fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+mod writer;
+use writer::{After, NotTaken, Writes};
+
+/// The writer of submitted updates ([`writer`]).
+static WRITES: Writes = Writes::new();
+
+/// The saves lock for the title's call `op`, once the updates it submitted
+/// before are on disk ([`Writes::enter`]).
+fn enter(op: &'static str) -> std::sync::MutexGuard<'static, ()> {
+    WRITES.enter(op)
+}
+
+/// `LARP_SAVE_WORKER`: updates written on the writer thread unless an off
+/// word (`0`, `off`, `false`, `no`): then on the thread that submits them,
+/// as before the writer.
+fn worker_switch(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+fn worker_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = worker_switch(std::env::var("LARP_SAVE_WORKER").ok().as_deref());
+        if !on {
+            tracing::info!("game save: updates written on the submitting thread (LARP_SAVE_WORKER=0)");
+        }
+        on
+    })
+}
+
+/// How long an exit waits for submitted updates still being written. Saves
+/// live on a disk that can stall on writes for seconds; past this, the
+/// process ends and the update being written is lost whole (the previous
+/// version stays, as for a kill).
+const EXIT_GRACE: Duration = Duration::from_secs(10);
+
+/// Before the process ends (`why`): waits up to [`EXIT_GRACE`] for every
+/// update the title submitted to be on disk. Later updates are written on
+/// the submitting thread.
+pub fn drain_before_exit(why: &'static str) {
+    WRITES.drain(why, EXIT_GRACE, After::Inline);
+}
+
+/// Before a fatal stop (`why`): as [`drain_before_exit`], but later updates
+/// are refused (`E_ABORT`): the title's state is not saved past the fault
+/// while the queue drains.
+pub fn drain_before_stop(why: &'static str) {
+    WRITES.drain(why, EXIT_GRACE, After::Refused);
+}
+
+/// The console's close or Ctrl+C, after which Windows ends the process
+/// within a few seconds (shared with the pipeline cache's save): waits up
+/// to 3 s; later updates still go to the writer.
+pub fn drain_on_console_event() {
+    WRITES.drain("console event", Duration::from_secs(3), After::Open);
+}
+
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
 /// byte becomes `%XX`. The result never contains a dot.
 fn file_name(name: &str) -> String {
@@ -108,6 +166,33 @@ fn decode(file: &str) -> Option<String> {
         }
     }
     String::from_utf8(out).ok()
+}
+
+/// The name behind an old-layout file or folder name, only for a name
+/// exactly as [`file_name`] writes it (vodka v0.7.0's `legacy_name`): a
+/// file or folder another program or the player put there ("my notes",
+/// "My Backups") is not taken for a blob or a container.
+fn legacy_name(file: &str) -> Option<String> {
+    decode(file).filter(|name| file_name(name) == file)
+}
+
+/// The old-layout folder of container `name` under `root`, found by its
+/// exact folder name in a listing, never built and probed: the host's
+/// names ignore case, and `slot`'s folder is not `Slot`'s.
+fn legacy_dir(root: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
+    let folder = file_name(name);
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_str() == Some(folder.as_str()) && entry.file_type()?.is_dir() {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
 }
 
 /// The container's folder: its name made safe, cut short, then `~` and a
@@ -296,7 +381,7 @@ fn commit(
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+                .or_else(|_| copy_flushed(from, &path))?,
         }
         step();
     }
@@ -307,6 +392,18 @@ fn commit(
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     step();
     Ok(())
+}
+
+/// A kept blob copied where it cannot be linked (past NTFS's 1023 links, or
+/// a volume without them), flushed before the commit as a written one is:
+/// the previous version, which holds the original, is removed right after
+/// the commit (vodka v0.7.0's `copy_flushed`). Through a handle of its own
+/// that can write, which `FlushFileBuffers` needs.
+fn copy_flushed(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let mut target = std::fs::File::create(to)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.sync_all()
 }
 
 /// The containers under a provider's root, by exact name; containers in
@@ -325,8 +422,8 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             if let Ok(Some(v)) = current(&path) {
                 out.push((v.name, path));
             }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
+        } else if let Some(name) = legacy_name(&file)
+            && let Moved::Into(dir) = migrate(root, &name, &path)
         {
             out.push((name, dir));
         }
@@ -336,54 +433,134 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Moves a container of the old layout (blob files named by encoded name,
-/// a `.display` file) into a committed version, then removes it.
-fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
-    let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
-    if !done {
-        // Every blob is read or nothing is moved: a blob left out here would
-        // be deleted with the old folder below, now or at a later open. What
-        // cannot be read now (another program holds it) stays where it is.
-        let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
-            tracing::warn!(
-                container = name,
-                file = %what.display(),
-                %e,
-                "game save: not moved to the versioned layout yet"
-            );
-            None
-        };
-        let display = match std::fs::read_to_string(old.join(".display")) {
-            Ok(display) => display,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return refused(&old.join(".display"), e),
-        };
-        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in std::fs::read_dir(old).ok()? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => return refused(old, e),
-            };
-            let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            match std::fs::read(entry.path()) {
-                Ok(data) => blobs.push((blob, data)),
-                Err(e) => return refused(&entry.path(), e),
-            }
+/// What [`migrate`] made of an old-layout folder.
+enum Moved {
+    /// The container is in the versioned layout, in this folder (moved now
+    /// or before).
+    Into(PathBuf),
+    /// No container: no blob, beside other files.
+    Nothing,
+    /// Not now: a file could not be read, or the version not written.
+    Refused,
+}
+
+/// Whether an old-layout folder is a container [`migrate`] moves: it holds
+/// a blob, or nothing but its display name. A folder with no blob beside
+/// other files (a leftover `save.bak`) is none: moved, it would bring a
+/// deleted container back, empty (vodka v0.7.0).
+fn legacy_container(old: &Path) -> std::io::Result<bool> {
+    let mut others = false;
+    for entry in std::fs::read_dir(old)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        if file.to_str().and_then(legacy_name).is_some() && !entry.file_type()?.is_dir() {
+            return Ok(true);
         }
-        blobs.sort();
-        let sources: Vec<_> = blobs
-            .iter()
-            .map(|(n, d)| (n.as_str(), Source::Data(d)))
-            .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        others |= file != ".display";
     }
-    std::fs::remove_dir_all(old).ok()?;
-    tracing::debug!(container = name, "game save: moved to the versioned layout");
-    Some(dir)
+    Ok(!others)
+}
+
+/// Moves a container of the old layout (blob files named by encoded name,
+/// a `.display` file) into a committed version, then removes what was
+/// moved: each file only if it still holds what the version holds, then
+/// the folder only if nothing is left in it, never recursively (vodka
+/// v0.7.0): a file that is no blob, or a blob the version does not hold as
+/// it is, stays where it is.
+fn migrate(root: &Path, name: &str, old: &Path) -> Moved {
+    let dir = container_dir(root, name);
+    // Every blob is read or nothing is moved: a blob left out here would be
+    // lost once the versioned container stands for this one. What cannot
+    // be read now (another program holds it) stays where it is.
+    let refused = |what: &Path, e: std::io::Error| -> Moved {
+        tracing::warn!(
+            container = name,
+            file = %what.display(),
+            %e,
+            "game save: not moved to the versioned layout yet"
+        );
+        Moved::Refused
+    };
+    match legacy_container(old) {
+        Ok(true) => {}
+        Ok(false) => return Moved::Nothing,
+        Err(e) => return refused(old, e),
+    }
+    let display_file = old.join(".display");
+    let display = match std::fs::read_to_string(&display_file) {
+        Ok(display) => Some(display),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return refused(&display_file, e),
+    };
+    let entries = match std::fs::read_dir(old) {
+        Ok(entries) => entries,
+        Err(e) => return refused(old, e),
+    };
+    let mut blobs: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return refused(old, e),
+        };
+        let Some(blob) = entry.file_name().to_str().and_then(legacy_name) else { continue };
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        match std::fs::read(entry.path()) {
+            Ok(data) => blobs.push((blob, entry.path(), data)),
+            Err(e) => return refused(&entry.path(), e),
+        }
+    }
+    blobs.sort();
+    let current = match current_named(&dir, name) {
+        Ok(current) => current,
+        Err(e) => return refused(&dir, e),
+    };
+    let (moved, display) = match current {
+        // A crash after the commit, or an update the title wrote over a move
+        // that was refused (before updates made the move first): only what
+        // the version holds as it is here was moved.
+        Some(v) => {
+            let holds = |blob: &str, data: &[u8]| {
+                let i = v.blobs.iter().position(|b| b == blob);
+                i.is_some_and(|i| std::fs::read(v.blob(i)).is_ok_and(|kept| kept == data))
+            };
+            let moved: Vec<_> = blobs
+                .into_iter()
+                .filter(|(blob, _, data)| holds(blob, data))
+                .map(|(_, path, data)| (path, data))
+                .collect();
+            (moved, display.filter(|d| *d == v.display))
+        }
+        None => {
+            let sources: Vec<_> = blobs
+                .iter()
+                .map(|(n, _, d)| (n.as_str(), Source::Data(d)))
+                .collect();
+            if let Err(e) = commit(&dir, 1, name, display.as_deref().unwrap_or(""), &sources) {
+                return refused(&dir, e);
+            }
+            tracing::debug!(container = name, "game save: moved to the versioned layout");
+            (blobs.into_iter().map(|(_, path, data)| (path, data)).collect(), display)
+        }
+    };
+    for (path, data) in &moved {
+        if std::fs::read(path).is_ok_and(|now| now == *data) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    if let Some(display) = display
+        && std::fs::read_to_string(&display_file).is_ok_and(|now| now == display)
+    {
+        let _ = std::fs::remove_file(&display_file);
+    }
+    if std::fs::remove_dir(old).is_err() {
+        tracing::warn!(
+            container = name,
+            "game save: an old-layout folder is left in place: it holds files the versioned container does not"
+        );
+    }
+    Moved::Into(dir)
 }
 
 fn used_bytes(root: &Path) -> u64 {
@@ -401,6 +578,10 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+/// The title's handle is an `Arc<Update>`: a submit keeps the update as it
+/// is (an `Arc` clone), and a write to a handle whose submitted update is
+/// still being written changes a copy of its own (`Arc::make_mut`).
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -435,13 +616,13 @@ impl Provider {
             .join(format!("{:016X}", xuser::XUID))
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
-        let _saves = saves_lock();
+        let _saves = enter("open");
         containers(&root); // converts old containers now
         Ok(Provider { root })
     }
 
     fn remaining(&self) -> u64 {
-        let _saves = saves_lock();
+        let _saves = enter("quota");
         remaining(&self.root)
     }
 
@@ -486,13 +667,57 @@ fn io_error(dir: &Path, e: &std::io::Error) -> HRESULT {
 
 impl Update {
     /// Applies the update as one new version of the container.
+    #[cfg(test)]
     fn submit(&self) -> HRESULT {
-        let _saves = saves_lock();
-        let current = match current(&self.dir) {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+        let _saves = enter("submit");
+        self.apply()
+    }
+
+    /// The blobs the update writes and their bytes: each blob's last write,
+    /// unless a later deletion drops it (what [`Update::apply`] writes anew).
+    fn written(&self) -> (usize, usize) {
+        let mut last: Vec<(&str, usize)> = Vec::new();
+        for (name, data) in &self.changes {
+            last.retain(|(n, _)| n != name);
+            if let Some(data) = data {
+                last.push((name, data.len()));
+            }
+        }
+        (last.len(), last.iter().map(|(_, size)| size).sum())
+    }
+
+    /// [`Update::submit`]'s work, under the saves lock the caller holds: the
+    /// update's disk part.
+    fn apply(&self) -> HRESULT {
+        let load = || match current(&self.dir) {
+            Ok(v) => Ok(v),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_error(&self.dir, &e)),
         };
+        let mut current = match load() {
+            Ok(v) => v,
+            Err(hr) => return hr,
+        };
+        if current.is_none() {
+            // An old-layout folder of this exact name not moved when the
+            // provider opened (another program held a blob) is moved first,
+            // or the update fails: written over, the new container passed
+            // for the moved one at the next open, which removed the old
+            // folder with every blob the update did not write (vodka v0.7.0).
+            let root = self.dir.parent().unwrap_or(&self.dir);
+            match legacy_dir(root, &self.name) {
+                Ok(None) => {}
+                Ok(Some(old)) => match migrate(root, &self.name, &old) {
+                    Moved::Into(_) => match load() {
+                        Ok(v) => current = v,
+                        Err(hr) => return hr,
+                    },
+                    Moved::Nothing => {}
+                    Moved::Refused => return NO_ACCESS,
+                },
+                Err(e) => return io_error(root, &e),
+            }
+        }
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
             return NO_ACCESS;
@@ -746,14 +971,41 @@ fn crash_after_migration_commit_does_not_duplicate_container() {
     assert_eq!(used, 4);
 }
 
+/// Moves an old-layout folder of container `name` that [`migrate`] would
+/// move aside, to `<container's folder>.legacy` (`.legacy.1`, ... when
+/// taken), which no scan reads as a container: a deleted container must not
+/// come back from it at the next open. Kept, not removed: it may hold what
+/// a refused move, or a move whose files changed meanwhile, left behind
+/// (vodka v0.7.0's `quarantine_legacy`).
+fn set_legacy_aside(root: &Path, name: &str) -> std::io::Result<()> {
+    let Some(old) = legacy_dir(root, name)? else { return Ok(()) };
+    if !legacy_container(&old)? {
+        return Ok(());
+    }
+    let dir = container_dir(root, name);
+    let mut aside = dir.with_extension("legacy");
+    let mut n = 0_u32;
+    while std::fs::symlink_metadata(&aside).is_ok() {
+        n += 1;
+        aside = dir.with_extension(format!("legacy.{n}"));
+    }
+    std::fs::rename(&old, &aside)
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
-    let _saves = saves_lock();
+    let _saves = enter("delete");
     let dir = container_dir(root, name);
-    match current_named(&dir, name) {
-        Ok(Some(_)) => {}
-        Ok(None) => return S_OK,
+    let committed = match current_named(&dir, name) {
+        Ok(v) => v.is_some(),
         Err(e) => return io_error(&dir, &e),
+    };
+    // First: a failed rename leaves the container as it was.
+    if let Err(e) = set_legacy_aside(root, name) {
+        return io_error(root, &e);
+    }
+    if !committed {
+        return S_OK;
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
@@ -768,7 +1020,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
 
 /// Reads the named blobs (all of them for `None`) of a container.
 fn read(c: &Container, names: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
-    let _saves = saves_lock();
+    let _saves = enter("read");
     let version = current_named(&c.dir, &c.name)
         .map_err(|e| io_error(&c.dir, &e))?
         .ok_or(BLOB_NOT_FOUND)?;
@@ -836,9 +1088,16 @@ pub struct BlobInfo {
 
 /// Calls `callback` with the information of each container that passes
 /// `keep` until it returns false; never under our lock (it may call us).
-fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
+/// `op` names the title's call.
+fn report(
+    op: &'static str,
+    root: &Path,
+    keep: impl Fn(&str) -> bool,
+    context: *mut c_void,
+    callback: ContainerCallback,
+) {
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
-        let _saves = saves_lock();
+        let _saves = enter(op);
         containers(root)
             .into_iter()
             .filter(|(name, _)| keep(name))
@@ -953,7 +1212,7 @@ extern "system" fn container_info(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
-    report(&p.root, |n| n == name, context, callback);
+    report("container info", &p.root, |n| n == name, context, callback);
     S_OK
 }
 
@@ -966,7 +1225,7 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
-    report(&p.root, |_| true, context, callback);
+    report("enumerate", &p.root, |_| true, context, callback);
     S_OK
 }
 
@@ -1001,7 +1260,7 @@ extern "system" fn enumerate_blobs(
     };
     let prefix = text(prefix).unwrap_or_default();
     let blobs = {
-        let _saves = saves_lock();
+        let _saves = enter("enumerate blobs");
         let version = current_named(&c.dir, &c.name).ok().flatten();
         version.map(|v| v.sizes()).unwrap_or_default()
     };
@@ -1099,28 +1358,28 @@ extern "system" fn create_update(
     _: This,
     container: *const Container,
     display: *const c_char,
-    out: *mut *mut Update,
+    out: *mut *mut Arc<Update>,
 ) -> HRESULT {
     let Some(c) = get(container) else {
         return E_INVALIDARG;
     };
     put(
         out,
-        give(Update {
+        give(Arc::new(Update {
             name: c.name.clone(),
             dir: c.dir.clone(),
             display: text(display),
             changes: Vec::new(),
-        }),
+        })),
     )
 }
-extern "system" fn close_update(_: This, update: *mut Update) {
+extern "system" fn close_update(_: This, update: *mut Arc<Update>) {
     take(update);
 }
 
 extern "system" fn write_blob(
     _: This,
-    update: *mut Update,
+    update: *mut Arc<Update>,
     name: *const c_char,
     data: *const u8,
     size: usize,
@@ -1129,6 +1388,7 @@ extern "system" fn write_blob(
     let (Some(update), Some(name)) = (unsafe { update.as_mut() }, text(name)) else {
         return E_INVALIDARG;
     };
+    let update = Arc::make_mut(update);
     if name.is_empty() || (data.is_null() && size > 0) {
         return E_INVALIDARG;
     }
@@ -1145,20 +1405,115 @@ extern "system" fn write_blob(
     S_OK
 }
 
-extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char) -> HRESULT {
+extern "system" fn delete_blob(_: This, update: *mut Arc<Update>, name: *const c_char) -> HRESULT {
     // SAFETY: as in `write_blob`.
     match (unsafe { update.as_mut() }, text(name)) {
         (Some(update), Some(name)) if !name.is_empty() => {
-            update.changes.push((name, None));
+            Arc::make_mut(update).changes.push((name, None));
             S_OK
         }
         _ => E_INVALIDARG,
     }
 }
 
-extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+extern "system" fn submit_async(_: This, update: *const Arc<Update>, block: *mut AsyncBlock) -> HRESULT {
+    let submitted = Instant::now();
+    let Some(update) = get(update) else {
+        return xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG);
+    };
+    submit(Arc::clone(update), block, submitted, worker_on(), &WRITES)
+}
+
+/// Submits `update` as `block`'s call: on `writes`' writer with `worker`,
+/// else (and when the writer does not take it) on this thread, the update
+/// on disk before the call returns, as before the writer.
+fn submit(
+    update: Arc<Update>,
+    block: *mut AsyncBlock,
+    submitted: Instant,
+    worker: bool,
+    writes: &'static Writes,
+) -> HRESULT {
+    let identity = (&raw const SUBMIT).cast();
+    let update = if worker {
+        match writes.schedule(update, block, identity, submitted) {
+            Ok(()) => return S_OK,
+            Err(NotTaken::Inline(update)) => update,
+            Err(NotTaken::Refused) => {
+                tracing::info!("game save: update refused, the process is stopping");
+                return xasync::finished(block, identity, xasync::E_ABORT);
+            }
+        }
+    } else {
+        update
+    };
+    let saves = writes.enter("submit");
+    let began = Instant::now();
+    let hr = update.apply();
+    let disk = began.elapsed();
+    drop(saves);
+    let caller = submitted.elapsed();
+    log_update(false, &caller_thread(), caller, began - submitted, disk, update.written(), hr);
+    xasync::finished(block, identity, hr)
+}
+
+/// Milliseconds, to a tenth.
+fn ms(time: Duration) -> f64 {
+    (time.as_secs_f64() * 10_000.0).round() / 10.0
+}
+
+/// The calling thread as the log names it: the name its creator gave it
+/// (`SetThreadDescription`), if any, and its id.
+fn caller_thread() -> String {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadDescription};
+    // SAFETY: plain queries of the calling thread; the description is the
+    // system's string, freed with `LocalFree`.
+    unsafe {
+        let id = GetCurrentThreadId();
+        let mut text: *mut u16 = std::ptr::null_mut();
+        let mut name = String::new();
+        if GetThreadDescription(GetCurrentThread(), &mut text) >= 0 && !text.is_null() {
+            let mut n = 0;
+            while *text.add(n) != 0 && n < 64 {
+                n += 1;
+            }
+            name = String::from_utf16_lossy(std::slice::from_raw_parts(text, n));
+            LocalFree(text.cast());
+        }
+        if name.is_empty() { id.to_string() } else { format!("{name} ({id})") }
+    }
+}
+
+/// One line per submitted update, so that the log of a real session says
+/// whether saving holds up the thread that saves: `thread` submitted it,
+/// and spent `caller_ms` in the call (the whole update when it is written
+/// on that thread, `worker=false`); `wait_ms` passed from the call to the
+/// start of the update's disk part (the saves lock, and on the writer the
+/// updates ahead of it); `disk_ms` is that part (the container's and the
+/// quota's scans, the writes and their flushes, the rename, the old
+/// version's removal). No container name and no path (as vodka v0.7.0 has
+/// it for its save logs, #942).
+fn log_update(
+    worker: bool,
+    thread: &str,
+    caller: Duration,
+    wait: Duration,
+    disk: Duration,
+    (blobs, bytes): (usize, usize),
+    hr: HRESULT,
+) {
+    tracing::info!(
+        worker,
+        thread,
+        caller_ms = ms(caller),
+        wait_ms = ms(wait),
+        disk_ms = ms(disk),
+        blobs,
+        bytes,
+        hr = %format_args!("{:#010x}", hr as u32),
+        "game save: update"
+    );
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1197,6 +1552,13 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod legacy_tests;
+#[cfg(test)]
+mod log_tests;
+#[cfg(test)]
+mod worker_tests;
 
 /// A process killed in the middle of a save leaves the old container or
 /// the new one, whole. The test runs the save in a child process (this test

@@ -131,6 +131,7 @@ pub(crate) fn hook_return_lost(hook: &str) -> ! {
     let text = hook_return_lost_text(hook, std::thread::current().name());
     tracing::error!("{text}");
     larp_loader::log_crash(&text);
+    crate::modules::xgamesave::drain_before_stop("hook return lost");
     std::process::abort();
 }
 

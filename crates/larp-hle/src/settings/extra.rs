@@ -548,6 +548,11 @@ pub(super) fn restart() -> bool {
     for var in SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         cmd.env_remove(var);
     }
+    // The title's submitted saves are on disk before the new run starts: it
+    // does not wait for this one, and its first look at a container removes
+    // a version still being written. From here on (even if the new run does
+    // not start) saves are written on the title's thread.
+    crate::modules::xgamesave::drain_before_exit("settings restart");
     match cmd.spawn() {
         Ok(_) => {
             println!("settings       menu: restarting");
