@@ -648,14 +648,23 @@ fn delay_tick() {
     }
 }
 
-/// `LARP_LATENCY_TIMES=1`: each ticked frame's moments, by its number, from
+/// The pads read (else the tick) of the ticked frame whose present began
+/// last, for `crate::fgtimes`; taken once.
+static PRESENTED_READ: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub(crate) fn take_presented_read() -> Option<Instant> {
+    PRESENTED_READ.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+/// `LARP_LATENCY_TIMES=1` (or `LARP_FG_TIMES=1`, which reads the pads'
+/// moment from here): each ticked frame's moments, by its number, from
 /// its tick (after the driver's sleep: where the job graph reads the pads)
 /// to its present, and per frame line the p50 / p90 of each leg
 /// ([`latency_line`]). Off by default.
 fn latency_times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_LATENCY_TIMES").is_ok_and(|v| v.trim() == "1");
+        let on = std::env::var("LARP_LATENCY_TIMES").is_ok_and(|v| v.trim() == "1") || crate::fgtimes::on();
         if on {
             tracing::info!(
                 "Reflex: latency legs on (LARP_LATENCY_TIMES): tick (pads read) -> heaps flipped -> render thread \
@@ -814,6 +823,7 @@ fn stamp(frame: u64, leg: Leg) {
         _ => None,
     };
     let [tick, flip, posted, submit, present, read] = s.at;
+    *PRESENTED_READ.lock().unwrap_or_else(PoisonError::into_inner) = read.or(tick);
     let set = usize::from(s.delayed);
     let mut push = |i: usize, v: Option<u32>| {
         if let Some(v) = v {

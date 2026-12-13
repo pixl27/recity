@@ -55,6 +55,7 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+mod fgtimes;
 /// NVIDIA Reflex 2 Frame Warp (`frame_warp`, `LARP_FRAME_WARP`), off by default.
 pub mod framewarp;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.

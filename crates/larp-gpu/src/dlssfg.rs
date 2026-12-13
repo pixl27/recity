@@ -1451,6 +1451,9 @@ pub fn ask_held(refreshes: u32) {
 
 /// How the pacing stands, for the menu.
 pub fn held_status() -> String {
+    if EVEN_ASKED.load(Relaxed) && even().is_none() {
+        return "auto: the screen tears, so each generated picture is timed by the pacer; the title runs free".to_owned();
+    }
     if let Some(even) = even() {
         return match (generated_each(), REFRESH_HZ.load(Relaxed)) {
             (0, _) => "auto: generated pictures will be held by the screen once frame generation runs".to_owned(),
@@ -1591,8 +1594,15 @@ fn even_from(text: Option<&str>) -> Option<Even> {
 }
 
 /// Even pacing as it stands: what `LARP_FG_EVEN` fixes, or where the option
-/// asks for it the refreshes last chosen ([`within_next`]) within a frame
-/// and one fewer across (one at least).
+/// asks for it and the screen does not tear ([`crate::host::tears`]) the
+/// refreshes last chosen ([`within_next`]) within a frame and one fewer
+/// across (one at least). Where it tears, `auto` leaves the pictures to the
+/// pacer's own timing ([`pace`]): with two or three generated pictures to a
+/// frame of 40 to 48 ms on a 100 Hz screen, [`within_for`] can only choose
+/// one refresh, and pictures held to whole refreshes came in bursts of 10 ms
+/// then a long gap (13/12, the player's session in `auto`: `even=11`
+/// throughout), where the timed pacer, tearing, spaced them within 3 ms of
+/// even for 82 % of gaps (bench of 13/12, run fl_c1, 3x).
 fn even() -> Option<Even> {
     static FIXED: OnceLock<Option<Even>> = OnceLock::new();
     let fixed = *FIXED.get_or_init(|| {
@@ -1610,7 +1620,7 @@ fn even() -> Option<Even> {
     if fixed.is_some() {
         return fixed;
     }
-    EVEN_ASKED.load(Relaxed).then(|| {
+    (EVEN_ASKED.load(Relaxed) && !crate::host::tears()).then(|| {
         let within = EVEN_WITHIN.load(Relaxed).clamp(1, 4);
         Even { within, across: within.saturating_sub(1).max(1) }
     })
@@ -2069,6 +2079,98 @@ struct Presenting {
     failures: u32,
     /// Even pacing: the picture in the swap chain's buffer, to present.
     staged: Option<Staged>,
+    /// Our fence's values behind the generation of the last few frames,
+    /// oldest first ([`gate_frames`]).
+    made_ring: VecDeque<u64>,
+}
+
+/// The title's present under frame generation returns only once the card
+/// has made the pictures of the frame `k` frames before this one (0: this
+/// one's), which bounds how far the title's work runs ahead of the card:
+/// nothing else of ours holds the title there (the present only queues the
+/// frame), unlike a present to the swap chain, which waits once it has
+/// frames enough in flight. 1 by default; `LARP_FG_GATE=<k>` (0 to 3) or
+/// `off`. (Bench of 13/12, runs fl_c1 and fl_g1, XeSS 3x on the walk: with
+/// 1, pads read to the title's picture on the screen 111.5 ms p50 and
+/// 126.0 p90 against 118.7 and 151.9 without, the title at 26.0 frames a
+/// second against 24.6; a held present waited 2.8 ms on average.)
+fn gate_frames() -> Option<u32> {
+    static GATE: OnceLock<Option<u32>> = OnceLock::new();
+    *GATE.get_or_init(|| {
+        let k = gate_from(std::env::var("LARP_FG_GATE").ok().as_deref());
+        tracing::info!(
+            frames_back = ?k,
+            "frame generation: the title's present waits until the card has made the pictures of the frame this many \
+             frames back (LARP_FG_GATE; None: off)"
+        );
+        k
+    })
+}
+
+/// [`gate_frames`] from `LARP_FG_GATE`: unset or not understood, 1.
+fn gate_from(text: Option<&str>) -> Option<u32> {
+    const DEFAULT: u32 = 1;
+    let Some(text) = text.map(str::trim) else { return Some(DEFAULT) };
+    if text.eq_ignore_ascii_case("off") {
+        return None;
+    }
+    Some(text.parse::<u32>().ok().filter(|k| *k <= 3).unwrap_or(DEFAULT))
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::gate_from;
+
+    #[test]
+    fn the_gate_is_one_frame_back_unless_asked_otherwise() {
+        assert_eq!(gate_from(None), Some(1));
+        assert_eq!(gate_from(Some("off")), None);
+        assert_eq!(gate_from(Some(" OFF ")), None);
+        assert_eq!(gate_from(Some("0")), Some(0));
+        assert_eq!(gate_from(Some("3")), Some(3));
+        assert_eq!(gate_from(Some("4")), Some(1));
+        assert_eq!(gate_from(Some("x")), Some(1));
+    }
+}
+
+/// The title's presents the gate held, and for how long in all and at most
+/// (microseconds), since the last pacing line.
+static GATED: AtomicU64 = AtomicU64::new(0);
+static GATED_US: AtomicU64 = AtomicU64::new(0);
+static GATED_LONGEST_US: AtomicU64 = AtomicU64::new(0);
+
+/// Waits (at most 100 ms) until `fence` has passed `value`.
+fn gate_wait(fence: &ID3D12Fence, value: u64) {
+    // SAFETY: our fence.
+    if unsafe { fence.GetCompletedValue() } >= value {
+        return;
+    }
+    thread_local! {
+        static EVENT: Option<windows::Win32::Foundation::HANDLE> =
+            // SAFETY: plain event creation (auto-reset).
+            unsafe { windows::Win32::System::Threading::CreateEventW(None, false, false, None) }.ok();
+    }
+    let started = Instant::now();
+    EVENT.with(|event| {
+        // SAFETY: our fence and event.
+        unsafe {
+            match event {
+                Some(event) if fence.SetEventOnCompletion(value, *event).is_ok() => {
+                    let _ = windows::Win32::System::Threading::WaitForSingleObject(*event, 100);
+                }
+                _ => {
+                    let until = started + Duration::from_millis(100);
+                    while fence.GetCompletedValue() < value && Instant::now() < until {
+                        std::thread::sleep(POLL);
+                    }
+                }
+            }
+        }
+    });
+    let us = started.elapsed().as_micros() as u64;
+    GATED.fetch_add(1, Relaxed);
+    GATED_US.fetch_add(us, Relaxed);
+    GATED_LONGEST_US.fetch_max(us, Relaxed);
 }
 
 /// A list of ours that shows a picture from the present queue, and the
@@ -2103,6 +2205,8 @@ struct Frame {
     /// What Frame Warp's warps of its pictures at their shows need
     /// (`crate::framewarp::record_show`); none: shown as they are.
     aim: Option<Arc<crate::framewarp::FrameAim>>,
+    /// Its number for `crate::fgtimes` (0: not timed).
+    times: u64,
 }
 
 /// The frame the pacer shows: the next of its pictures to show, the
@@ -2175,6 +2279,7 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             staged: None,
+            made_ring: VecDeque::new(),
         })
     }
 
@@ -2487,7 +2592,12 @@ impl Presenting {
         DROPPED.fetch_add(u64::from(frame.each.saturating_sub(next)), Relaxed);
         LATE.fetch_add(1, Relaxed);
         let interval = self.even().map(|even| even.interval(true));
-        self.show(host, &frame.pictures, frame.set, frame.made_by, Shown::Kept, Sent::Present(interval), frame.aim.as_ref());
+        let shown =
+            self.show(host, &frame.pictures, frame.set, frame.made_by, Shown::Kept, Sent::Present(interval), frame.aim.as_ref());
+        if let Some((fence, value)) = &shown {
+            crate::fgtimes::late(frame.times);
+            crate::fgtimes::watch(frame.times, crate::fgtimes::What::Shown(frame.each), fence, *value);
+        }
         self.last_shown = Some(Instant::now());
     }
 
@@ -2544,7 +2654,14 @@ impl Presenting {
             use crate::framewarp::{Kind, Unwarped, note_unwarped};
             note_unwarped(Kind::Title, Unwarped::NoInputs, 1);
         }
-        self.frames.push_back(Frame { pictures, set: slot, made_by, each: 0, aim: None });
+        self.frames.push_back(Frame {
+            pictures,
+            set: slot,
+            made_by,
+            each: 0,
+            aim: None,
+            times: 0,
+        });
         self.slot ^= 1;
         true
     }
@@ -2655,8 +2772,13 @@ impl Presenting {
                 Some(Duration::ZERO)
             }
             Pace::Show(k) => {
-                let (pictures, set, made_by, aim) =
-                    (current.frame.pictures.clone(), current.frame.set, current.frame.made_by, current.frame.aim.clone());
+                let (pictures, set, made_by, aim, times) = (
+                    current.frame.pictures.clone(),
+                    current.frame.set,
+                    current.frame.made_by,
+                    current.frame.aim.clone(),
+                    current.frame.times,
+                );
                 let shown = if k < each { Shown::Generated(k as usize) } else { Shown::Kept };
                 let _zone = larp_tracy::zone!("frame generation: show a picture");
                 // Even pacing: a frame's first picture is presented with its
@@ -2668,6 +2790,9 @@ impl Presenting {
                     Some(staged) => (Sent::Copy, Some(staged)),
                 };
                 let first = self.show(host, &pictures, set, made_by, shown, send, aim.as_ref());
+                if let Some((fence, value)) = &first {
+                    crate::fgtimes::watch(times, crate::fgtimes::What::Shown(k.min(each)), fence, *value);
+                }
                 if let (Some((interval, within)), Some((_, copied))) = (staged, &first) {
                     self.staged = Some(Staged { copied: *copied, interval, ran: None, delay: staged_delay_now(within) });
                 }
@@ -3455,6 +3580,9 @@ pub(crate) fn present(
     format: DXGI_FORMAT,
     plain: bool,
 ) -> bool {
+    // For `crate::fgtimes`: the title's present, and its frame's pads read.
+    let title_at = Instant::now();
+    let title_read = crate::reflex::take_presented_read();
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
     // since its last present, if any, is it (`crate::hudless`). Consumed
@@ -3860,10 +3988,31 @@ pub(crate) fn present(
         generated,
         over.len(),
     );
-    p.frames.push_back(Frame { pictures, set: slot, made_by, each: generated, aim });
+    let times = crate::fgtimes::frame(title_at, title_read, generated);
+    crate::fgtimes::watch(times, crate::fgtimes::What::Made, &p.fence, made_by);
+    p.frames.push_back(Frame {
+        pictures,
+        set: slot,
+        made_by,
+        each: generated,
+        aim,
+        times,
+    });
     p.slot ^= 1;
+    p.made_ring.push_back(made_by);
+    while p.made_ring.len() > 4 {
+        p.made_ring.pop_front();
+    }
+    let gate = gate_frames().and_then(|k| {
+        let len = p.made_ring.len();
+        (len > k as usize).then(|| (p.fence.clone(), p.made_ring[len - 1 - k as usize]))
+    });
     drop(presenting);
     WAITING.notify_one();
+    if let Some((fence, value)) = gate {
+        let _zone = larp_tracy::zone!("frame generation: the title's present held (LARP_FG_GATE)");
+        gate_wait(&fence, value);
+    }
     true
 }
 
@@ -3932,6 +4081,16 @@ fn log_pacing(card_interval: Duration, lead: Duration) {
         let ms = |us: u64| format!("{:.1}", us as f64 / 1000.0);
         let braked = BRAKED.swap(0, Relaxed);
         let braked_us = BRAKED_US.swap(0, Relaxed);
+        let gated = GATED.swap(0, Relaxed);
+        let gated_us = GATED_US.swap(0, Relaxed);
+        if gate_frames().is_some() {
+            tracing::info!(
+                gated,
+                gate_mean_ms = %ms(gated_us.checked_div(gated).unwrap_or(0)),
+                gate_longest_ms = %ms(GATED_LONGEST_US.swap(0, Relaxed)),
+                "frame generation: the title's presents held by LARP_FG_GATE since the last line"
+            );
+        }
         tracing::info!(
             held = held_interval().unwrap_or(0),
             even = even().map_or(0, |even| even.within * 10 + even.across),

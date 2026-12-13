@@ -16584,6 +16584,14 @@ pub(crate) fn present_interval() -> u32 {
     crate::dlssfg::held_interval().unwrap_or_else(|| u32::from(VSYNC.load(Ordering::Relaxed)))
 }
 
+/// Whether a present at interval 0 goes to the screen when it is made:
+/// the swap chain allows tearing ([`TEARING`]) and the `vsync` option is
+/// off. Frame generation's `frame_pacing` auto times its pictures itself
+/// then (`crate::dlssfg::even`).
+pub(crate) fn tears() -> bool {
+    TEARING.load(Ordering::Relaxed) && !VSYNC.load(Ordering::Relaxed)
+}
+
 /// The flags of a present at [`present_interval`]: tearing only at
 /// interval 0, where DXGI takes it ([`TEARING`]).
 pub(crate) fn present_flags() -> DXGI_PRESENT {

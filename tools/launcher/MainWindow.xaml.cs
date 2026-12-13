@@ -217,13 +217,13 @@ public partial class MainWindow : Window
         var held = c.More("frame_pacing") is "1" or "2" or "3" or "4" ? c.More("frame_pacing") : "";
         var pacing = new List<(string, string, bool, string)>
         {
-            ("off", "Off", true, "Chaque image part dès qu'elle est prête : à l'écran, des écarts de 10, 20 ou 30 ms"),
-            ("auto", "Auto", true, "L'écran tient chaque image générée, l'image du jeu tombe juste après ; le jeu n'est pas freiné (jusqu'à 0,5 fps de moins non exclu, dans le bruit des mesures). Mesuré en DLSS 2x, pas en FSR."),
+            ("off", "Off", true, "larp espace lui-même les images. VSync coupée (ton cas) : 82 à 84 % des écarts à 3 ms près de l'idéal, mesuré en XeSS 3x le 13/12. Avec VSync : des écarts de 10, 20 ou 30 ms."),
+            ("auto", "Auto", true, "VSync coupée (ton cas) : comme Off, larp espace lui-même les images (corrigé le 13/12 : avant, l'écran les tenait et elles arrivaient par rafales de 10 ms en 3x et 4x). Avec VSync : l'écran tient chaque image générée, sans freiner le jeu."),
         };
         if (held.Length > 0)
             pacing.Add((held, $"Tenu {held}", true, $"Choisi dans le menu F10 : chaque image tenue {held} rafraîchissement(s), le jeu attend l'écran (25 fps au plus à 100 Hz en 2x avec 2)"));
         // A file without the key is larp's default, off.
-        Row(RowPacing, "Cadence des images générées", "Auto : des images plus régulières sans freiner le jeu. Mesuré ici (DLSS 2x, 100 Hz) : 80 à 88 % des images à 20 ms d'écart, contre 65 à 68 %.",
+        Row(RowPacing, "Cadence des images générées", "VSync coupée, Off et Auto font la même chose : larp espace lui-même les images (82 à 84 % des écarts à 3 ms près de l'idéal). Auto ne change quelque chose qu'avec VSync.",
             Seg(() => c.More("frame_pacing") == "default" ? "off" : c.More("frame_pacing"), v => { c.SetMore("frame_pacing", v); Keep(); }, pacingButtons, pacing.ToArray()));
         Row(RowVsync, "VSync", "Ton écran est en 100 Hz : avec VSync, 30 fps deviennent 25 (mesuré). Coupé, l'image peut déchirer.",
             Switch(() => c.Vsync, v => { c.Vsync = v; Keep(); }));
