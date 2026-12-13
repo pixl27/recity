@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 29] = [
+const RUNTIME_ONLY: [&str; 30] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -99,6 +99,11 @@ const RUNTIME_ONLY: [&str; 29] = [
     // threw the manifest away.
     "LARP_PERF_OVERLAY",
     "LARP_DISPLAY_MODE",
+    // The free physical RAM under which no new card-side copy of a title
+    // buffer is made (`crate::host::host_ram_ok`, read by `crate::shadow`
+    // alone): where buffers are placed, nothing of a pipeline (vodka v0.7.0
+    // lists it too), so an A/B of it keeps the manifest.
+    "LARP_HOST_RAM_FLOOR_MB",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -743,6 +748,7 @@ mod tests {
             ("LARP_TRACY_WAIT", "10"),
             ("LARP_DSP_REVERB", "0"),
             ("LARP_SUBRENDER_WORKERS", "6"),
+            ("LARP_HOST_RAM_FLOOR_MB", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
