@@ -2030,6 +2030,9 @@ struct Presenting {
     /// Per set, the present line's value behind the last show that read it:
     /// the graphics queue waits for it before it writes that set again.
     released: [u64; 2],
+    /// Per set, Frame Warp's copy of its frame's depth, and what it was made
+    /// like ([`Presenting::warp_depth_for`]).
+    warp_depth: [Option<(ID3D12Resource, (u64, u32, i32))>; 2],
     feature: Option<Arc<Feature>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
@@ -2097,6 +2100,9 @@ struct Frame {
     /// Our fence's value behind the list that made them.
     made_by: u64,
     each: u32,
+    /// What Frame Warp's warps of its pictures at their shows need
+    /// (`crate::framewarp::record_show`); none: shown as they are.
+    aim: Option<Arc<crate::framewarp::FrameAim>>,
 }
 
 /// The frame the pacer shows: the next of its pictures to show, the
@@ -2151,6 +2157,7 @@ impl Presenting {
             pictures: [None, None],
             slot: 0,
             released: [0; 2],
+            warp_depth: [None, None],
             feature: None,
             refused: None,
             retiring: Vec::new(),
@@ -2270,8 +2277,10 @@ impl Presenting {
     /// `made_by`): put into the swap chain's buffer on a list of ours, with
     /// the planes over it, then presented. From the present queue, where the
     /// list waits on the card for the pictures to be made; or on the
-    /// graphics queue, behind them. The fence and the value it has once the
-    /// picture is in the window; none if it was not shown.
+    /// graphics queue, behind them. With `aim`, Frame Warp turns the picture
+    /// first (`crate::framewarp::record_show`). The fence and the value it
+    /// has once the picture is in the window; none if it was not shown.
+    #[allow(clippy::too_many_arguments)]
     fn show(
         &mut self,
         host: &Host,
@@ -2280,11 +2289,14 @@ impl Presenting {
         made_by: u64,
         shown: Shown,
         send: Sent,
+        aim: Option<&Arc<crate::framewarp::FrameAim>>,
     ) -> Option<(ID3D12Fence, u64)> {
-        let source = match shown {
-            Shown::Kept => &pictures.kept,
-            Shown::Generated(i) => &pictures.generated[i],
+        let (source, generated) = match shown {
+            Shown::Kept => (&pictures.kept, None),
+            Shown::Generated(i) => (&pictures.generated[i], Some(i)),
         };
+        let own_queue = self.own_queue;
+        let made_for = pictures.made_for;
         // SAFETY: our swap chain.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
@@ -2298,7 +2310,28 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let record = |list: &ID3D12GraphicsCommandList, panel: &mut Option<Vec<ID3D12Resource>>| {
+        // Frame Warp's turned picture, if there is one.
+        let mut warped = None;
+        let record = |list: &ID3D12GraphicsCommandList,
+                      panel: &mut Option<Vec<ID3D12Resource>>,
+                      warped: &mut Option<ID3D12Resource>| {
+            // Turned by the look input since its camera, right before the
+            // planes go over it (ours, left at rest).
+            *warped = aim.and_then(|aim| {
+                let size = [made_for.0, made_for.1];
+                crate::framewarp::record_show(
+                    host,
+                    list,
+                    own_queue,
+                    aim,
+                    source,
+                    PICTURE_REST,
+                    generated,
+                    size,
+                    DXGI_FORMAT(made_for.2),
+                )
+            });
+            let source = warped.as_ref().unwrap_or(source);
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -2331,13 +2364,13 @@ impl Presenting {
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
         };
-        let done = if self.own_queue {
-            self.show_from_present_queue(host, made_by, send, |list| record(list, &mut panel)).map(|value| {
+        let done = if own_queue {
+            self.show_from_present_queue(host, made_by, send, |list| record(list, &mut panel, &mut warped)).map(|value| {
                 self.released[set] = value;
                 (self.line.clone(), value)
             })
         } else {
-            self.run(host, CARD_SHOWN, None, |list, _| record(list, &mut panel)).then(|| {
+            self.run(host, CARD_SHOWN, None, |list, _| record(list, &mut panel, &mut warped)).then(|| {
                 self.present();
                 (self.fence.clone(), self.sent)
             })
@@ -2345,6 +2378,10 @@ impl Presenting {
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+        }
+        if let Some(warped) = warped {
+            // As the panel; with the depth it was warped with.
+            self.retire(Box::new((warped, aim.cloned())));
         }
         done
     }
@@ -2450,7 +2487,7 @@ impl Presenting {
         DROPPED.fetch_add(u64::from(frame.each.saturating_sub(next)), Relaxed);
         LATE.fetch_add(1, Relaxed);
         let interval = self.even().map(|even| even.interval(true));
-        self.show(host, &frame.pictures, frame.set, frame.made_by, Shown::Kept, Sent::Present(interval));
+        self.show(host, &frame.pictures, frame.set, frame.made_by, Shown::Kept, Sent::Present(interval), frame.aim.as_ref());
         self.last_shown = Some(Instant::now());
     }
 
@@ -2503,9 +2540,32 @@ impl Presenting {
             return false;
         }
         let made_by = self.sent;
-        self.frames.push_back(Frame { pictures, set: slot, made_by, each: 0 });
+        if crate::framewarp::active() && crate::framewarp::fg_mode() != crate::framewarp::FgMode::Off {
+            use crate::framewarp::{Kind, Unwarped, note_unwarped};
+            note_unwarped(Kind::Title, Unwarped::NoInputs, 1);
+        }
+        self.frames.push_back(Frame { pictures, set: slot, made_by, each: 0, aim: None });
         self.slot ^= 1;
         true
+    }
+
+    /// Frame Warp's copy of a frame's depth `depth` for set `set`
+    /// (`crate::framewarp::FrameAim`): the pacer's warps read it after the
+    /// title's next frame has written our copy for the generation again.
+    /// The one there if it is like `depth`, else a new one.
+    fn warp_depth_for(&mut self, set: usize, depth: &ID3D12Resource) -> Option<ID3D12Resource> {
+        let (mut desc, key) = describe(depth);
+        if let Some((made, _)) = self.warp_depth[set].as_ref().filter(|(_, made_for)| *made_for == key) {
+            return Some(made.clone());
+        }
+        // As the generation's copy.
+        desc.Alignment = 0;
+        desc.Flags &= D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let made = texture(&desc, INPUT_REST)?;
+        if let Some((old, _)) = self.warp_depth[set].replace((made.clone(), key)) {
+            self.retire(Box::new(old));
+        }
+        Some(made)
     }
 
     /// One look of the pacer's ([`pacer`]): shows what is due of the frame
@@ -2595,7 +2655,8 @@ impl Presenting {
                 Some(Duration::ZERO)
             }
             Pace::Show(k) => {
-                let (pictures, set, made_by) = (current.frame.pictures.clone(), current.frame.set, current.frame.made_by);
+                let (pictures, set, made_by, aim) =
+                    (current.frame.pictures.clone(), current.frame.set, current.frame.made_by, current.frame.aim.clone());
                 let shown = if k < each { Shown::Generated(k as usize) } else { Shown::Kept };
                 let _zone = larp_tracy::zone!("frame generation: show a picture");
                 // Even pacing: a frame's first picture is presented with its
@@ -2606,7 +2667,7 @@ impl Presenting {
                     Some((interval, _)) if k == 0 => (Sent::Present(Some(interval)), None),
                     Some(staged) => (Sent::Copy, Some(staged)),
                 };
-                let first = self.show(host, &pictures, set, made_by, shown, send);
+                let first = self.show(host, &pictures, set, made_by, shown, send, aim.as_ref());
                 if let (Some((interval, within)), Some((_, copied))) = (staged, &first) {
                     self.staged = Some(Staged { copied: *copied, interval, ran: None, delay: staged_delay_now(within) });
                 }
@@ -3574,40 +3635,38 @@ pub(crate) fn present(
     let hudless = if over.is_empty() { hudless } else { None };
     // On the present queue, the set's last show may still be to read it.
     let after = p.own_queue.then_some(p.released[slot]);
-    // Frame Warp (`crate::framewarp`), `frame_warp_fg = real` (vodka's): the
-    // title's picture, once generated from, turned by the look input since
-    // its camera; the generated ones are not.
-    let warp = if crate::framewarp::active() {
-        use crate::framewarp::{FgMode, Kind, Unwarped, note_unwarped};
-        match crate::framewarp::fg_mode() {
-            FgMode::Off => {
-                note_unwarped(Kind::Title, Unwarped::FgOff, 1);
-                note_unwarped(Kind::Generated, Unwarped::FgOff, u64::from(each));
-                None
-            }
-            FgMode::Real | FgMode::All => {
-                note_unwarped(Kind::Generated, Unwarped::FgReal, u64::from(each));
-                let frame = crate::framewarp::WarpFrameInputs {
-                    depth: inputs.copies.depth.clone(),
-                    depth_size: inputs.render,
-                    depth_inverted: inputs.depth_inverted,
-                    reset,
-                    view,
-                    consumed: inputs.consumed,
-                };
-                crate::framewarp::plan_real(over.len(), frame, size, format)
-            }
-        }
+    // Frame Warp (`crate::framewarp`): the pacer turns this frame's pictures
+    // at their shows, reading the frame's depth from our copy for this set
+    // (the title's next frame writes the generation's again before then).
+    let warp_depth = if crate::framewarp::active()
+        && crate::framewarp::fg_mode() != crate::framewarp::FgMode::Off
+        && !over.is_empty()
+    {
+        p.warp_depth_for(slot, &inputs.copies.depth)
     } else {
         None
     };
-    let mut warp_held = None;
     let ran = p.run(host, CARD_KEPT, after, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
         }
         copy_in(list, shown, over, &pictures, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if let Some(depth) = &warp_depth {
+            // SAFETY: an open list of ours; both copies ours, at rest, and
+            // left there.
+            unsafe {
+                list.ResourceBarrier(&[
+                    transition(&inputs.copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    transition(depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+                ]);
+                list.CopyResource(depth, &inputs.copies.depth);
+                list.ResourceBarrier(&[
+                    transition(&inputs.copies.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, INPUT_REST),
+                    transition(depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+                ]);
+            }
+        }
         // SAFETY: an open list of ours; our pictures in their states of
         // rest (the title's in `NON_PIXEL_SHADER_RESOURCE`), which they are
         // left in.
@@ -3725,17 +3784,11 @@ pub(crate) fn present(
                     )]);
                 }
             }
-            if let Some(plan) = warp {
-                warp_held = Some(crate::framewarp::record_real(host, list, plan, &pictures.kept, size, format));
-            }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
-    if let Some(held) = warp_held {
-        p.retire(held);
-    }
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -3798,7 +3851,16 @@ pub(crate) fn present(
     // Shown by the pacer, in the card's time: the generated pictures, then
     // the title's own, at even steps from when the first is in the window.
     let made_by = p.sent;
-    p.frames.push_back(Frame { pictures, set: slot, made_by, each: generated });
+    let aim = crate::framewarp::frame_aim(
+        view,
+        inputs.consumed,
+        inputs.reset,
+        reset,
+        warp_depth.map(|depth| (depth, inputs.render, inputs.depth_inverted)),
+        generated,
+        over.len(),
+    );
+    p.frames.push_back(Frame { pictures, set: slot, made_by, each: generated, aim });
     p.slot ^= 1;
     drop(presenting);
     WAITING.notify_one();

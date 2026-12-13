@@ -18,16 +18,18 @@
 //! `LARP_FRAME_WARP=on`, the variable winning ([`configure`]). Without frame
 //! generation the title's picture is turned in the present's copy
 //! (`crate::host`); under larp's frame generation (`crate::dlssfg`),
-//! `frame_warp_fg` / `LARP_FRAME_WARP_FG` says which pictures ([`FgMode`]).
-//! Streamline's frame generation (`crate::slfg`) is left out: vodka warps
-//! there, but larp runs its own.
+//! `frame_warp_fg` / `LARP_FRAME_WARP_FG` says which pictures ([`FgMode`]),
+//! each turned by the pacer at its show (`record_show`), a generated one
+//! from the camera between its two frames that it stands for
+//! (`interp_view`). Streamline's frame generation (`crate::slfg`) is left
+//! out: vodka warps there, but larp runs its own.
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -253,9 +255,12 @@ fn start_line(fg_each: u32) -> String {
             fg_each,
             match fg_mode() {
                 FgMode::Off => "frame_warp_fg = off, nothing is warped while it runs",
-                FgMode::Real | FgMode::All =>
-                    "the title's pictures are warped where frame generation copies them, after generating from them; \
-                     generated pictures are not",
+                FgMode::Real =>
+                    "frame_warp_fg = real, the title's own pictures are warped at their show, before the interface \
+                     planes; generated pictures are not",
+                FgMode::All =>
+                    "frame_warp_fg = all, every picture is warped at its show, before the interface planes, each from \
+                     the camera it stands for",
             }
         )
     };
@@ -643,11 +648,15 @@ impl PoseTracker {
         self.consumed.stick_ts = ts_ns;
     }
 
-    fn predict(&mut self, view: &View, c: ConsumedInput, now: u64, delay: u64, reset: bool) -> Prediction {
+    /// Learns from the step to the title's frame `view`, whose input is `c`:
+    /// the calibrators, the orbit and the frame-rate budget. The step, with
+    /// the frame before; none for a cut (`reset`, a lock, another camera or
+    /// zoom, a jump), which starts the learning anew.
+    fn observe(&mut self, view: &View, c: ConsumedInput, reset: bool) -> Option<Step> {
         let prev = self.prev_view.zip(self.prev_consumed);
         self.prev_view = Some(*view);
         self.prev_consumed = Some(c);
-        let Some((v, p)) = prev else { return Prediction::default() };
+        let (v, p) = prev?;
         let (yaw, pitch, jump) = observed_camera_delta(&v, view);
         let dt = c.frame_ns.saturating_sub(p.frame_ns);
         if reset
@@ -664,12 +673,10 @@ impl PoseTracker {
             for a in [&mut self.mouse_yaw, &mut self.mouse_pitch, &mut self.stick_yaw, &mut self.stick_pitch] {
                 a.reset();
             }
-            return Prediction::default();
+            return None;
         }
         let mouse = [(c.mouse_x - p.mouse_x) as f64, (c.mouse_y - p.mouse_y) as f64];
         let stick = [(c.stick_x - p.stick_x) as f64 / STICK_SCALE, (c.stick_y - p.stick_y) as f64 / STICK_SCALE];
-        let observed = [yaw, pitch];
-        let error = [yaw - self.correction[0], pitch - self.correction[1]];
         if stick == [0.0; 2] {
             self.mouse_yaw.observe_mouse(mouse[0], yaw, c.scale[0], p.scale[0]);
             self.mouse_pitch.observe_mouse(mouse[1], pitch, c.scale[1], p.scale[1]);
@@ -682,6 +689,18 @@ impl PoseTracker {
         if !c.first && !c.vehicle {
             self.orbit.observe(&v, view, input_turn);
         }
+        // Reduce the spatial budget at longer native frame intervals.
+        let seconds = c.frame_ns.saturating_sub(p.frame_ns) as f64 * 1e-9;
+        let time_gain = (0.0167 / seconds).clamp(0.45, 1.0);
+        self.budget += (time_gain - self.budget) * 0.2;
+        Some(Step { earlier: (v, p), seconds, mouse, stick, observed: [yaw, pitch] })
+    }
+
+    fn predict(&mut self, view: &View, c: ConsumedInput, now: u64, delay: u64, reset: bool) -> Prediction {
+        let Some(Step { seconds, mouse, stick, observed, .. }) = self.observe(view, c, reset) else {
+            return Prediction::default();
+        };
+        let error = [observed[0] - self.correction[0], observed[1] - self.correction[1]];
         // Prefer a newer validated viewport if the render thread has advanced.
         // Its consumed watermark replaces the old one for the residual only.
         let newer = self.latest.filter(|(n, b)| {
@@ -726,9 +745,8 @@ impl PoseTracker {
                 raw[i] += axes[i].weighted_scale() * units[i];
             }
         }
-        // Reduce the spatial budget at longer native frame intervals. Smooth
-        // changes to the correction, never the underlying rendered camera.
-        let seconds = dt as f64 * 1e-9;
+        // Smooth changes to the correction, never the underlying rendered
+        // camera (the budget follows the frame rate: `observe`).
         let response = if c.first {
             0.006
         } else if c.vehicle {
@@ -737,8 +755,6 @@ impl PoseTracker {
             0.013
         };
         let alpha = 1.0 - (-seconds / response).exp();
-        let time_gain = (0.0167 / seconds).clamp(0.45, 1.0);
-        self.budget += (time_gain - self.budget) * 0.2;
         let limit = self.limit(view, c);
         let goal = radial_clamp(raw, limit);
         for i in 0..2 {
@@ -769,6 +785,50 @@ impl PoseTracker {
         }
     }
 
+    /// The aim at `now` of a picture that shows the camera `base`, whose
+    /// input is `mark` (the title frame's, or between two frames' for a
+    /// generated picture), of the title frame whose input is `c`: the look
+    /// input since `mark`, turned by the calibrators, within the budget,
+    /// about the orbit. The turned camera, the turn in degrees, which input
+    /// there was and the age of the newest sample read.
+    fn aim_at(&self, base: &View, mark: Mark, c: ConsumedInput, now: u64, delay: u64) -> (View, f64, Look, Option<f64>) {
+        // A device whose input the camera last took this long ago is not
+        // turning it (vodka's 100 ms is under two frames at 13 fps).
+        const FRESH_NS: u64 = 250_000_000;
+        let (mx, my) = if delay == 0 { self.live_mouse } else { self.live_mouse_at(now.saturating_sub(delay), c) };
+        let mut remaining = [mx as f64 - mark.mouse[0], my as f64 - mark.mouse[1]];
+        let mut pad = [
+            self.live_stick.0 as f64 / STICK_SCALE - mark.stick[0],
+            self.live_stick.1 as f64 / STICK_SCALE - mark.stick[1],
+        ];
+        let elapsed = now.saturating_sub(self.stick_last_ts_ns);
+        if self.stick_last_ts_ns != 0 && elapsed < 50_000_000 {
+            let (sx, sy) = stick_curve(self.stick_rx, self.stick_ry);
+            let seconds = elapsed.min(35_000_000) as f64 * 1e-9;
+            pad[0] += sx * seconds;
+            pad[1] += sy * seconds;
+        }
+        if c.mouse_ts == 0 || now.saturating_sub(c.mouse_ts) >= FRESH_NS {
+            remaining = [0.0; 2];
+        }
+        if c.stick_ts == 0 || now.saturating_sub(c.stick_ts) >= FRESH_NS {
+            pad = [0.0; 2];
+        }
+        let look = Look { mouse: remaining != [0.0; 2], pad: pad != [0.0; 2] };
+        let raw = [
+            self.mouse_yaw.weighted_scale() * remaining[0] + self.stick_yaw.weighted_scale() * pad[0],
+            self.mouse_pitch.weighted_scale() * remaining[1] + self.stick_pitch.weighted_scale() * pad[1],
+        ];
+        let [yaw, pitch] = radial_clamp(raw, self.limit(base, c));
+        let sampled = self.sampled_at(now, delay);
+        (
+            orbit_view(base, yaw, pitch, self.orbit.effective()),
+            yaw.hypot(pitch).to_degrees(),
+            look,
+            (sampled != 0).then(|| now.saturating_sub(sampled) as f64 * 1e-6),
+        )
+    }
+
     /// The angle budget (radians) of a turn from `view`, whose input is `c`:
     /// [`MAX_DEG_BITS`] for the camera's kind (first person, vehicle, third
     /// person), the frame rate ([`PoseTracker::budget`]) and the zoom.
@@ -793,6 +853,42 @@ impl PoseTracker {
             self.stick_yaw.state(),
             self.stick_pitch.state()
         )
+    }
+}
+
+/// One step between two of the title's frames ([`PoseTracker::observe`]).
+struct Step {
+    /// The frame before: its camera and its input.
+    earlier: (View, ConsumedInput),
+    seconds: f64,
+    /// Mouse counts and stick-seconds taken between the two.
+    mouse: [f64; 2],
+    stick: [f64; 2],
+    /// The camera's turn, yaw and pitch.
+    observed: [f64; 2],
+}
+
+/// The look input a picture's camera had taken: mouse counts and
+/// stick-seconds, between two frames' for a generated picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Mark {
+    mouse: [f64; 2],
+    stick: [f64; 2],
+}
+
+impl Mark {
+    fn of(c: ConsumedInput) -> Mark {
+        Mark {
+            mouse: [c.mouse_x as f64, c.mouse_y as f64],
+            stick: [c.stick_x as f64 / STICK_SCALE, c.stick_y as f64 / STICK_SCALE],
+        }
+    }
+
+    /// `t` of the way from `a`'s to `b`'s.
+    fn between(a: ConsumedInput, b: ConsumedInput, t: f64) -> Mark {
+        let (a, b) = (Mark::of(a), Mark::of(b));
+        let lerp = |x: [f64; 2], y: [f64; 2]| [x[0] + (y[0] - x[0]) * t, x[1] + (y[1] - x[1]) * t];
+        Mark { mouse: lerp(a.mouse, b.mouse), stick: lerp(a.stick, b.stick) }
     }
 }
 
@@ -966,6 +1062,30 @@ fn orbit_view(rendered: &View, yaw_right_rad: f64, pitch_up_rad: f64, radius: f6
     let gain = 0.05 / dot3(shift, shift).sqrt().max(0.05);
     let pos0: [f64; 3] = std::array::from_fn(|i| pos0[i] + gain * shift[i]);
     with_axes(rendered, right2, up2, back2, pos0)
+}
+
+/// The camera between `a` (at 0) and `b` (at 1) at `t`: the rotation that
+/// takes `a`'s axes to `b`'s, `t` of its angle about its axis (a slerp,
+/// whichever hand the axes are), and `t` of the way from `a`'s position to
+/// `b`'s; `b`'s projection.
+fn interp_view(a: &View, b: &View, t: f64) -> View {
+    let axes = |v: &View| [axis(v, 0), axis(v, 1), axis(v, 2)];
+    let (from, to) = (axes(a), axes(b));
+    // Q = sum over the axes of to_i from_i^T: Q from_j = to_j.
+    let q: [[f64; 3]; 3] = std::array::from_fn(|r| std::array::from_fn(|k| (0..3).map(|i| to[i][r] * from[i][k]).sum()));
+    let cos = ((q[0][0] + q[1][1] + q[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0);
+    // Q - Q^T = 2 sin(angle) [axis]x.
+    let skew = [q[2][1] - q[1][2], q[0][2] - q[2][0], q[1][0] - q[0][1]];
+    let twice_sin = dot3(skew, skew).sqrt();
+    let turned = if twice_sin < 1e-12 {
+        from
+    } else {
+        let k = skew.map(|x| x / twice_sin);
+        let angle = cos.acos();
+        from.map(|x| rotate_axis(x, k, t * angle))
+    };
+    let at: [f64; 3] = std::array::from_fn(|i| a.to_world[3][i] + (b.to_world[3][i] - a.to_world[3][i]) * t);
+    with_axes(b, turned[0], turned[1], turned[2], at)
 }
 
 /// `like`'s projection with these axes and position.
@@ -1409,6 +1529,9 @@ pub(crate) enum Unwarped {
     FgOff,
     /// A generated picture under `frame_warp_fg = real`.
     FgReal,
+    /// The look is not the player's (the layer's menu, a wheel) or the
+    /// camera changed kind since the frame.
+    Locked,
 }
 
 impl Unwarped {
@@ -1422,12 +1545,13 @@ impl Unwarped {
             Unwarped::ReadBack => "read back at once",
             Unwarped::FgOff => "frame_warp_fg = off",
             Unwarped::FgReal => "generated, frame_warp_fg = real",
+            Unwarped::Locked => "look locked or camera changed",
         }
     }
 
     /// Not asked for: a WARN says it.
     fn failure(self) -> bool {
-        !matches!(self, Unwarped::ReadBack | Unwarped::FgOff | Unwarped::FgReal)
+        !matches!(self, Unwarped::ReadBack | Unwarped::FgOff | Unwarped::FgReal | Unwarped::Locked)
     }
 }
 
@@ -1676,7 +1800,8 @@ fn warp(
     color: &ID3D12Resource,
     size: [u32; 2],
     format: DXGI_FORMAT,
-    inputs: &WarpFrameInputs,
+    depth: (&ID3D12Resource, [u32; 2], bool),
+    rendered: &View,
     target: &View,
 ) -> Result<ID3D12Resource, Unwarped> {
     lane.ready()?;
@@ -1688,17 +1813,7 @@ fn warp(
     // SAFETY: an open list of ours; our textures in their states of rest.
     unsafe { list.ResourceBarrier(&[transition(&out, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]) };
     let done = lane.ngx.as_mut().ok_or(Unwarped::NoFeature).and_then(|ngx| {
-        ngx.evaluate(
-            list,
-            color,
-            &inputs.depth,
-            &out,
-            size,
-            inputs.depth_size,
-            inputs.depth_inverted,
-            target,
-            &inputs.view,
-        )
+        ngx.evaluate(list, color, depth.0, &out, size, depth.1, depth.2, target, rendered)
     });
     // SAFETY: as above.
     unsafe { list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST)]) };
@@ -1857,7 +1972,9 @@ pub(crate) fn record_direct(
         list.CopyResource(&src, title);
         list.ResourceBarrier(&[transition(&src, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
     }
-    let result = warp(lane, host, list, false, Kind::Title, &src, size, format, &plan.inputs, &plan.aimed.target);
+    let inputs = &plan.inputs;
+    let depth = (&inputs.depth, inputs.depth_size, inputs.depth_inverted);
+    let result = warp(lane, host, list, false, Kind::Title, &src, size, format, depth, &inputs.view, &plan.aimed.target);
     drop(lanes);
     let shown = match result {
         Ok(out) => {
@@ -1872,79 +1989,151 @@ pub(crate) fn record_direct(
     Some((shown.clone(), Box::new((src, shown, plan.inputs.depth))))
 }
 
-/// Under frame generation, `frame_warp_fg = real` (vodka's): the warp of the
-/// title's picture where frame generation copies it (`size`, `format`;
-/// `planes_over` planes go over it), aimed now, if one is due.
-pub(crate) fn plan_real(
+/// The lane of the lists that show frame generation's pictures.
+const SHOWS: usize = 1;
+
+/// Under frame generation (`frame_warp_fg` real or all): what the pacer's
+/// warps of a title frame's pictures need. The depth is our copy of the
+/// frame's for its set of pictures (`crate::dlssfg`), which the title's next
+/// frame does not write.
+pub(crate) struct FrameAim {
+    depth: ID3D12Resource,
+    depth_size: [u32; 2],
+    depth_inverted: bool,
+    view: View,
+    consumed: ConsumedInput,
+    /// The frame before, its camera and input, where the step from it was
+    /// no cut: the generated pictures stand between the two.
+    earlier: Option<(View, ConsumedInput)>,
+    /// Generated pictures shown before the title's.
+    each: u32,
+    fg: FgMode,
+}
+
+/// Under frame generation, at a frame of the title's (its camera `view`,
+/// input `consumed`; `cut` where the title's camera cuts, `anew` where the
+/// generation starts anew and its pictures stand for this camera): learns
+/// from its camera, and gives what its pictures' warps need, `depth` our
+/// copy of its depth (`depth_size`, inverted or not; none: no warp),
+/// `generated` pictures shown before its own, `planes_over` planes laid
+/// over each.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn frame_aim(
+    view: View,
+    consumed: ConsumedInput,
+    cut: bool,
+    anew: bool,
+    depth: Option<(ID3D12Resource, [u32; 2], bool)>,
+    generated: u32,
     planes_over: usize,
-    inputs: WarpFrameInputs,
-    size: [u32; 2],
-    format: DXGI_FORMAT,
-) -> Option<Plan> {
+) -> Option<Arc<FrameAim>> {
     if !active() {
         return None;
     }
-    let aimed = aim(&inputs, Kind::Title);
+    let fg = fg_mode();
+    if fg == FgMode::Off {
+        note_unwarped(Kind::Title, Unwarped::FgOff, 1);
+        note_unwarped(Kind::Generated, Unwarped::FgOff, u64::from(generated));
+        return None;
+    }
+    let reset = cut
+        || look_locked()
+        || consumed.generation != GENERATION.load(Acquire)
+        || consumed.first != FIRST_PERSON.load(Relaxed)
+        || consumed.vehicle != VEHICLE.load(Relaxed);
+    let earlier = pose().observe(&view, consumed, reset).map(|step| step.earlier).filter(|_| !anew);
+    let generated_why = if fg == FgMode::Real { Unwarped::FgReal } else { Unwarped::Interface };
     if planes_over == 0 {
         note_unwarped(Kind::Title, Unwarped::Interface, 1);
+        note_unwarped(Kind::Generated, generated_why, u64::from(generated));
         return None;
     }
-    if aimed.angle_deg < STILL_DEG {
-        count(Kind::Title, |c| c.still += 1);
+    let Some((depth, depth_size, depth_inverted)) = depth else {
+        note_unwarped(Kind::Title, Unwarped::NoTexture, 1);
+        note_unwarped(Kind::Generated, Unwarped::NoTexture, u64::from(generated));
         return None;
-    }
-    let ready = {
-        let mut lanes = lanes();
-        let lane = &mut lanes[GRAPHICS];
-        lane.ready().and_then(|()| ensure(&mut lane.out, size, format, true).map(|_| ()).ok_or(Unwarped::NoTexture))
     };
-    if let Err(why) = ready {
-        note_unwarped(Kind::Title, why, 1);
-        return None;
-    }
-    Some(Plan { inputs, aimed })
+    Some(Arc::new(FrameAim { depth, depth_size, depth_inverted, view, consumed, earlier, each: generated, fg }))
 }
 
-/// Records `plan` on `list`, after frame generation has read `kept` (ours,
-/// in a shader's read outside the pixel stage, left there): `kept` warped
-/// and the warp copied back into it. What the list holds until it has run.
-pub(crate) fn record_real(
+/// At its show (`crate::dlssfg`'s pacer), right before its planes: records
+/// on `list` the warp of a picture of `aim`'s frame, `color` (ours, of
+/// `size` and `format`, in `rest`, left there), aimed at the look input now.
+/// The title's own picture (`generated` none) stands for the frame's camera;
+/// generated picture `i` for the camera (i + 1) / (each + 1) of the way from
+/// the frame before's, and for the input between theirs. `present_queue`:
+/// the list goes to the present queue. The warp's output, readable by a
+/// copy and a pixel shader; none: the picture is shown as it is.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_show(
     host: &Host,
     list: &ID3D12GraphicsCommandList,
-    plan: Plan,
-    kept: &ID3D12Resource,
+    present_queue: bool,
+    aim: &FrameAim,
+    color: &ID3D12Resource,
+    rest: D3D12_RESOURCE_STATES,
+    generated: Option<usize>,
     size: [u32; 2],
     format: DXGI_FORMAT,
-) -> Box<dyn std::any::Any + Send> {
-    let mut lanes = lanes();
-    let lane = &mut lanes[GRAPHICS];
-    // SAFETY: an open list of ours; `kept` in the state the caller says.
-    unsafe {
-        list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, REST)]);
+) -> Option<ID3D12Resource> {
+    if !active() {
+        return None;
     }
-    let result = warp(lane, host, list, false, Kind::Title, kept, size, format, &plan.inputs, &plan.aimed.target);
+    let kind = if generated.is_some() { Kind::Generated } else { Kind::Title };
+    if aim.fg == FgMode::Real && generated.is_some() {
+        note_unwarped(kind, Unwarped::FgReal, 1);
+        return None;
+    }
+    let now = now_ns();
+    let c = aim.consumed;
+    if look_locked()
+        || c.generation != GENERATION.load(Acquire)
+        || c.first != FIRST_PERSON.load(Relaxed)
+        || c.vehicle != VEHICLE.load(Relaxed)
+    {
+        note_unwarped(kind, Unwarped::Locked, 1);
+        return None;
+    }
+    let t = generated.map_or(1.0, |i| (i as f64 + 1.0) / (f64::from(aim.each) + 1.0));
+    let (base, mark) = match (&aim.earlier, generated) {
+        (Some((v0, c0)), Some(_)) => (interp_view(v0, &aim.view, t), Mark::between(*c0, c, t)),
+        _ => (aim.view, Mark::of(c)),
+    };
+    let delay = (f64::from(f32::from_bits(INPUT_DELAY_MS_BITS.load(Relaxed))) * 1_000_000.0) as u64;
+    let (target, angle_deg, look, aim_age_ms) = pose().aim_at(&base, mark, c, now, delay);
+    count(kind, |counts| counts.look(look));
+    if angle_deg < STILL_DEG {
+        count(kind, |counts| counts.still += 1);
+        return None;
+    }
+    let aimed = Aimed { target, angle_deg, aim_age_ms, camera_age_ms: now.saturating_sub(c.frame_ns) as f64 * 1e-6 };
+    let mut lanes = lanes();
+    let lane = &mut lanes[SHOWS];
+    if let Err(why) = lane.ready() {
+        note_unwarped(kind, why, 1);
+        return None;
+    }
+    if rest != REST {
+        // SAFETY: an open list of ours; `color` ours, in `rest`.
+        unsafe { list.ResourceBarrier(&[transition(color, rest, REST)]) };
+    }
+    let depth = (&aim.depth, aim.depth_size, aim.depth_inverted);
+    let result = warp(lane, host, list, present_queue, kind, color, size, format, depth, &base, &aimed.target);
+    if rest != REST {
+        // SAFETY: as above.
+        unsafe { list.ResourceBarrier(&[transition(color, REST, rest)]) };
+    }
     drop(lanes);
-    let out = match result {
+    match result {
         Ok(out) => {
-            // SAFETY: as above; the output at rest, which a copy reads.
-            unsafe {
-                list.ResourceBarrier(&[transition(kept, REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(kept, &out);
-                list.ResourceBarrier(&[transition(kept, D3D12_RESOURCE_STATE_COPY_DEST, REST)]);
-            }
-            warped(Kind::Title, &plan.aimed);
+            warped(kind, &aimed);
             Some(out)
         }
         Err(why) => {
-            note_unwarped(Kind::Title, why, 1);
+            note_unwarped(kind, why, 1);
             None
         }
-    };
-    // SAFETY: as above.
-    unsafe {
-        list.ResourceBarrier(&[transition(kept, REST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
     }
-    Box::new((out, plan.inputs.depth))
 }
 
 #[cfg(test)]
@@ -2232,6 +2421,92 @@ mod tests {
         let [yaw, pitch] = run(1.0);
         assert!((yaw - want).abs() < 1e-9, "yaw {yaw}, want {want}");
         assert_eq!(pitch, 0.0);
+    }
+
+    #[test]
+    fn the_interpolated_camera_runs_from_one_frame_to_the_next() {
+        let a = test_view([1.0, 2.0, 3.0], 0.3, -0.2);
+        let b = orbit_view(&a, 0.04, 0.02, 0.0);
+        let mut b = b;
+        b.to_world[3] = [5.0, 2.0, 1.0, 1.0];
+        b = with_axes(&b, axis(&b, 0), axis(&b, 1), axis(&b, 2), [5.0, 2.0, 1.0]);
+        for (t, want) in [(0.0, &a), (1.0, &b)] {
+            let v = interp_view(&a, &b, t);
+            for r in 0..4 {
+                for k in 0..4 {
+                    assert!((v.to_world[r][k] - want.to_world[r][k]).abs() < 1e-12, "t {t} row {r}");
+                    assert!((v.from_world[r][k] - want.from_world[r][k]).abs() < 1e-12, "t {t} row {r}");
+                }
+            }
+        }
+        // A pure yaw of 0.04 about world Z, a third of the way: 0.04 / 3;
+        // the position a third of the way from (1, 2, 3) to (5, 2, 1).
+        let c = orbit_view(&a, 0.04, 0.0, 0.0);
+        let third = interp_view(&a, &c, 1.0 / 3.0);
+        let (yaw, pitch, _) = observed_camera_delta(&a, &third);
+        assert!((yaw - 0.04 / 3.0).abs() < 1e-12 && pitch.abs() < 1e-12, "{yaw} {pitch}");
+        let moved = interp_view(&a, &b, 0.25);
+        assert_eq!(axis(&moved, 3), [2.0, 2.0, 2.5]);
+    }
+
+    #[test]
+    fn a_generated_picture_takes_the_input_between_its_two_frames() {
+        let a = ConsumedInput { mouse_x: 10, mouse_y: -6, stick_x: 0, stick_y: 3_000_000, ..Default::default() };
+        let b = ConsumedInput { mouse_x: 40, mouse_y: 0, stick_x: 600_000, stick_y: 0, ..Default::default() };
+        // A third of the way: 10 + 30 / 3 = 20, -6 + 6 / 3 = -4; sticks
+        // 0.6 / 3 = 0.2 and 3 - 3 / 3 = 2 stick-seconds.
+        let m = Mark::between(a, b, 1.0 / 3.0);
+        assert!((m.mouse[0] - 20.0).abs() < 1e-12 && (m.mouse[1] + 4.0).abs() < 1e-12, "{m:?}");
+        assert!((m.stick[0] - 0.2).abs() < 1e-12 && (m.stick[1] - 2.0).abs() < 1e-12, "{m:?}");
+        assert_eq!(Mark::between(a, b, 1.0), Mark::of(b));
+        // Shown with no input after frame b, picture 0 of 2 (t = 1/3) is
+        // turned by what came between its mark and b's: 20 counts at a
+        // trusted 0.0005 radians a count, 0.01 radians, under the knee of
+        // the first person limit (1.9 degrees times the starting budget 0.7:
+        // 0.02321 radians, knee 0.01741); the title's picture not at all.
+        let mut t = PoseTracker::new();
+        for _ in 0..20 {
+            t.mouse_yaw.measure(20.0, 20.0 * 0.0005);
+        }
+        let ms = 1_000_000u64;
+        t.push_mouse(5 * ms, 40, 0);
+        t.consume_mouse(6 * ms);
+        let c = ConsumedInput { first: true, frame_ns: 7 * ms, ..t.consumed };
+        let v = test_view([0.0; 3], 0.0, 0.0);
+        let (_, deg, look, _) = t.aim_at(&v, Mark::between(a, c, 1.0 / 3.0), c, 20 * ms, 0);
+        assert!((deg - 0.01f64.to_degrees()).abs() < 1e-9, "{deg}");
+        assert!(look.mouse && !look.pad);
+        let (_, deg, look, _) = t.aim_at(&v, Mark::of(c), c, 20 * ms, 0);
+        assert_eq!((deg, look), (0.0, Look::default()));
+    }
+
+    #[test]
+    fn a_scripted_right_stick_step_turns_the_picture_at_its_show() {
+        // The pacer's aim (`frame_warp_fg` real or all): the frame's camera
+        // took its input with the stick at rest; the script's step comes
+        // after, before the show.
+        let ms = 1_000_000u64;
+        let run = |stick_x: f32| {
+            let mut t = PoseTracker::new();
+            t.stick_yaw = trusted_stick(2.0);
+            t.record_stick_at(100 * ms, 0.0, 0.0);
+            let c = ConsumedInput { first: true, frame_ns: 100 * ms, ..t.consumed };
+            t.record_stick_at(108 * ms, stick_x, 0.0);
+            t.record_stick_at(116 * ms, stick_x, 0.0);
+            let v = test_view([0.0; 3], 0.0, 0.0);
+            let (target, deg, look, age) = t.aim_at(&v, Mark::of(c), c, 116 * ms, 0);
+            (observed_camera_delta(&v, &target).0, deg, look, age)
+        };
+        let (yaw, _, look, age) = run(0.0);
+        assert_eq!((yaw, look), (0.0, Look::default()));
+        assert_eq!(age, Some(0.0));
+        // By hand: 8 ms at 1 (shaped to 1) is 0.008 stick-seconds, at 2
+        // radians a stick-second 0.016 radians to the right, under the knee
+        // (0.01741): taken whole, no smoothing at a show.
+        let (yaw, deg, look, _) = run(1.0);
+        assert!((yaw - 0.016).abs() < 1e-9, "{yaw}");
+        assert!((deg - 0.016f64.to_degrees()).abs() < 1e-9);
+        assert!(look.pad && !look.mouse);
     }
 
     #[test]
