@@ -12,7 +12,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
 
-use super::{Pick, QUEUED, State, file, save, share, state};
+use super::{Pick, QUEUED, State, file, save, save_choice, share, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -909,8 +909,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let (was, def) = (opt.text(opt.wanted), opt.def);
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
-    s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
+    let saved = match save_choice(&s.path, &mut s.file, def.key, text, def.page) {
         Ok(()) => format!("written to {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };

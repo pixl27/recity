@@ -722,6 +722,46 @@ mod layer_tests {
         assert_eq!(menu.as_deref(), Some("series-s"));
     }
 
+    /// F10's change goes into the settings file as it is on disk: an edit
+    /// made since the file was read (the launcher's, or by hand) stays, and
+    /// the menu's copy is then what was written (vodka v0.7.0). With no file
+    /// the menu's copy is written; one that cannot be read is not written
+    /// over.
+    #[test]
+    fn a_menu_change_keeps_what_was_written_to_the_file_meanwhile() {
+        use larp_game::settings::Page;
+        let dir = std::env::temp_dir().join(format!("larp-settings-choice-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("settings.ini");
+        let read = "[picture]\nalpha = 1\nbeta = 2\n";
+        std::fs::write(&path, read).unwrap();
+        let mut copy = file::File::parse(read);
+        // Meanwhile the launcher changes one key and adds another, with CRLF.
+        std::fs::write(&path, "[picture]\r\nalpha = 1\r\nbeta = 3 ; launcher\r\ngamma = on\r\n").unwrap();
+        let changed = super::save_choice(&path, &mut copy, "alpha", "5", Page::Picture);
+        let after_edit = std::fs::read_to_string(&path).unwrap();
+        let copy_after_edit = copy.text();
+
+        std::fs::remove_file(&path).unwrap();
+        let without_file = super::save_choice(&path, &mut copy, "beta", "4", Page::Picture);
+        let recreated = std::fs::read_to_string(&path).unwrap();
+
+        let unreadable = dir.join("a folder");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let refused = super::save_choice(&unreadable, &mut copy, "alpha", "6", Page::Picture);
+        let left = (unreadable.is_dir(), copy.text());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        changed.unwrap();
+        assert_eq!(after_edit, "[picture]\nalpha = 5\nbeta = 3 ; launcher\ngamma = on\n");
+        assert_eq!(copy_after_edit, after_edit);
+        without_file.unwrap();
+        assert_eq!(recreated, "[picture]\nalpha = 5\nbeta = 4 ; launcher\ngamma = on\n");
+        assert!(refused.is_err());
+        assert_eq!(left, (true, "[picture]\nalpha = 6\nbeta = 4 ; launcher\ngamma = on\n".to_owned()));
+    }
+
     #[test]
     fn layer_keys_are_no_menu_options_and_the_default_file_has_each() {
         let text = file::default_text();
@@ -755,6 +795,33 @@ fn save(path: &Path, text: &str) -> std::io::Result<()> {
     let new = path.with_extension("ini.new");
     std::fs::write(&new, text)?;
     std::fs::rename(&new, path)
+}
+
+/// The menu's choice `key = value` written to the settings file at `path`,
+/// set in the file as it is on disk now: what the launcher or a hand edit
+/// changed in it since it was read stays (vodka v0.7.0). `file` is then
+/// what was written. With no file on disk, `file` is written; a file that
+/// cannot be read is not written over (the choice is kept in `file`, and
+/// the error returned).
+fn save_choice(
+    path: &Path,
+    file: &mut file::File,
+    key: &str,
+    value: &str,
+    page: larp_game::settings::Page,
+) -> std::io::Result<()> {
+    let mut now = match read_text(path) {
+        Ok(text) => file::File::parse(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => file::File::parse(&file.text()),
+        Err(e) => {
+            file.set(key, value, page);
+            return Err(e);
+        }
+    };
+    now.set(key, value, page);
+    let saved = save(path, &now.text());
+    *file = now;
+    saved
 }
 
 /// Reads the settings file at `path`, writing it with its defaults first
