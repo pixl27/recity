@@ -34,7 +34,8 @@ public partial class MainWindow : Window
     // Whether dlssg_for_sm86 is beside larp.exe (DlssFg), and its XeSS kernels, read once when the window opens.
     bool dlssFg, xessFg;
     const string XessFgTip = "Intel XeSS-FG par le même proxy (dlssg_for_sm86). Mesuré le 12/12 : mêmes fps et même délai que DLSS, 0,3 à 0,4 ms de carte en moins par image du jeu ; aux virages un halo doux au lieu des bords en escalier de DLSS";
-    const string DlssFgTip = "DLSS Frame Generation sur la RTX 3060 Ti par dlssg_for_sm86 (proxy winmm.dll à côté de larp.exe)";
+    const string AutoTimesTip = "larp choisit pendant la partie : 4x quand le jeu passe sous 21 images par seconde, 3x au-dessus de 23. Mesuré ici (XeSS, 13/12) : changement sans à-coup (écart le plus long 23 à 32 ms, comme en 3x), 81 à 85 images affichées par seconde en 4x au lieu de 60 à 20 fps du jeu, mêmes fps du jeu qu'en 3x";
+    const string DlssFgTip ="DLSS Frame Generation sur la RTX 3060 Ti par dlssg_for_sm86 (proxy winmm.dll à côté de larp.exe)";
     // NVIDIA's shader heap: its choices, the card, and whether a change is being made.
     readonly List<RadioButton> heapButtons = new();
     NvHeap.Card? card;
@@ -207,6 +208,7 @@ public partial class MainWindow : Window
             ("2x", "2x", true, "Une image créée par image du jeu. Mesuré ici en marchant : 55 images affichées par seconde, l'image du jeu montrée 17 ms après qu'elle est prête"),
             ("3x", "3x", true, "Deux images créées : 81 affichées par seconde, pour environ 6 ms de délai et 1 ms par image du jeu en plus"),
             ("4x", "4x", true, "Trois images créées : 105 par seconde, plus que les 100 Hz de ton écran ; 10 ms de délai de plus qu'en 2x"),
+            ("auto", "Auto", true, AutoTimesTip),
         };
         if (c.Times is "5x" or "6x") times.Add((c.Times, c.Times, true, "Choisi dans le fichier : DLSS seulement"));
         Row(RowTimes, "Images affichées par image du jeu", "Pour DLSS et XeSS ; FSR en crée toujours une. Plus haut : plus fluide à l'œil, un peu plus de délai à la manette.",
@@ -321,7 +323,7 @@ public partial class MainWindow : Window
             });
         }
         Chip(c.Fps == "default" ? "FPS du jeu" : $"{c.Fps} FPS");
-        Chip(c.Upscaler == "off" ? "Sans FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => $"DLSS FG {c.Times}", "xess" => $"XeSS FG {c.Times}", _ => "Sans FG" });
+        Chip(c.Upscaler == "off" ? "Sans FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => $"DLSS FG {(c.Times == "auto" ? "Auto" : c.Times)}", "xess" => $"XeSS FG {(c.Times == "auto" ? "Auto" : c.Times)}", _ => "Sans FG" });
         if (c.Upscaler != "off" && c.Fg != "off" && c.More("frame_pacing") is not ("off" or "default"))
             Chip(c.More("frame_pacing") == "auto" ? "Cadence auto" : $"Tenu {c.More("frame_pacing")}");
         Chip(c.Vsync ? "VSync" : "Sans VSync");

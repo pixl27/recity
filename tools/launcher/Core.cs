@@ -343,7 +343,7 @@ public sealed class Choices
         foreach (var key in MoreKeys) c.more[key] = OldKeys.TryGetValue(key, out var old) ? ini.Get(key, old) : ini.Get(key);
         foreach (var key in MenuKeys) c.more[key] = menu.Get(key) ?? "auto";
         var asked = ini.Get("frame_generation");
-        if (asked is "3x" or "4x" or "5x" or "6x") c.Times = asked;
+        if (asked is "3x" or "4x" or "5x" or "6x" or "auto") c.Times = asked;
         if (c.Fg == "dlss" && larpDir is not null && DlssFg.Engine(larpDir) == "xess") c.Fg = "xess";
         return c;
     }
