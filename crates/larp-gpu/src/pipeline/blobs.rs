@@ -509,6 +509,19 @@ pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
 }
 
+/// For the tests of what a panic in a make leaves on its thread: names a
+/// pipeline as [`pipeline`] does, and says whether the thread is still
+/// warming ([`unless_on_disk`]).
+#[cfg(test)]
+pub(crate) fn name_last(name: &str) {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+}
+
+#[cfg(test)]
+pub(crate) fn warming_now() -> bool {
+    WARMING.get().0
+}
+
 /// The folder this run's blobs are kept in: `None` with the blobs off
 /// ([`blobs_on`]), without a cache folder, or with blobs kept in process.
 pub(crate) fn entries_dir() -> Option<&'static Path> {

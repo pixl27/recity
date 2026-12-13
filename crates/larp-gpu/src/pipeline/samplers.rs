@@ -214,6 +214,13 @@ pub(crate) fn take_run_own() -> bool {
     RUN_OWN.replace(false)
 }
 
+/// For the tests of what a panic in a make leaves on its thread: as
+/// [`places`] does with this run's own number.
+#[cfg(test)]
+pub(crate) fn mark_run_own() {
+    RUN_OWN.set(true);
+}
+
 /// What [`places`] puts in this run's names, for the identity of the
 /// pipelines' warm manifest (`super::manifest`): nothing where the order does
 /// not matter, the places of [`TITLE`] when [`prime`] made it whole, or this

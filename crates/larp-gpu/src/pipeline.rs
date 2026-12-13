@@ -192,7 +192,8 @@ impl Shader {
                 // (e.g., `make::listed` warmup); no-op when `hand_out` already probed it.
                 let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false, spill_cell);
+                let mut done =
+                    catch_translation(self.stage, &self.hash, false, || translate(&self.container, false, spill_cell));
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
@@ -323,7 +324,7 @@ impl Shader {
         let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
         timed(cell, || {
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, quad, None);
+            let done = catch_translation(self.stage, &self.hash, quad, || translate(&self.container, quad, None));
             drop(zone);
             match done {
                 Ok(t) => {
@@ -387,7 +388,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true, None);
+                let done = catch_translation(self.stage, &self.hash, true, || translate(&self.container, true, None));
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -424,6 +425,83 @@ impl Shader {
 /// waited for another's to be made. Read by the "host pipelines: all made" line.
 pub(crate) static TRANSLATION_NS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+thread_local! {
+    /// A panic of the translator is caught on this thread
+    /// ([`catch_translation`]): while a pipeline worker makes a pipeline
+    /// ([`translation_panics_caught`]).
+    static CATCH_TRANSLATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// [`catch_translation`] caught one on this thread.
+    static TRANSLATION_PANICKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a panic of the translator caught on this thread
+/// ([`catch_translation`]), and says whether one was. The translator's
+/// thread-local modes are left as the panic found them (upstream cf0996a2
+/// puts them back in `larp_shader`; not here), so the pipeline worker that
+/// ran `f` takes no other pipeline after one (`make::worker_made`).
+fn translation_panics_caught<R>(f: impl FnOnce() -> R) -> (R, bool) {
+    /// Puts the thread's earlier state back, also if `f` unwinds.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CATCH_TRANSLATION.set(self.0);
+        }
+    }
+    let _restore = Restore(CATCH_TRANSLATION.replace(true));
+    TRANSLATION_PANICKED.set(false);
+    let r = f();
+    (r, TRANSLATION_PANICKED.replace(false))
+}
+
+/// `translate`'s result. Within [`translation_panics_caught`] (a pipeline
+/// worker's make) a panic in it is a program that does not translate, said
+/// as an ERROR: the shader keeps that answer, so the other pipelines with it
+/// are not made rather than each translating it again (upstream cf0996a2).
+/// After one, no other translation runs in that make: the make unwinds
+/// instead. Elsewhere (a title thread) a panic unwinds as before.
+fn catch_translation(
+    stage: &str,
+    hash: &str,
+    quad_masked: bool,
+    translate: impl FnOnce() -> Result<Translated, String>,
+) -> Result<Translated, String> {
+    if !CATCH_TRANSLATION.get() {
+        return translate();
+    }
+    // One panicked already in this make: the translator's modes may be as
+    // that panic left them, and what it made now would be kept for every
+    // pipeline with this shader. Not run: the make unwinds, this shader's
+    // translation stays to be made (by a worker with clean modes), and the
+    // pipeline, which holds the shader that does not translate, is taken as
+    // not made (`make::worker_made`).
+    if TRANSLATION_PANICKED.get() {
+        std::panic::resume_unwind(Box::new(
+            "a translation asked for after one that panicked in the same make, on the same thread",
+        ));
+    }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(translate)).unwrap_or_else(|panic| {
+        TRANSLATION_PANICKED.set(true);
+        tracing::error!(
+            stage,
+            hash,
+            quad_masked,
+            panic = panic_text(panic.as_ref()),
+            "shader: its translation panicked; taken as a program that does not translate, and the pipeline \
+             worker leaves after this pipeline"
+        );
+        Err("shader translation panicked".to_owned())
+    })
+}
+
+/// A panic's message.
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&'static str>().copied())
+        .unwrap_or("a panic without a message")
+}
 
 /// `cell`'s translation, made by `init` on first use, its time counted in
 /// [`TRANSLATION_NS`] unless it was there already.
@@ -1554,5 +1632,62 @@ mod stream_tests {
             p.code = code;
             assert_eq!(super::store_flags(&p), (stores(&p), stores_by_address(&p), stores_images(&p)));
         }
+    }
+}
+
+#[cfg(test)]
+mod translation_panic_tests {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use super::{Translated, catch_translation, timed, translation_panics_caught};
+
+    /// Within a pipeline worker's make a panic of the translator is a shader
+    /// that does not translate, kept as such: the next pipeline with it does
+    /// not translate it again, and the worker is told. Elsewhere (a title
+    /// thread) it unwinds as before, and the scope leaves no trace.
+    #[test]
+    fn a_translation_panic_on_a_worker_is_kept_as_a_shader_that_does_not_translate() {
+        let cell: OnceLock<Option<Translated>> = OnceLock::new();
+        let tries = AtomicUsize::new(0);
+        let ((), panicked) = translation_panics_caught(|| {
+            let first = timed(&cell, || {
+                catch_translation("pixel", "panics", false, || {
+                    tries.fetch_add(1, Relaxed);
+                    panic!("a test's translator panic")
+                })
+                .ok()
+            });
+            assert!(first.is_none());
+            let again = timed(&cell, || {
+                tries.fetch_add(1, Relaxed);
+                None
+            });
+            assert!(again.is_none());
+            // Another shader in the same make (the next stage, a fallback):
+            // not translated with the modes the panic left, nor kept as not
+            // translating; the make unwinds.
+            let other: OnceLock<Option<Translated>> = OnceLock::new();
+            let next = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                timed(&other, || {
+                    catch_translation("vertex", "after it", false, || {
+                        tries.fetch_add(1, Relaxed);
+                        Err("translated".to_owned())
+                    })
+                    .ok()
+                })
+                .is_some()
+            }));
+            assert!(next.is_err());
+            assert!(other.get().is_none());
+        });
+        assert!(panicked);
+        assert_eq!(tries.load(Relaxed), 1);
+        let unwound = std::panic::catch_unwind(|| {
+            catch_translation("pixel", "on a title thread", false, || panic!("a test's translator panic"))
+        });
+        assert!(unwound.is_err());
+        let ((), panicked) = translation_panics_caught(|| ());
+        assert!(!panicked);
     }
 }

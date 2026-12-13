@@ -324,6 +324,30 @@ impl Pending {
         }
     }
 
+    /// Taken as not made after a panic while it was being made (by a worker,
+    /// [`worker_made`], or by the title's thread with no workers, [`start`]):
+    /// `made` is set (to none, unless it was set already) and the threads
+    /// waiting for it are woken, and what the interrupted make left on this
+    /// thread for the blobs and the warm manifest is cleared (vodka v0.7.0,
+    /// upstream cf0996a2).
+    fn made_after_panic(&self, panic: &(dyn std::any::Any + Send)) {
+        let unset = self.made.set(None).is_ok();
+        {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        let _ = super::blobs::unless_on_disk(false, || ());
+        forget_described();
+        tracing::error!(
+            pipeline = %self.key,
+            shaders = ?self.shaders,
+            not_made = unset || matches!(self.made.get(), Some(None)),
+            panic = super::panic_text(panic),
+            "pipeline: making it panicked; taken as not made"
+        );
+    }
+
     /// Leaves a disk-warmed pipeline available to be queued by its first
     /// draw. An ask racing the warmup observes this change under QUEUE.
     pub(super) fn release_if_unasked(&self, keep_resident: bool) -> bool {
@@ -2625,7 +2649,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            // Made on the calling (title) thread and counted nowhere: a panic
+            // is taken as a worker's is ([`worker_made`]), and the thread goes on.
+            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.make())) {
+                p.made_after_panic(panic.as_ref());
+            }
         }
         return;
     }
@@ -2936,76 +2964,124 @@ fn workers() -> bool {
         let mut running = false;
         let (steady, while_held) = worker_count();
         for i in 0..while_held {
-            let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
-            if let Some(stack) = worker_stack() {
-                builder = builder.stack_size(stack);
-            }
-            let spawned = builder.spawn(move || {
-                    register_worker(i);
-                    // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
-                    // worker past them has its own, which no waiter raises by.
-                    let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
-                    let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
-                        (Some(lock), Some(mark)) => (lock, mark),
-                        _ => (&spare.0, &spare.1),
-                    };
-                    let mut raised: Option<bool> = None;
-                    let mut commit_checks = 0u32;
-                    loop {
-                        // Before it takes one: a pipeline a draw asked for
-                        // while it waited is made, whether or not it leaves.
-                        let drawn = commit_wait(i, &mut commit_checks);
-                        if drawn.is_none() && leaves(i, steady, startup_active()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
-                            WORKERS.fetch_sub(1, Ordering::Relaxed);
-                            return;
-                        }
-                        let asked = Instant::now();
-                        let p = drawn.unwrap_or_else(|| next(i));
-                        // A draw asked for it before this worker took it: a
-                        // title thread may be waiting for it since it was
-                        // queued, and found no maker to raise then
-                        // ([`until_made`] raises at each wake, and the next
-                        // wake may be this pipeline made). Raised from the
-                        // start, and set back after it ([`after_made`]).
-                        if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
-                            BOOSTS.fetch_add(1, Ordering::Relaxed);
-                        }
-                        // Below the title's own threads (loading, recording),
-                        // but not while it is held at its menu, where it has
-                        // little to do ([`raise_in_hold`]); not over a raise
-                        // a waiter made meanwhile ([`set_own_priority`]).
-                        let want = raised_now(startup_active(), raise_in_hold());
-                        raised = set_own_priority(lock, mark, raised, want, |normal| {
-                            set_own_thread_priority(normal);
-                        });
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        {
-                            // Cleared however `make` ends: no stale maker
-                            // for a waiter to raise.
-                            let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
-                        }
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        // Raised by a waiter: only the worker sets itself
-                        // back, at its next pipeline ([`after_made`]).
-                        raised = after_made(lock, mark, raised);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
-                    }
-                });
-            if let Err(e) = spawned {
+            if let Err(e) = spawn_worker(i, steady) {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
-                WORKERS.fetch_add(1, Ordering::Relaxed);
                 running = true;
             }
         }
         running
     })
+}
+
+/// Starts worker `i`, of which `steady` stay past the startup build
+/// ([`leaves`]), counted in [`WORKERS`] once started: at the start
+/// ([`workers`]), and in place of one that left after a panic
+/// ([`worker_made`]), with its index (the handle the one that left
+/// registered stays open, as [`WORKER_HANDLES`] says).
+fn spawn_worker(i: usize, steady: usize) -> std::io::Result<()> {
+    let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
+    if let Some(stack) = worker_stack() {
+        builder = builder.stack_size(stack);
+    }
+    builder.spawn(move || {
+        register_worker(i);
+        // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
+        // worker past them has its own, which no waiter raises by.
+        let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
+        let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
+            (Some(lock), Some(mark)) => (lock, mark),
+            _ => (&spare.0, &spare.1),
+        };
+        let mut raised: Option<bool> = None;
+        let mut commit_checks = 0u32;
+        loop {
+            // Before it takes one: a pipeline a draw asked for
+            // while it waited is made, whether or not it leaves.
+            let drawn = commit_wait(i, &mut commit_checks);
+            if drawn.is_none() && leaves(i, steady, startup_active()) {
+                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                WORKERS.fetch_sub(1, Ordering::Relaxed);
+                return;
+            }
+            let asked = Instant::now();
+            let p = drawn.unwrap_or_else(|| next(i));
+            // A draw asked for it before this worker took it: a
+            // title thread may be waiting for it since it was
+            // queued, and found no maker to raise then
+            // ([`until_made`] raises at each wake, and the next
+            // wake may be this pipeline made). Raised from the
+            // start, and set back after it ([`after_made`]).
+            if boost_on_pop(lock, mark, &p, || set_own_thread_priority(true)) {
+                BOOSTS.fetch_add(1, Ordering::Relaxed);
+            }
+            // Below the title's own threads (loading, recording),
+            // but not while it is held at its menu, where it has
+            // little to do ([`raise_in_hold`]); not over a raise
+            // a waiter made meanwhile ([`set_own_priority`]).
+            let want = raised_now(startup_active(), raise_in_hold());
+            raised = set_own_priority(lock, mark, raised, want, |normal| {
+                set_own_thread_priority(normal);
+            });
+            let began = Instant::now();
+            let leave = worker_made(i, &p, Pending::make);
+            // Raised by a waiter: only the worker sets itself
+            // back, at its next pipeline ([`after_made`]).
+            raised = after_made(lock, mark, raised);
+            let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+            WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+            WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+            finished();
+            if leave {
+                // Its thread can hold the translator's modes as a panic left
+                // them: it takes no other pipeline, and a new worker takes its
+                // place (and its index).
+                QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                WORKERS.fetch_sub(1, Ordering::Relaxed);
+                match spawn_worker(i, steady) {
+                    Ok(()) => {
+                        tracing::warn!(worker = i, "host pipeline workers: one left after a panic, a new one takes its place");
+                    }
+                    Err(e) => tracing::error!(
+                        worker = i,
+                        error = %e,
+                        "host pipeline workers: one left after a panic, and none could be started in its place"
+                    ),
+                }
+                return;
+            }
+        }
+    })?;
+    WORKERS.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
+/// Worker `worker` makes `p` with `make` ([`Pending::make`]; a parameter
+/// for the tests), counted busy and named as its maker ([`Making`]) until
+/// it ends, however it ends. A panic is caught: in the translator
+/// (`super::catch_translation`, the shader kept as not translating) or
+/// anywhere else in the make (`p` taken as not made,
+/// [`Pending::made_after_panic`]), so that the worker counts `p` as any
+/// other ([`finished`]) and no thread waits for it for ever: before, the
+/// menu's hold or the loading screen never ended (vodka v0.7.0, upstream
+/// cf0996a2). Whether the worker leaves then: its thread can hold the
+/// translator's thread-local modes as the panic left them, which its next
+/// translation would read (`larp_shader` does not put them back here).
+fn worker_made(worker: usize, p: &Pending, make: impl FnOnce(&Pending)) -> bool {
+    BUSY.fetch_add(1, Ordering::Relaxed);
+    let (made, translation_panicked) = super::translation_panics_caught(|| {
+        // Cleared however `make` ends: no stale maker for a waiter to raise.
+        let _making = Making::new(&p.maker, worker_id(worker));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(p)))
+    });
+    BUSY.fetch_sub(1, Ordering::Relaxed);
+    match made {
+        Ok(()) => translation_panicked,
+        Err(panic) => {
+            p.made_after_panic(panic.as_ref());
+            true
+        }
+    }
 }
 
 /// Whether the workers run at normal priority while the title is held at
@@ -5064,6 +5140,83 @@ mod tests {
             ran += 1;
         });
         assert_eq!(ran, 2);
+    }
+
+    /// A panic while a worker makes a pipeline: the pipeline is not made,
+    /// a thread waiting for it is woken, the worker counts it as any other
+    /// (so the queue empties and the hold can end), its thread keeps no
+    /// note of the interrupted make, and it leaves. A translator panic
+    /// caught in the make has it leave too; a plain make does not.
+    #[test]
+    fn a_panic_while_a_worker_makes_counts_it_and_the_worker_leaves() {
+        use super::super::{blobs, samplers};
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        // [`Queue::pop`] names the worker that takes it.
+        p.maker.store(worker_id(3), Ordering::SeqCst);
+
+        // A title thread waiting for it, in its wait before the panic: it
+        // holds DONE's lock until the wait lets it go.
+        let (said, waiting) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn({
+            let p = p.clone();
+            move || {
+                let (lock, done) = &DONE;
+                let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+                said.send(()).unwrap();
+                let since = Instant::now();
+                while p.made.get().is_none() && since.elapsed() < Duration::from_secs(120) {
+                    held = done.wait_timeout(held, Duration::from_secs(120)).unwrap_or_else(|e| e.into_inner()).0;
+                }
+                (p.made.get().is_some(), since.elapsed())
+            }
+        });
+        waiting.recv().unwrap();
+
+        let finished_before = FINISHED.load(Ordering::Relaxed);
+        WAITING.fetch_add(1, Ordering::Relaxed);
+        let mut seen_making = (0, 0);
+        let leave = worker_made(3, &p, |p| {
+            seen_making = (p.maker.load(Ordering::SeqCst), BUSY.load(Ordering::Relaxed));
+            blobs::name_last("a pipeline's blob");
+            samplers::mark_run_own();
+            let _ = blobs::unless_on_disk(true, || -> bool { panic!("a test's panic while making") });
+        });
+        finished();
+
+        assert!(leave);
+        assert_eq!(seen_making, (4, 1));
+        assert!(matches!(p.made.get(), Some(None)));
+        assert_eq!(p.maker.load(Ordering::SeqCst), 0);
+        assert_eq!(BUSY.load(Ordering::Relaxed), 0);
+        assert_eq!(WAITING.load(Ordering::Relaxed), 0);
+        assert_eq!(FINISHED.load(Ordering::Relaxed), finished_before + 1);
+        assert!(!blobs::warming_now());
+        assert_eq!(blobs::take_last_name(), None);
+        assert!(!samplers::take_run_own());
+        let (seen, after) = waiter.join().unwrap();
+        assert!(seen);
+        assert!(after < Duration::from_secs(60), "woken by the panic's notify, not its timeout: {after:?}");
+
+        // A translator panic caught in the make: the pipeline goes on (and
+        // is made or not as `make` decides), the worker leaves.
+        let q = Arc::new(Pending::new(Vec::new(), None));
+        let leave = worker_made(3, &q, |q| {
+            let translated = super::super::catch_translation("pixel", "a test's", false, || {
+                panic!("a test's translator panic")
+            });
+            assert!(translated.is_err());
+            let _ = q.made.set(None);
+        });
+        assert!(leave);
+        assert!(matches!(q.made.get(), Some(None)));
+        assert_eq!(BUSY.load(Ordering::Relaxed), 0);
+
+        // A make that does not panic: the worker stays.
+        let r = Arc::new(Pending::new(Vec::new(), None));
+        assert!(!worker_made(3, &r, |r| {
+            let _ = r.made.set(None);
+        }));
+        assert_eq!(BUSY.load(Ordering::Relaxed), 0);
     }
 }
 
