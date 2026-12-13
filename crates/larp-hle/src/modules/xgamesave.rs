@@ -111,6 +111,33 @@ fn decode(file: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// The name behind an old-layout file or folder name, only for a name
+/// exactly as [`file_name`] writes it (vodka v0.7.0's `legacy_name`): a
+/// file or folder another program or the player put there ("my notes",
+/// "My Backups") is not taken for a blob or a container.
+fn legacy_name(file: &str) -> Option<String> {
+    decode(file).filter(|name| file_name(name) == file)
+}
+
+/// The old-layout folder of container `name` under `root`, found by its
+/// exact folder name in a listing, never built and probed: the host's
+/// names ignore case, and `slot`'s folder is not `Slot`'s.
+fn legacy_dir(root: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
+    let folder = file_name(name);
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_str() == Some(folder.as_str()) && entry.file_type()?.is_dir() {
+            return Ok(Some(entry.path()));
+        }
+    }
+    Ok(None)
+}
+
 /// The container's folder: its name made safe, cut short, then `~` and a
 /// hash of the exact name (64-bit FNV-1a, stable across builds).
 fn container_dir(root: &Path, name: &str) -> PathBuf {
@@ -297,7 +324,7 @@ fn commit(
             Source::Data(data) => write(path, data)?,
             // Files are never changed in place, so sharing one is safe.
             Source::Kept(from) => std::fs::hard_link(from, &path)
-                .or_else(|_| std::fs::copy(from, &path).map(drop))?,
+                .or_else(|_| copy_flushed(from, &path))?,
         }
         step();
     }
@@ -308,6 +335,18 @@ fn commit(
     std::fs::rename(&staged, dir.join(format!("v{number}")))?;
     step();
     Ok(())
+}
+
+/// A kept blob copied where it cannot be linked (past NTFS's 1023 links, or
+/// a volume without them), flushed before the commit as a written one is:
+/// the previous version, which holds the original, is removed right after
+/// the commit (vodka v0.7.0's `copy_flushed`). Through a handle of its own
+/// that can write, which `FlushFileBuffers` needs.
+fn copy_flushed(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let mut target = std::fs::File::create(to)?;
+    std::io::copy(&mut source, &mut target)?;
+    target.sync_all()
 }
 
 /// The containers under a provider's root, by exact name; containers in
@@ -326,8 +365,8 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             if let Ok(Some(v)) = current(&path) {
                 out.push((v.name, path));
             }
-        } else if let Some(name) = decode(&file)
-            && let Some(dir) = migrate(root, &name, &path)
+        } else if let Some(name) = legacy_name(&file)
+            && let Moved::Into(dir) = migrate(root, &name, &path)
         {
             out.push((name, dir));
         }
@@ -337,54 +376,134 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
-/// Moves a container of the old layout (blob files named by encoded name,
-/// a `.display` file) into a committed version, then removes it.
-fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
-    let dir = container_dir(root, name);
-    let done = current_named(&dir, name).ok()?.is_some(); // a crash after the commit
-    if !done {
-        // Every blob is read or nothing is moved: a blob left out here would
-        // be deleted with the old folder below, now or at a later open. What
-        // cannot be read now (another program holds it) stays where it is.
-        let refused = |what: &Path, e: std::io::Error| -> Option<PathBuf> {
-            tracing::warn!(
-                container = name,
-                file = %what.display(),
-                %e,
-                "game save: not moved to the versioned layout yet"
-            );
-            None
-        };
-        let display = match std::fs::read_to_string(old.join(".display")) {
-            Ok(display) => display,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return refused(&old.join(".display"), e),
-        };
-        let mut blobs: Vec<(String, Vec<u8>)> = Vec::new();
-        for entry in std::fs::read_dir(old).ok()? {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => return refused(old, e),
-            };
-            let Some(blob) = entry.file_name().to_str().and_then(decode) else { continue };
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                continue;
-            }
-            match std::fs::read(entry.path()) {
-                Ok(data) => blobs.push((blob, data)),
-                Err(e) => return refused(&entry.path(), e),
-            }
+/// What [`migrate`] made of an old-layout folder.
+enum Moved {
+    /// The container is in the versioned layout, in this folder (moved now
+    /// or before).
+    Into(PathBuf),
+    /// No container: no blob, beside other files.
+    Nothing,
+    /// Not now: a file could not be read, or the version not written.
+    Refused,
+}
+
+/// Whether an old-layout folder is a container [`migrate`] moves: it holds
+/// a blob, or nothing but its display name. A folder with no blob beside
+/// other files (a leftover `save.bak`) is none: moved, it would bring a
+/// deleted container back, empty (vodka v0.7.0).
+fn legacy_container(old: &Path) -> std::io::Result<bool> {
+    let mut others = false;
+    for entry in std::fs::read_dir(old)? {
+        let entry = entry?;
+        let file = entry.file_name();
+        if file.to_str().and_then(legacy_name).is_some() && !entry.file_type()?.is_dir() {
+            return Ok(true);
         }
-        blobs.sort();
-        let sources: Vec<_> = blobs
-            .iter()
-            .map(|(n, d)| (n.as_str(), Source::Data(d)))
-            .collect();
-        commit(&dir, 1, name, &display, &sources).ok()?;
+        others |= file != ".display";
     }
-    std::fs::remove_dir_all(old).ok()?;
-    tracing::debug!(container = name, "game save: moved to the versioned layout");
-    Some(dir)
+    Ok(!others)
+}
+
+/// Moves a container of the old layout (blob files named by encoded name,
+/// a `.display` file) into a committed version, then removes what was
+/// moved: each file only if it still holds what the version holds, then
+/// the folder only if nothing is left in it, never recursively (vodka
+/// v0.7.0): a file that is no blob, or a blob the version does not hold as
+/// it is, stays where it is.
+fn migrate(root: &Path, name: &str, old: &Path) -> Moved {
+    let dir = container_dir(root, name);
+    // Every blob is read or nothing is moved: a blob left out here would be
+    // lost once the versioned container stands for this one. What cannot
+    // be read now (another program holds it) stays where it is.
+    let refused = |what: &Path, e: std::io::Error| -> Moved {
+        tracing::warn!(
+            container = name,
+            file = %what.display(),
+            %e,
+            "game save: not moved to the versioned layout yet"
+        );
+        Moved::Refused
+    };
+    match legacy_container(old) {
+        Ok(true) => {}
+        Ok(false) => return Moved::Nothing,
+        Err(e) => return refused(old, e),
+    }
+    let display_file = old.join(".display");
+    let display = match std::fs::read_to_string(&display_file) {
+        Ok(display) => Some(display),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return refused(&display_file, e),
+    };
+    let entries = match std::fs::read_dir(old) {
+        Ok(entries) => entries,
+        Err(e) => return refused(old, e),
+    };
+    let mut blobs: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return refused(old, e),
+        };
+        let Some(blob) = entry.file_name().to_str().and_then(legacy_name) else { continue };
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        match std::fs::read(entry.path()) {
+            Ok(data) => blobs.push((blob, entry.path(), data)),
+            Err(e) => return refused(&entry.path(), e),
+        }
+    }
+    blobs.sort();
+    let current = match current_named(&dir, name) {
+        Ok(current) => current,
+        Err(e) => return refused(&dir, e),
+    };
+    let (moved, display) = match current {
+        // A crash after the commit, or an update the title wrote over a move
+        // that was refused (before updates made the move first): only what
+        // the version holds as it is here was moved.
+        Some(v) => {
+            let holds = |blob: &str, data: &[u8]| {
+                let i = v.blobs.iter().position(|b| b == blob);
+                i.is_some_and(|i| std::fs::read(v.blob(i)).is_ok_and(|kept| kept == data))
+            };
+            let moved: Vec<_> = blobs
+                .into_iter()
+                .filter(|(blob, _, data)| holds(blob, data))
+                .map(|(_, path, data)| (path, data))
+                .collect();
+            (moved, display.filter(|d| *d == v.display))
+        }
+        None => {
+            let sources: Vec<_> = blobs
+                .iter()
+                .map(|(n, _, d)| (n.as_str(), Source::Data(d)))
+                .collect();
+            if let Err(e) = commit(&dir, 1, name, display.as_deref().unwrap_or(""), &sources) {
+                return refused(&dir, e);
+            }
+            tracing::debug!(container = name, "game save: moved to the versioned layout");
+            (blobs.into_iter().map(|(_, path, data)| (path, data)).collect(), display)
+        }
+    };
+    for (path, data) in &moved {
+        if std::fs::read(path).is_ok_and(|now| now == *data) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    if let Some(display) = display
+        && std::fs::read_to_string(&display_file).is_ok_and(|now| now == display)
+    {
+        let _ = std::fs::remove_file(&display_file);
+    }
+    if std::fs::remove_dir(old).is_err() {
+        tracing::warn!(
+            container = name,
+            "game save: an old-layout folder is left in place: it holds files the versioned container does not"
+        );
+    }
+    Moved::Into(dir)
 }
 
 fn used_bytes(root: &Path) -> u64 {
@@ -509,11 +628,35 @@ impl Update {
     /// [`Update::submit`]'s work, under the saves lock the caller holds: the
     /// update's disk part.
     fn apply(&self) -> HRESULT {
-        let current = match current(&self.dir) {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return io_error(&self.dir, &e),
+        let load = || match current(&self.dir) {
+            Ok(v) => Ok(v),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(io_error(&self.dir, &e)),
         };
+        let mut current = match load() {
+            Ok(v) => v,
+            Err(hr) => return hr,
+        };
+        if current.is_none() {
+            // An old-layout folder of this exact name not moved when the
+            // provider opened (another program held a blob) is moved first,
+            // or the update fails: written over, the new container passed
+            // for the moved one at the next open, which removed the old
+            // folder with every blob the update did not write (vodka v0.7.0).
+            let root = self.dir.parent().unwrap_or(&self.dir);
+            match legacy_dir(root, &self.name) {
+                Ok(None) => {}
+                Ok(Some(old)) => match migrate(root, &self.name, &old) {
+                    Moved::Into(_) => match load() {
+                        Ok(v) => current = v,
+                        Err(hr) => return hr,
+                    },
+                    Moved::Nothing => {}
+                    Moved::Refused => return NO_ACCESS,
+                },
+                Err(e) => return io_error(root, &e),
+            }
+        }
         if current.as_ref().is_some_and(|v| v.name != self.name) {
             // Another container's name hashes alike: never mix the two.
             return NO_ACCESS;
@@ -767,14 +910,41 @@ fn crash_after_migration_commit_does_not_duplicate_container() {
     assert_eq!(used, 4);
 }
 
+/// Moves an old-layout folder of container `name` that [`migrate`] would
+/// move aside, to `<container's folder>.legacy` (`.legacy.1`, ... when
+/// taken), which no scan reads as a container: a deleted container must not
+/// come back from it at the next open. Kept, not removed: it may hold what
+/// a refused move, or a move whose files changed meanwhile, left behind
+/// (vodka v0.7.0's `quarantine_legacy`).
+fn set_legacy_aside(root: &Path, name: &str) -> std::io::Result<()> {
+    let Some(old) = legacy_dir(root, name)? else { return Ok(()) };
+    if !legacy_container(&old)? {
+        return Ok(());
+    }
+    let dir = container_dir(root, name);
+    let mut aside = dir.with_extension("legacy");
+    let mut n = 0_u32;
+    while std::fs::symlink_metadata(&aside).is_ok() {
+        n += 1;
+        aside = dir.with_extension(format!("legacy.{n}"));
+    }
+    std::fs::rename(&old, &aside)
+}
+
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
     let dir = container_dir(root, name);
-    match current_named(&dir, name) {
-        Ok(Some(_)) => {}
-        Ok(None) => return S_OK,
+    let committed = match current_named(&dir, name) {
+        Ok(v) => v.is_some(),
         Err(e) => return io_error(&dir, &e),
+    };
+    // First: a failed rename leaves the container as it was.
+    if let Err(e) = set_legacy_aside(root, name) {
+        return io_error(root, &e);
+    }
+    if !committed {
+        return S_OK;
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
@@ -1288,6 +1458,8 @@ static VTABLE: Methods<30> = Methods([
     submit_result as *const (),        // 0xe8
 ]);
 
+#[cfg(test)]
+mod legacy_tests;
 #[cfg(test)]
 mod log_tests;
 
