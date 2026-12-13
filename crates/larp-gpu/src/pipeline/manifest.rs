@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 41] = [
+const RUNTIME_ONLY: [&str; 42] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -126,6 +126,7 @@ const RUNTIME_ONLY: [&str; 41] = [
     "LARP_FRAME_WARP_MAX_DEG",
     "LARP_FRAME_WARP_INPUT_DELAY_MS",
     "LARP_FRAME_WARP_TRACE",
+    "LARP_FRAME_WARP_ORBIT",
     "LARP_LATEWARP_PATH",
 ];
 /// Nor do those with these prefixes.
@@ -879,6 +880,7 @@ mod tests {
             "LARP_FRAME_WARP_MAX_DEG",
             "LARP_FRAME_WARP_INPUT_DELAY_MS",
             "LARP_FRAME_WARP_TRACE",
+            "LARP_FRAME_WARP_ORBIT",
             "LARP_LATEWARP_PATH",
         ] {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");

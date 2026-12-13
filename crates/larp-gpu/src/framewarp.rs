@@ -120,6 +120,10 @@ static FG_MODE: AtomicU8 = AtomicU8::new(FgMode::Off as u8);
 static MAX_DEG_BITS: AtomicU32 = AtomicU32::new(1.9f32.to_bits());
 static INPUT_DELAY_MS_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 static TRACE: AtomicBool = AtomicBool::new(false);
+/// `LARP_FRAME_WARP_ORBIT=off`: every aim turns the camera about its lens
+/// (orbit radius 0), so the warp is a pure rotation: nothing near the camera
+/// moves against what is behind it, and no depth edge opens.
+static ORBIT: AtomicBool = AtomicBool::new(true);
 /// Where the two switches came from, for the start line.
 static SOURCES: OnceLock<String> = OnceLock::new();
 
@@ -191,8 +195,9 @@ pub fn configure(ini_mode: Option<&str>, ini_fg: Option<&str>) {
         tracing::warn!("frame warp: {warning}");
     }
     TRACE.store(var("LARP_FRAME_WARP_TRACE").is_some_and(|v| v.trim() == "1"), Relaxed);
+    ORBIT.store(!var("LARP_FRAME_WARP_ORBIT").is_some_and(|v| matches!(v.trim(), "0" | "off" | "false")), Relaxed);
     if let Some(deg) = number(var("LARP_FRAME_WARP_MAX_DEG")) {
-        MAX_DEG_BITS.store(deg.clamp(0.5, 15.0).to_bits(), Relaxed);
+        MAX_DEG_BITS.store(deg.clamp(0.5, 60.0).to_bits(), Relaxed);
     }
     if let Some(ms) = number(var("LARP_FRAME_WARP_INPUT_DELAY_MS")) {
         INPUT_DELAY_MS_BITS.store(ms.clamp(0.0, 50.0).to_bits(), Relaxed);
@@ -773,7 +778,7 @@ impl PoseTracker {
         let sampled = self.sampled_at(now, delay);
         Prediction {
             turn: self.correction,
-            radius: self.orbit.effective(),
+            radius: orbit_radius(self.orbit.effective()),
             trusted,
             age_ms: if ts == 0 { 0.0 } else { (now.saturating_sub(ts) as f64 * 1e-6).min(100.0) },
             aim_age_ms: (sampled != 0).then(|| now.saturating_sub(sampled) as f64 * 1e-6),
@@ -790,8 +795,9 @@ impl PoseTracker {
     /// generated picture), of the title frame whose input is `c`: the look
     /// input since `mark`, turned by the calibrators, within the budget,
     /// about the orbit. The turned camera, the turn in degrees, which input
-    /// there was and the age of the newest sample read.
-    fn aim_at(&self, base: &View, mark: Mark, c: ConsumedInput, now: u64, delay: u64) -> (View, f64, Look, Option<f64>) {
+    /// there was, the age of the newest sample read and the turn in degrees
+    /// before the budget.
+    fn aim_at(&self, base: &View, mark: Mark, c: ConsumedInput, now: u64, delay: u64) -> (View, f64, Look, Option<f64>, f64) {
         // A device whose input the camera last took this long ago is not
         // turning it (vodka's 100 ms is under two frames at 13 fps).
         const FRESH_NS: u64 = 250_000_000;
@@ -822,10 +828,11 @@ impl PoseTracker {
         let [yaw, pitch] = radial_clamp(raw, self.limit(base, c));
         let sampled = self.sampled_at(now, delay);
         (
-            orbit_view(base, yaw, pitch, self.orbit.effective()),
+            orbit_view(base, yaw, pitch, orbit_radius(self.orbit.effective())),
             yaw.hypot(pitch).to_degrees(),
             look,
             (sampled != 0).then(|| now.saturating_sub(sampled) as f64 * 1e-6),
+            raw[0].hypot(raw[1]).to_degrees(),
         )
     }
 
@@ -911,6 +918,15 @@ struct Prediction {
     error: [f64; 2],
     raw: [f64; 2],
     newer: bool,
+}
+
+/// The orbit radius an aim turns about: none with `LARP_FRAME_WARP_ORBIT=off`.
+fn orbit_radius(radius: f64) -> f64 {
+    radius_if(ORBIT.load(Relaxed), radius)
+}
+
+fn radius_if(orbit: bool, radius: f64) -> f64 {
+    if orbit { radius } else { 0.0 }
 }
 
 fn radial_clamp(turn: [f64; 2], limit: f64) -> [f64; 2] {
@@ -1565,6 +1581,13 @@ struct Counts {
     aim_age_ms: Vec<f32>,
     angle_deg: Vec<f32>,
     camera_age_ms: Vec<f32>,
+    /// The turn asked for before the budget, and how many warps the budget cut.
+    wanted_deg: Vec<f32>,
+    clamped: u64,
+    /// How old the turn on screen is after the warp: the title camera's age,
+    /// less the part of it the warp made up (the applied share of the turn
+    /// asked for, brought to the aim's age).
+    shown_age_ms: Vec<f32>,
     /// Aims with mouse input beyond the camera's, with pad input, with none.
     looked: u64,
     mouse: u64,
@@ -1625,6 +1648,12 @@ fn kind_line(name: &str, c: &mut Counts, seconds: f64, calibration: &str) -> Str
     line.push_str(&format!("; aim age {}", stat(&mut c.aim_age_ms, "ms", 1)));
     line.push_str(&format!("; warp angle {}", stat(&mut c.angle_deg, "degrees", 2)));
     line.push_str(&format!("; title camera age at the warp {}", stat(&mut c.camera_age_ms, "ms", 1)));
+    line.push_str(&format!(
+        "; turn asked {}, {} cut by the budget; turn age shown {}",
+        stat(&mut c.wanted_deg, "degrees", 2),
+        c.clamped,
+        stat(&mut c.shown_age_ms, "ms", 1)
+    ));
     line.push_str(&format!(
         "; aims from {AIM_SOURCE}: {} with look input (mouse {}, pad {}), {} without",
         c.looked,
@@ -1846,6 +1875,8 @@ struct Aimed {
     angle_deg: f64,
     aim_age_ms: Option<f64>,
     camera_age_ms: f64,
+    /// The turn before the budget.
+    wanted_deg: f64,
 }
 
 /// Under this a picture is shown as it is.
@@ -1891,7 +1922,16 @@ fn aim(inputs: &WarpFrameInputs, kind: Kind) -> Aimed {
         angle_deg,
         aim_age_ms: pred.aim_age_ms,
         camera_age_ms: now.saturating_sub(c.frame_ns) as f64 * 1e-6,
+        wanted_deg: pred.raw[0].hypot(pred.raw[1]).to_degrees(),
     }
+}
+
+/// How old the turn on screen is after a warp that applied `applied` of the
+/// `wanted` degrees asked for: the part made up is as old as the aim, the
+/// rest as old as the title's camera.
+fn shown_age_ms(camera_age_ms: f64, aim_age_ms: f64, applied: f64, wanted: f64) -> f64 {
+    let share = if wanted > 1e-9 { (applied / wanted).clamp(0.0, 1.0) } else { 1.0 };
+    camera_age_ms - (camera_age_ms - aim_age_ms.min(camera_age_ms)) * share
 }
 
 fn warped(kind: Kind, aimed: &Aimed) {
@@ -1902,6 +1942,17 @@ fn warped(kind: Kind, aimed: &Aimed) {
             c.aim_age_ms.push(age as f32);
         }
         c.camera_age_ms.push(aimed.camera_age_ms as f32);
+        c.wanted_deg.push(aimed.wanted_deg as f32);
+        if aimed.wanted_deg > aimed.angle_deg + 1e-3 {
+            c.clamped += 1;
+        }
+        let shown = shown_age_ms(
+            aimed.camera_age_ms,
+            aimed.aim_age_ms.unwrap_or(0.0),
+            aimed.angle_deg,
+            aimed.wanted_deg,
+        );
+        c.shown_age_ms.push(shown as f32);
     });
 }
 
@@ -2100,13 +2151,19 @@ pub(crate) fn record_show(
         _ => (aim.view, Mark::of(c)),
     };
     let delay = (f64::from(f32::from_bits(INPUT_DELAY_MS_BITS.load(Relaxed))) * 1_000_000.0) as u64;
-    let (target, angle_deg, look, aim_age_ms) = pose().aim_at(&base, mark, c, now, delay);
+    let (target, angle_deg, look, aim_age_ms, wanted_deg) = pose().aim_at(&base, mark, c, now, delay);
     count(kind, |counts| counts.look(look));
     if angle_deg < STILL_DEG {
         count(kind, |counts| counts.still += 1);
         return None;
     }
-    let aimed = Aimed { target, angle_deg, aim_age_ms, camera_age_ms: now.saturating_sub(c.frame_ns) as f64 * 1e-6 };
+    let aimed = Aimed {
+        target,
+        angle_deg,
+        aim_age_ms,
+        camera_age_ms: now.saturating_sub(c.frame_ns) as f64 * 1e-6,
+        wanted_deg,
+    };
     let mut lanes = lanes();
     let lane = &mut lanes[SHOWS];
     if let Err(why) = lane.ready() {
@@ -2473,10 +2530,12 @@ mod tests {
         t.consume_mouse(6 * ms);
         let c = ConsumedInput { first: true, frame_ns: 7 * ms, ..t.consumed };
         let v = test_view([0.0; 3], 0.0, 0.0);
-        let (_, deg, look, _) = t.aim_at(&v, Mark::between(a, c, 1.0 / 3.0), c, 20 * ms, 0);
+        let (_, deg, look, _, asked) = t.aim_at(&v, Mark::between(a, c, 1.0 / 3.0), c, 20 * ms, 0);
+        // Under the budget: asked for as much as applied.
+        assert!((asked - deg).abs() < 1e-9, "{asked} {deg}");
         assert!((deg - 0.01f64.to_degrees()).abs() < 1e-9, "{deg}");
         assert!(look.mouse && !look.pad);
-        let (_, deg, look, _) = t.aim_at(&v, Mark::of(c), c, 20 * ms, 0);
+        let (_, deg, look, _, _) = t.aim_at(&v, Mark::of(c), c, 20 * ms, 0);
         assert_eq!((deg, look), (0.0, Look::default()));
     }
 
@@ -2494,7 +2553,7 @@ mod tests {
             t.record_stick_at(108 * ms, stick_x, 0.0);
             t.record_stick_at(116 * ms, stick_x, 0.0);
             let v = test_view([0.0; 3], 0.0, 0.0);
-            let (target, deg, look, age) = t.aim_at(&v, Mark::of(c), c, 116 * ms, 0);
+            let (target, deg, look, age, _) = t.aim_at(&v, Mark::of(c), c, 116 * ms, 0);
             (observed_camera_delta(&v, &target).0, deg, look, age)
         };
         let (yaw, _, look, age) = run(0.0);
@@ -2507,6 +2566,29 @@ mod tests {
         assert!((yaw - 0.016).abs() < 1e-9, "{yaw}");
         assert!((deg - 0.016f64.to_degrees()).abs() < 1e-9);
         assert!(look.pad && !look.mouse);
+    }
+
+    #[test]
+    fn the_turn_age_shown_is_the_aims_for_the_part_the_warp_made_up() {
+        // By hand: a 90 ms old camera, an aim 1 ms old. All of a 4 degree
+        // turn applied: 1 ms; half of it (2 of 4): 90 - 89 / 2 = 45.5 ms;
+        // none: 90 ms; nothing asked: the aim's 1 ms.
+        assert!((shown_age_ms(90.0, 1.0, 4.0, 4.0) - 1.0).abs() < 1e-9);
+        assert!((shown_age_ms(90.0, 1.0, 2.0, 4.0) - 45.5).abs() < 1e-9);
+        assert!((shown_age_ms(90.0, 1.0, 0.0, 4.0) - 90.0).abs() < 1e-9);
+        assert!((shown_age_ms(90.0, 1.0, 0.0, 0.0) - 1.0).abs() < 1e-9);
+        // An aim older than the camera never makes the turn older.
+        assert!((shown_age_ms(10.0, 30.0, 1.0, 1.0) - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn without_the_orbit_an_aim_turns_about_the_lens() {
+        assert_eq!(radius_if(true, 3.0), 3.0);
+        assert_eq!(radius_if(false, 3.0), 0.0);
+        // About the lens the camera does not move: a pure rotation.
+        let v = test_view([1.0, 2.0, 3.0], 0.0, 0.0);
+        let turned = orbit_view(&v, 0.05, 0.0, radius_if(false, 3.0));
+        assert_eq!(turned.to_world[3][..3], v.to_world[3][..3]);
     }
 
     #[test]
