@@ -2860,20 +2860,26 @@ fn hold_for_commit(
     }
 }
 
-/// The pipeline workers' stack size, if not the default (2 MiB).
+/// The pipeline workers' stack size, if not the Rust default (2 MiB).
 ///
-/// The host driver compiles on these threads: under Wine, vkd3d-proton's
-/// DXIL to SPIR-V translation recurses deep enough to pass 2 MiB on some of
-/// the title's programs (taken from the Darner fork, `0a7cc751e`).
-/// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the default); unset, 64 MiB
-/// under Wine, the default elsewhere. Reserved, not committed: it costs
-/// address space, not memory.
+/// Shaders are translated and the host driver compiles on these threads:
+/// under Wine, vkd3d-proton's DXIL to SPIR-V translation recurses deep
+/// enough to pass 2 MiB on some of the title's programs (taken from the
+/// Darner fork, `0a7cc751e`), and on Windows vodka v0.7.0 reserves 8 MiB
+/// against stack overflows in translation (its #905).
+/// `LARP_WORKER_STACK_MB=<n>` sets it (`0`: the Rust default); unset, 64 MiB
+/// under Wine, 8 MiB elsewhere. Reserved, not committed: it costs address
+/// space, not memory.
 fn worker_stack() -> Option<usize> {
-    let mb = std::env::var("LARP_WORKER_STACK_MB").ok().and_then(|v| v.trim().parse::<usize>().ok());
-    match mb {
+    worker_stack_of(std::env::var("LARP_WORKER_STACK_MB").ok().as_deref(), crate::host::on_wine())
+}
+
+/// [`worker_stack`] of the variable's text, under Wine or not.
+fn worker_stack_of(text: Option<&str>, wine: bool) -> Option<usize> {
+    match text.and_then(|v| v.trim().parse::<usize>().ok()) {
         Some(0) => None,
         Some(mb) => Some(mb.min(1024) << 20),
-        None => crate::host::on_wine().then_some(64 << 20),
+        None => Some(if wine { 64 << 20 } else { 8 << 20 }),
     }
 }
 
@@ -4642,6 +4648,18 @@ mod tests {
         }));
         assert!(unwound.is_err());
         assert_eq!(v.maker.load(Ordering::Acquire), 0);
+    }
+
+    /// The workers' stack: 8 MiB on Windows and 64 MiB under Wine unless
+    /// `LARP_WORKER_STACK_MB` says otherwise (`0`: the Rust default).
+    #[test]
+    fn workers_reserve_8_mib_of_stack_on_windows_unless_told() {
+        assert_eq!(worker_stack_of(None, false), Some(8 * 1024 * 1024));
+        assert_eq!(worker_stack_of(None, true), Some(64 * 1024 * 1024));
+        assert_eq!(worker_stack_of(Some("0"), false), None);
+        assert_eq!(worker_stack_of(Some(" 16 "), true), Some(16 * 1024 * 1024));
+        assert_eq!(worker_stack_of(Some("4096"), false), Some(1024 * 1024 * 1024));
+        assert_eq!(worker_stack_of(Some("lots"), false), Some(8 * 1024 * 1024));
     }
 
     /// A worker can release a pipeline made for its blob alone
