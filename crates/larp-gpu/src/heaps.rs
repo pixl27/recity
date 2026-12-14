@@ -408,7 +408,93 @@ fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
         crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        if let Err(heap) = drop_later(h.heap) {
+            drop(heap);
+        }
+    }
+}
+
+/// Heaps handed to the dropping thread and not dropped yet, at most.
+const MAX_DEFERRED_BYTES: u64 = 256 << 20;
+
+/// Whether released heaps are dropped on a thread of their own
+/// (`LARP_HEAP_REAPER=0`: on the releasing thread, as before).
+fn reaper_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HEAP_REAPER").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Bytes counted against [`MAX_DEFERRED_BYTES`] until the heap is dropped.
+struct Reserved(&'static AtomicU64);
+
+/// A released heap on its way to the dropping thread, its reservation
+/// dropped after it.
+struct Doomed(ID3D12Heap, Reserved);
+
+// SAFETY: a D3D12 heap is free-threaded; the dropping thread only releases
+// it, and nothing else holds this reference.
+unsafe impl Send for Doomed {}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        self.0.fetch_sub(HEAP, Ordering::Relaxed);
+    }
+}
+
+/// Whether a heap may wait for the dropping thread: not past
+/// [`MAX_DEFERRED_BYTES`] waiting, and not while the card is at its target
+/// (`figures` given), where the memory is wanted back now.
+fn may_defer(pending: &AtomicU64, card: Option<(u64, u64)>) -> bool {
+    if card.is_some_and(|(used, target)| target != 0 && used >= target) {
+        return false;
+    }
+    pending
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(HEAP).filter(|&t| t <= MAX_DEFERRED_BYTES))
+        .is_ok()
+}
+
+/// Hands a released heap to a below-normal thread that drops it: the
+/// driver's destruction of a heap (WDDM) can hold the releasing thread for
+/// tens of milliseconds, and that thread is often the title's or a list
+/// translator's. `Err(heap)` when it is to be dropped by the caller: the
+/// switch off, too much waiting already, the card at its target, or no
+/// thread (vodka v0.7.3, `larp-heap-release`).
+fn drop_later(heap: ID3D12Heap) -> Result<(), ID3D12Heap> {
+    use std::sync::{OnceLock, mpsc};
+    static PENDING: AtomicU64 = AtomicU64::new(0);
+    static REAPER: OnceLock<Option<mpsc::SyncSender<Doomed>>> = OnceLock::new();
+    if !reaper_on() {
+        return Err(heap);
+    }
+    let card = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    if !may_defer(&PENDING, card) {
+        return Err(heap);
+    }
+    let reserved = Reserved(&PENDING);
+    let worker = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Doomed>(8);
+        std::thread::Builder::new()
+            .name("larp-heap-release".into())
+            .spawn(move || {
+                // SAFETY: this thread's own priority only.
+                unsafe {
+                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                // The heap first, then its reservation.
+                for Doomed(heap, reserved) in rx {
+                    drop(heap);
+                    drop(reserved);
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    match worker {
+        Some(tx) => tx.try_send(Doomed(heap, reserved)).map_err(|e| match e {
+            mpsc::TrySendError::Full(Doomed(heap, _)) | mpsc::TrySendError::Disconnected(Doomed(heap, _)) => heap,
+        }),
+        None => Err(heap),
     }
 }
 
@@ -804,6 +890,22 @@ mod tests {
             assert_eq!(unsafe { again.GetGPUVirtualAddress() }, at, "the piece given back is taken again");
         }
         assert!(copy(MOST + STEP).is_none(), "past the largest piece: committed by the caller");
+    }
+
+    #[test]
+    fn released_heaps_wait_for_the_dropping_thread_within_a_bound_and_never_at_the_cards_target() {
+        let pending = AtomicU64::new(0);
+        assert!(may_defer(&pending, None));
+        assert!(may_defer(&pending, Some((1000, 2000))));
+        assert_eq!(pending.load(Ordering::Relaxed), 2 * HEAP);
+        // 256 MiB: two 128 MiB heaps waiting, a third is dropped by its caller.
+        assert!(!may_defer(&pending, None));
+        assert_eq!(pending.load(Ordering::Relaxed), 2 * HEAP);
+        let pending = AtomicU64::new(0);
+        assert!(!may_defer(&pending, Some((2000, 2000))));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        // No budget known yet (target 0): not pressure.
+        assert!(may_defer(&pending, Some((5, 0))));
     }
 
     #[test]

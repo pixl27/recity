@@ -97,6 +97,7 @@ fn run(every: u64, fast: bool) {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE) };
     }
     let mut done = Vec::new();
+    let mut taken: Vec<(usize, usize)> = Vec::new();
     for look in 1..=LOOKS {
         std::thread::sleep(Duration::from_secs(every));
         let began = Instant::now();
@@ -117,6 +118,7 @@ fn run(every: u64, fast: bool) {
         }
         let after = working_set();
         done.extend(views.iter().map(|v| v.0));
+        taken.extend(views.iter().copied());
         let mb = |b: u64| b >> 20;
         tracing::info!(
             "driver shader cache: {} views of {} MB taken out of the working set once; the working set {} -> {} MB \
@@ -126,6 +128,82 @@ fn run(every: u64, fast: bool) {
             mb(before),
             mb(after),
         );
+    }
+    after_bursts(&taken);
+}
+
+/// Whether pipelines were made since the last pass ([`pipeline_made`]).
+static MADE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The trim thread, once its looks are done and it waits for bursts.
+static WAITING: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+/// After the first creation of a burst, before a pass.
+const SETTLE: Duration = Duration::from_millis(150);
+/// Between two passes, at least.
+const COOLDOWN: Duration = Duration::from_secs(5);
+
+/// A pipeline was made by the driver (from its blob or compiled): the pages
+/// of the driver's cache it read stay in the working set until the next
+/// pass ([`after_bursts`]). Cheap: a flag, and a wake-up of the thread only
+/// for the first of a burst.
+pub(crate) fn pipeline_made() {
+    if let Some(t) = WAITING.get()
+        && !MADE.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        t.unpark();
+    }
+}
+
+/// Whether the passes after bursts run (`LARP_DRIVER_CACHE_LATER=0`: the
+/// views are taken out at the looks only, as before).
+fn later_on() -> bool {
+    std::env::var("LARP_DRIVER_CACHE_LATER").map_or(true, |v| v.trim() != "0")
+}
+
+/// After the looks, the pages the driver reads for the pipelines it makes in
+/// play stay in the working set: on a PC of 16 GB the system then pages the
+/// title's own memory out sooner. Each burst of creations brings one more
+/// pass over the views taken out ([`SETTLE`] after its first, at most one a
+/// [`COOLDOWN`]); a view is passed over only while it still shows the
+/// driver's cache at the same length (vodka v0.7.2, cold driver cache pages
+/// after bursts of pipeline compilation).
+fn after_bursts(taken: &[(usize, usize)]) {
+    if taken.is_empty() || !later_on() {
+        return;
+    }
+    tracing::info!(
+        views = taken.len(),
+        "driver shader cache: taken out again after each burst of pipelines made in play \
+         (LARP_DRIVER_CACHE_LATER=0 for the looks only)"
+    );
+    let _ = WAITING.set(std::thread::current());
+    let mut passes = 0u64;
+    loop {
+        std::thread::park();
+        if !MADE.load(std::sync::atomic::Ordering::Relaxed) {
+            continue;
+        }
+        std::thread::sleep(SETTLE);
+        MADE.store(false, std::sync::atomic::Ordering::Relaxed);
+        let before = working_set();
+        let mut views = 0;
+        for &(base, len) in taken {
+            if view_len(base) == len && mapped_path(base).is_some_and(|p| is_driver_cache(&p)) {
+                take_out(base, len, Duration::from_millis(2));
+                views += 1;
+            }
+        }
+        let after = working_set();
+        passes += 1;
+        if passes <= 3 || passes.is_power_of_two() {
+            tracing::info!(
+                passes,
+                views,
+                before_mb = before >> 20,
+                after_mb = after >> 20,
+                "driver shader cache: taken out again after pipelines made in play"
+            );
+        }
+        std::thread::sleep(COOLDOWN);
     }
 }
 

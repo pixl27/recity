@@ -759,6 +759,7 @@ fn pipeline_in<T>(
                     let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
+                    crate::drivercache::pipeline_made();
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -806,6 +807,7 @@ fn pipeline_in<T>(
     let driver = created.elapsed();
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
+    crate::drivercache::pipeline_made();
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
