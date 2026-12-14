@@ -239,7 +239,7 @@ public partial class MainWindow : Window
             Seg(() => config.FrameWarp, v => { config.FrameWarp = v; config.Save(); }, null,
                 ("off", "Off", true, ""),
                 ("4", "4°", warp, warp
-                    ? "Jusqu'à environ 4° de rotation par image, autour de l'objectif : pas de trous autour du personnage, pas de bande sur les côtés. En virage rapide reste une bande dans le coin haut ou bas du côté où l'on tourne (10 à 40 px vus, ~35 px calculés à 4°), parfois pointillée près d'un objet proche. Écran 16:9 seulement pour la marge."
+                    ? "Jusqu'à environ 4° de rotation par image, autour de l'objectif : pas de trous autour du personnage, pas de bande sur les côtés. Les coins haut et bas du côté où l'on tourne sont remplis par un reflet de 64 px de l'image (0,28 ms de carte par image tournée au lieu de 0,16) ; reste quelques pixels pointillés tout au bord près d'un objet proche. Écran 16:9 seulement pour la marge."
                     : "Il faut nvngx_latewarp.dll à côté de larp.exe")));
 
         Row(RowFullscreen, "Plein écran", "La fenêtre couvre l'écran, sans bord, dès le démarrage. Alt+Entrée bascule en jeu.",

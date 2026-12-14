@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 51] = [
+const RUNTIME_ONLY: [&str; 52] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -130,6 +130,7 @@ const RUNTIME_ONLY: [&str; 51] = [
     "LARP_FRAME_WARP_STEADY",
     "LARP_FRAME_WARP_PITCH",
     "LARP_FRAME_WARP_EDGE_PAD",
+    "LARP_FRAME_WARP_EDGE_PAD_Y",
     "LARP_LATEWARP_PATH",
     // The overscan for Frame Warp (`crate::output_mode::overscan`): the
     // title's output and render sizes, which no pipeline's description holds
@@ -903,6 +904,7 @@ mod tests {
             "LARP_FRAME_WARP_STEADY",
             "LARP_FRAME_WARP_PITCH",
             "LARP_FRAME_WARP_EDGE_PAD",
+            "LARP_FRAME_WARP_EDGE_PAD_Y",
             "LARP_LATEWARP_PATH",
             "LARP_OVERSCAN",
         ] {

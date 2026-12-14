@@ -427,6 +427,8 @@ public sealed class Choices
 /// removed, no fps change within about 1 fps (the walk's turns land differently each run); within each pair +3-4 %
 /// draws and +1-2 % card time a present, so about 1 % expected. A band stays in the top or bottom corner on the
 /// side turned to: 10 to 40 px seen in the turn stills of osp1/osp2, about 35 px by geometry at the 4 degree cap.
+/// Since 14/12 13:00 larp fills it with a mirrored margin of 64 rows above and below (none at the sides) under the
+/// overscan (run osc1: corners continuous at 3.5-4 degrees; 0.28 ms of card a turned picture instead of 0.16).
 /// </summary>
 public static class FrameWarp
 {

@@ -136,7 +136,21 @@ static PITCH_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 /// The mirrored margin around the warp's picture and depth, in the output's
 /// pixels on each side (`LARP_FRAME_WARP_EDGE_PAD`, whole groups of 8, 0 for
 /// none, at most 512; 96 unless set, 0 under `LARP_OVERSCAN`): section 5.
+/// This is the margin left and right; [`EDGE_PAD_Y`] the one above and below.
 static EDGE_PAD: AtomicU32 = AtomicU32::new(96);
+/// The mirrored margin above and below the warp's picture
+/// (`LARP_FRAME_WARP_EDGE_PAD` sets it with the other,
+/// `LARP_FRAME_WARP_EDGE_PAD_Y` alone): 96 unless set,
+/// [`OVERSCAN_EDGE_PAD_Y`] under `LARP_OVERSCAN`.
+static EDGE_PAD_Y: AtomicU32 = AtomicU32::new(96);
+/// Under the overscan the sides have rendered pixels, but a turn still
+/// reaches past the picture's top and bottom: the frame's corners on the side
+/// turned to look along a shorter depth, so a turn of `a` about the lens
+/// takes their rows from `1 / (cos a - t sin a)` times as far from the middle
+/// as they are (`t` the tangent of half the shown width). At the overscan's
+/// own cap ([`margin_yaw`]) that is 42 of 540 rows for `t` = 1 and 57 for
+/// 1.5 (a 113 degree width): 64 rows cover both.
+const OVERSCAN_EDGE_PAD_Y: u32 = 64;
 /// `LARP_FRAME_WARP_STEADY=on` (off by default, not measured yet): the warp
 /// is meant never to jump for a reason other than the look input. The
 /// calibrators' trust reaches the aims through a weight eased over
@@ -240,12 +254,23 @@ pub fn configure(ini_mode: Option<&str>, ini_fg: Option<&str>) {
     if let Some(part) = number(var("LARP_FRAME_WARP_PITCH")) {
         PITCH_BITS.store(part.clamp(0.0, 1.0).to_bits(), Relaxed);
     }
+    let pad_px = |px: f32| px.clamp(0.0, 512.0) as u32 / 8 * 8;
     match number(var("LARP_FRAME_WARP_EDGE_PAD")) {
-        Some(px) => EDGE_PAD.store(px.clamp(0.0, 512.0) as u32 / 8 * 8, Relaxed),
+        Some(px) => {
+            EDGE_PAD.store(pad_px(px), Relaxed);
+            EDGE_PAD_Y.store(pad_px(px), Relaxed);
+        }
         // Under the overscan the picture already has rendered pixels past
-        // the screen's edges, and the turn stays within them (`within_margin`).
-        None if crate::output_mode::overscan() > 0 => EDGE_PAD.store(0, Relaxed),
+        // the screen's sides, and the turn stays within them (`within_margin`);
+        // above and below it has none.
+        None if crate::output_mode::overscan() > 0 => {
+            EDGE_PAD.store(0, Relaxed);
+            EDGE_PAD_Y.store(OVERSCAN_EDGE_PAD_Y, Relaxed);
+        }
         None => {}
+    }
+    if let Some(px) = number(var("LARP_FRAME_WARP_EDGE_PAD_Y")) {
+        EDGE_PAD_Y.store(pad_px(px), Relaxed);
     }
     let _ = SOURCES.set(format!(
         "frame_warp = {} ({mode_from}), frame_warp_fg = {} ({fg_from})",
@@ -316,12 +341,14 @@ fn start_line(fg_each: u32) -> String {
     };
     format!(
         "frame warp: on ({sources}); runtime {runtime}; {generation}; budget {:.2} degrees, input delay {:.1} ms, \
-         orbit {}, the stick's foretold up and down turn {:.2} of it, mirrored margin {} pixels a side",
+         orbit {}, the stick's foretold up and down turn {:.2} of it, mirrored margin {} pixels left and right, {} \
+         above and below",
         f32::from_bits(MAX_DEG_BITS.load(Relaxed)),
         f32::from_bits(INPUT_DELAY_MS_BITS.load(Relaxed)),
         if ORBIT.load(Relaxed) { "on" } else { "off" },
         f32::from_bits(PITCH_BITS.load(Relaxed)),
         EDGE_PAD.load(Relaxed),
+        EDGE_PAD_Y.load(Relaxed),
     )
 }
 
@@ -2520,22 +2547,23 @@ struct Margin {
     /// The wider picture's and depth's sizes.
     size: [u32; 2],
     depth_size: [u32; 2],
-    /// The margin, in the picture's pixels and in the depth's.
-    pad: u32,
+    /// The margin on x and y, in the picture's pixels and in the depth's.
+    pad: [u32; 2],
     depth_pad: [u32; 2],
     /// The frame's part of the wider picture, on x and y.
     scale: [f64; 2],
     /// What they were made for: the frame's size and format, its depth's
     /// size, the margin.
-    made_for: ([u32; 2], DXGI_FORMAT, [u32; 2], u32),
+    made_for: ([u32; 2], DXGI_FORMAT, [u32; 2], [u32; 2]),
 }
 
 /// The margin's textures for a frame of `size`, `format` and `depth_size`,
-/// with `pad` pixels a side: of the sizes the warp reads.
-fn margin_textures(size: [u32; 2], format: DXGI_FORMAT, depth_size: [u32; 2], pad: u32) -> Option<Margin> {
+/// with `pad` pixels on each side left and right (`pad[0]`) and above and
+/// below (`pad[1]`): of the sizes the warp reads.
+fn margin_textures(size: [u32; 2], format: DXGI_FORMAT, depth_size: [u32; 2], pad: [u32; 2]) -> Option<Margin> {
     // The depth's margin is the same part of its picture.
-    let depth_pad = [0, 1].map(|i| (f64::from(pad) * f64::from(depth_size[i]) / f64::from(size[i])).round() as u32);
-    let wide = [size[0] + 2 * pad, size[1] + 2 * pad];
+    let depth_pad = [0, 1].map(|i| (f64::from(pad[i]) * f64::from(depth_size[i]) / f64::from(size[i])).round() as u32);
+    let wide = [size[0] + 2 * pad[0], size[1] + 2 * pad[1]];
     let wide_depth = [depth_size[0] + 2 * depth_pad[0], depth_size[1] + 2 * depth_pad[1]];
     let texture = |size: [u32; 2], format| {
         crate::dlssfg::texture(
@@ -2598,8 +2626,8 @@ fn record_margin(
     format: DXGI_FORMAT,
     depth: (&ID3D12Resource, [u32; 2]),
 ) -> Option<Margin> {
-    let pad = EDGE_PAD.load(Relaxed);
-    if pad == 0 || size.contains(&0) || depth.1.contains(&0) {
+    let pad = [EDGE_PAD.load(Relaxed), EDGE_PAD_Y.load(Relaxed)];
+    if pad == [0, 0] || size.contains(&0) || depth.1.contains(&0) {
         return None;
     }
     let wide_format = crate::mvfg::write_format(format);
@@ -2628,7 +2656,8 @@ fn record_margin(
         }
         let made = margin_textures(size, wide_format, depth.1, pad)?;
         tracing::info!(
-            pixels = pad,
+            left_right = pad[0],
+            above_below = pad[1],
             width = made.size[0],
             height = made.size[1],
             depth_width = made.depth_size[0],
@@ -2642,7 +2671,7 @@ fn record_margin(
     // SAFETY: a live resource.
     let depth_format = crate::mvfg::read_format(unsafe { depth.0.GetDesc() }.Format);
     let jobs = [
-        (color, wide_format, &m.color, wide_format, size, [m.pad; 2], m.size),
+        (color, wide_format, &m.color, wide_format, size, m.pad, m.size),
         (depth.0, depth_format, &m.depth, MARGIN_DEPTH_FORMAT, depth.1, m.depth_pad, m.depth_size),
     ];
     // SAFETY: an open list of ours; live resources; tables of our own ring
@@ -2686,7 +2715,8 @@ fn record_margin(
 /// access, after the warp) into `out` (of `size`, in [`REST`]); both left in
 /// [`REST`].
 fn record_middle(list: &ID3D12GraphicsCommandList, m: &Margin, out: &ID3D12Resource, size: [u32; 2]) {
-    let middle = D3D12_BOX { left: m.pad, top: m.pad, front: 0, right: m.pad + size[0], bottom: m.pad + size[1], back: 1 };
+    let [x, y] = m.pad;
+    let middle = D3D12_BOX { left: x, top: y, front: 0, right: x + size[0], bottom: y + size[1], back: 1 };
     // SAFETY: an open list of ours; our textures in the states named; the
     // copy's locations borrow them for the call alone.
     unsafe {
@@ -2756,6 +2786,29 @@ mod tests {
         assert!(((shown.atan() + cap).tan() - shown / part).abs() < 1e-9);
         assert_eq!(margin_yaw(&view, None), None);
         assert_eq!(margin_yaw(&view, Some(1.0)), None);
+    }
+
+    #[test]
+    fn the_overscan_margin_above_and_below_covers_the_corners_of_a_capped_turn() {
+        let part = 1920.0 / 2208.0;
+        // The rows a corner of the shown frame is taken from, past the
+        // picture's top or bottom, for a turn of `a` toward its side: the
+        // corner (t, 1) of the frame turned about the lens lies at depth
+        // cos a - t sin a, so its row is 1 / that from the middle.
+        let wedge = |shown: f64| {
+            let mut view = test_view([0.0; 3], 0.0, 0.0);
+            view.to_clip[0][0] = part / shown;
+            let a = margin_yaw(&view, Some(part)).unwrap();
+            540.0 * (1.0 / (a.cos() - shown * a.sin()) - 1.0)
+        };
+        // The 50 degree vertical of the test above: about 34 rows.
+        let w50 = wedge(25.0f64.to_radians().tan() * 16.0 / 9.0);
+        assert!((w50 - 34.0).abs() < 1.0, "{w50}");
+        assert!((wedge(1.0) - 42.0).abs() < 1.0, "{}", wedge(1.0));
+        for shown in [0.5, 0.8, 1.0, 1.2, 1.5] {
+            assert!(wedge(shown) < f64::from(OVERSCAN_EDGE_PAD_Y), "{shown}: {}", wedge(shown));
+        }
+        assert_eq!(OVERSCAN_EDGE_PAD_Y % 8, 0);
     }
 
     #[test]
