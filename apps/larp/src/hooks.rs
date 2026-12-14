@@ -143,6 +143,8 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
         }
     }
     let sleep_ms = FENCE_WAIT_MS.load(Ordering::Relaxed);
+    // From here the title waits for the card: timed for the latency legs.
+    let blocked = std::time::Instant::now();
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken =
@@ -152,6 +154,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return fallback();
         }
         if fence_reached(observed, expected) {
+            larp_gpu::reflex::card_spun(blocked, std::time::Instant::now());
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
             if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits.is_multiple_of(4096) {

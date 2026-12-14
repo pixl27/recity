@@ -382,7 +382,41 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     waiters.as_mut().unwrap().push((value, event as usize));
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
+    if crate::reflex::card_events_noted() {
+        note_card_event(event as usize);
+    }
     S_OK
+}
+
+/// Events the title gave [`set_event_on_completion`] for a value not reached
+/// then, noted while the latency legs time its waits
+/// (`crate::reflex::card_events_noted`): a wait on one is a wait for the
+/// card. Lock-free, as every title wait looks here then: the first
+/// [`CARD_EVENTS`]`.len()` kept, and their count; a handle closed and handed
+/// out again for another event stays in.
+static CARD_EVENTS: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
+static CARD_EVENTS_LEN: AtomicUsize = AtomicUsize::new(0);
+
+fn note_card_event(event: usize) {
+    if card_event(event) {
+        return;
+    }
+    // Two threads noting the same event at once may both keep it: harmless.
+    let i = CARD_EVENTS_LEN.fetch_add(1, Ordering::AcqRel);
+    if let Some(slot) = CARD_EVENTS.get(i) {
+        slot.store(event, Ordering::Release);
+    }
+}
+
+/// Whether `handle` is one of [`CARD_EVENTS`].
+pub(crate) fn card_event(handle: usize) -> bool {
+    let len = card_events_count();
+    CARD_EVENTS[..len].iter().any(|e| e.load(Ordering::Acquire) == handle)
+}
+
+/// How many events [`CARD_EVENTS`] holds.
+pub(crate) fn card_events_count() -> usize {
+    CARD_EVENTS_LEN.load(Ordering::Acquire).min(CARD_EVENTS.len())
 }
 /// Moves the fence to `value` and sets the events that waited for it.
 pub(crate) fn set(this: This, value: u64) {

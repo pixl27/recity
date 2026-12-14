@@ -408,7 +408,12 @@ pub fn tick_begin() {
     stamp(frame, Leg::Tick);
     if tick_waits_wanted() {
         TICK_WAITS.with_borrow_mut(Vec::clear);
+        TICK_SPUN.set((0, 0));
         IN_TICK.set(true);
+        if latency_times() {
+            TICK_CARD_US.store(0, Relaxed);
+            TICK_OPEN_US.store(since_epoch(Instant::now()), Relaxed);
+        }
     }
     mark(api, frame, Kind::SimulationStart);
 }
@@ -485,6 +490,89 @@ thread_local! {
     static SUBMIT_AT: Cell<Option<Instant>> = const { Cell::new(None) };
     /// The title's waits of this submission so far: place, begin, end.
     static SUBMIT_WAITS: RefCell<Vec<(usize, Instant, Instant)>> = const { RefCell::new(Vec::new()) };
+    /// The title's own fence waits that blocked in this tick ([`card_spun`]):
+    /// how many and their microseconds.
+    static TICK_SPUN: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// A place flag of [`title_waited`]: the wait was on an event the title had
+/// given a fence's `SetEventOnCompletion` for a value not reached then
+/// (`crate::fence::card_event`), so a wait for the card. Set only under
+/// [`latency_times`].
+pub const CARD_EVENT: usize = 1 << 48;
+
+/// The place of [`card_spun`]'s waits in the submissions' waits.
+const FENCE_SPIN: usize = 1 << 49;
+
+/// A wait's place as logged: the title's address, `card@` before it for a
+/// wait on a fence's event, `fence-spin` for the title's own fence wait.
+fn place_name(place: usize) -> String {
+    if place == FENCE_SPIN {
+        "fence-spin".to_owned()
+    } else if place & CARD_EVENT != 0 {
+        format!("card@{:#x}", place & !CARD_EVENT)
+    } else {
+        format!("{place:#x}")
+    }
+}
+
+/// Whether the fences note the events they are given for the card
+/// ([`card_event`]): with the latency legs and the title's waits timed.
+pub(crate) fn card_events_noted() -> bool {
+    latency_times() && tick_waits_wanted()
+}
+
+/// Whether a wait on `handle` is to be marked [`CARD_EVENT`]: only when
+/// [`card_events_noted`] (no look-up otherwise).
+pub fn card_event(handle: usize) -> bool {
+    card_events_noted() && crate::fence::card_event(handle)
+}
+
+/// The title's own fence wait (the layer's detour of it, `hooks::fence_wait`)
+/// blocked from `begin` to `end` for the card, on the calling thread: counted
+/// in the submission's waits ([`FENCE_SPIN`]), and in the tick's apart from
+/// its waits, which `auto` steers on.
+pub fn card_spun(begin: Instant, end: Instant) {
+    if SUBMIT_AT.get().is_some() {
+        SUBMIT_WAITS.with_borrow_mut(|waits| {
+            if waits.len() < 256 {
+                waits.push((FENCE_SPIN, begin, end));
+            }
+        });
+    }
+    if !latency_times() {
+        return;
+    }
+    if IN_TICK.get() {
+        let (n, us) = TICK_SPUN.get();
+        TICK_SPUN.set((n + 1, us + end.saturating_duration_since(begin).as_micros() as u64));
+    }
+    // Any thread's: all of it, and its part inside the open tick and
+    // submission (thread-microseconds: two threads waiting at once count twice).
+    let (b, e) = (since_epoch(begin), since_epoch(end));
+    SPUN_US.fetch_add(e.saturating_sub(b), Relaxed);
+    for (open, inside) in [(&TICK_OPEN_US, &TICK_CARD_US), (&SUBMIT_OPEN_US, &SUBMIT_CARD_US)] {
+        let o = open.load(Relaxed);
+        if o != 0 && e > o {
+            inside.fetch_add(e - b.max(o), Relaxed);
+        }
+    }
+}
+
+/// Under [`latency_times`]: the title's own fence waits ([`card_spun`]) of
+/// every thread since the last line, and those inside the tick (sleeps
+/// before it left out) and the submission (origin event to present) that is
+/// open, in microseconds; when each opened ([`since_epoch`], 0: none open).
+static SPUN_US: AtomicU64 = AtomicU64::new(0);
+static TICK_OPEN_US: AtomicU64 = AtomicU64::new(0);
+static TICK_CARD_US: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_OPEN_US: AtomicU64 = AtomicU64::new(0);
+static SUBMIT_CARD_US: AtomicU64 = AtomicU64::new(0);
+
+/// Microseconds from the first call to `at`, plus 1 (0 means none).
+fn since_epoch(at: Instant) -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    at.saturating_duration_since(*EPOCH.get_or_init(Instant::now)).as_micros() as u64 + 1
 }
 
 /// A wait of the title's (`place`: its return address in the title)
@@ -516,6 +604,8 @@ struct SubmitWaits {
     span_us: Vec<u32>,
     waited_us: Vec<u32>,
     by_place: HashMap<usize, Vec<u32>>,
+    /// Per frame, other threads' fence waits inside the span ([`SUBMIT_CARD_US`]).
+    card_us: Vec<u32>,
 }
 
 fn submit_waits() -> std::sync::MutexGuard<'static, SubmitWaits> {
@@ -528,7 +618,10 @@ fn submit_waits() -> std::sync::MutexGuard<'static, SubmitWaits> {
 fn submit_waits_begin() {
     if latency_times() && tick_waits_wanted() {
         SUBMIT_WAITS.with_borrow_mut(Vec::clear);
-        SUBMIT_AT.set(Some(Instant::now()));
+        let now = Instant::now();
+        SUBMIT_AT.set(Some(now));
+        SUBMIT_CARD_US.store(0, Relaxed);
+        SUBMIT_OPEN_US.store(since_epoch(now), Relaxed);
     }
 }
 
@@ -537,12 +630,15 @@ fn submit_waits_begin() {
 fn submit_waits_end() {
     let Some(at) = SUBMIT_AT.take() else { return };
     let span = at.elapsed().as_micros() as u32;
+    SUBMIT_OPEN_US.store(0, Relaxed);
+    let card = SUBMIT_CARD_US.swap(0, Relaxed) as u32;
     let waits = SUBMIT_WAITS.with_borrow_mut(std::mem::take);
     let mut s = submit_waits();
     if s.span_us.len() >= 4096 {
         return;
     }
     s.span_us.push(span);
+    s.card_us.push(card);
     s.waited_us.push(waits.iter().map(|(_, b, e)| e.saturating_duration_since(*b).as_micros() as u32).sum());
     for (place, begin, end) in &waits {
         s.by_place.entry(*place).or_default().push(end.saturating_duration_since(*begin).as_micros() as u32);
@@ -562,15 +658,25 @@ fn submit_waits_line(q: &dyn Fn(&Vec<u32>, f64) -> f64) {
         .iter()
         .take(5)
         .map(|(place, durs, total)| {
-            format!("{place:#x} x{} {:.1} ms/frame p50 {:.2}", durs.len(), *total as f64 / 1e3 / frames as f64, q(durs, 0.5))
+            format!(
+                "{} x{} {:.1} ms/frame p50 {:.2}",
+                place_name(**place),
+                durs.len(),
+                *total as f64 / 1e3 / frames as f64,
+                q(durs, 0.5)
+            )
         })
         .collect();
     tracing::info!(
         frames,
         span = format_args!("{:.1}/{:.1}", q(&s.span_us, 0.5), q(&s.span_us, 0.9)),
         waited = format_args!("{:.1}/{:.1}", q(&s.waited_us, 0.5), q(&s.waited_us, 0.9)),
+        others_card = format_args!("{:.1}/{:.1}", q(&s.card_us, 0.5), q(&s.card_us, 0.9)),
+        all_card_ms_per_frame = format_args!("{:.1}", SPUN_US.swap(0, Relaxed) as f64 / 1e3 / frames as f64),
+        card_events = crate::fence::card_events_count(),
         most = %most.join("; "),
-        "  submit waits (LARP_LATENCY_TIMES): the title's submit thread from a frame's origin event to its present, p50/p90 ms, and its waits by place in the title"
+        "  submit waits (LARP_LATENCY_TIMES): the title's submit thread from a frame's origin event to its present, p50/p90 ms, and its waits by place in the title; \
+         the title's fence waits of any thread inside that span (thread-ms) and in all"
     );
 }
 
@@ -609,6 +715,10 @@ struct TickWaits {
     all: HashMap<usize, Vec<u32>>,
     last: HashMap<usize, (Vec<u32>, Vec<u32>)>,
     none_before_flip: u32,
+    /// Per tick, the microseconds of the title's own fence waits ([`card_spun`]).
+    spun_us: Vec<u32>,
+    /// Per tick, any thread's fence waits inside it ([`TICK_CARD_US`]).
+    card_us: Vec<u32>,
 }
 
 fn tick_waits() -> std::sync::MutexGuard<'static, [TickWaits; 2]> {
@@ -637,9 +747,13 @@ fn waits_at_flip() {
     if !latency_times() {
         return;
     }
+    TICK_OPEN_US.store(0, Relaxed);
+    let card = TICK_CARD_US.swap(0, Relaxed) as u32;
     let mut stats = tick_waits();
     let s = &mut stats[usize::from(delayed)];
     s.ticks += 1;
+    s.spun_us.push(TICK_SPUN.take().1 as u32);
+    s.card_us.push(card);
     s.waits.push(waits.len() as u32);
     s.sum_us.push(waits.iter().map(|(_, b, e)| e.saturating_duration_since(*b).as_micros() as u32).sum());
     for (place, begin, end) in &waits {
@@ -667,7 +781,8 @@ fn tick_waits_line(s: &TickWaits, delayed: bool, q: &dyn Fn(&Vec<u32>, f64) -> f
         .take(3)
         .map(|(place, (durs, gaps))| {
             format!(
-                "{place:#x} x{} {:.1}/{:.1} ms, {:.2} ms before",
+                "{} x{} {:.1}/{:.1} ms, {:.2} ms before",
+                place_name(**place),
                 durs.len(),
                 q(durs, 0.5),
                 q(durs, 0.9),
@@ -681,7 +796,13 @@ fn tick_waits_line(s: &TickWaits, delayed: bool, q: &dyn Fn(&Vec<u32>, f64) -> f
         .iter()
         .take(5)
         .map(|(place, durs, total)| {
-            format!("{place:#x} x{} {:.1} ms/tick p50 {:.2}", durs.len(), *total as f64 / 1e3 / f64::from(s.ticks), q(durs, 0.5))
+            format!(
+                "{} x{} {:.1} ms/tick p50 {:.2}",
+                place_name(**place),
+                durs.len(),
+                *total as f64 / 1e3 / f64::from(s.ticks),
+                q(durs, 0.5)
+            )
         })
         .collect();
     tracing::info!(
@@ -689,6 +810,8 @@ fn tick_waits_line(s: &TickWaits, delayed: bool, q: &dyn Fn(&Vec<u32>, f64) -> f
         ticks = s.ticks,
         waits_per_tick = format_args!("{:.1}", q(&s.waits, 0.5) * 1e3),
         waited_per_tick = format_args!("{:.1}/{:.1}", q(&s.sum_us, 0.5), q(&s.sum_us, 0.9)),
+        fence_spin_per_tick = format_args!("{:.1}/{:.1}", q(&s.spun_us, 0.5), q(&s.spun_us, 0.9)),
+        any_thread_card_in_tick = format_args!("{:.1}/{:.1}", q(&s.card_us, 0.5), q(&s.card_us, 0.9)),
         no_wait_before_flip = s.none_before_flip,
         auto_sleep_ms = format_args!("{:.1}", f64::from(AUTO_US.load(Relaxed)) / 1e3),
         last_before_flip = %last.join("; "),

@@ -165,8 +165,15 @@ extern "system" fn wait_from(handle: HANDLE, timeout_ms: u32, caller: usize) -> 
     let result = wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
         host_wait_for_single_object(handle, timeout)
     });
-    larp_gpu::reflex::title_waited(place(caller), begin, Instant::now());
+    larp_gpu::reflex::title_waited(place_of(caller, handle), begin, Instant::now());
     result
+}
+
+/// [`place`], marked when `handle` is an event a fence sets for the card
+/// (`larp_gpu::reflex::CARD_EVENT`, under the latency legs only).
+fn place_of(caller: usize, handle: HANDLE) -> usize {
+    let card = larp_gpu::reflex::card_event(handle as usize);
+    place(caller) | if card { larp_gpu::reflex::CARD_EVENT } else { 0 }
 }
 
 /// The title's WaitForSingleObjectEx; alertable waits are never polled. The
@@ -185,7 +192,7 @@ extern "system" fn wait_ex_from(handle: HANDLE, timeout_ms: u32, alertable: i32,
         alertable,
         |timeout, alertable| unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) },
     );
-    larp_gpu::reflex::title_waited(place(caller), begin, Instant::now());
+    larp_gpu::reflex::title_waited(place_of(caller, handle), begin, Instant::now());
     result
 }
 
