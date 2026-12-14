@@ -421,8 +421,12 @@ public sealed class Choices
 /// From 14/12 it comes with LARP_OVERSCAN 144 (larp's output_mode.rs): the title renders 144 px more on each side
 /// of a 16:9 output with the DLSS scale lowered to keep the pixels rendered, only the middle is shown, and the
 /// turn stays within that margin (about 4 degrees), so the edge shows rendered pixels, not a repeated strip.
-/// Measured (runs os2, osb1/osp1/osb2/osp2): no side strip, 47 % of the turn's latency removed, no fps change
-/// out of the runs' noise; a thin band (about 10 px) stays in the top or bottom corner on the side turned to.
+/// The middle shown is then rendered at 0.623 of its width and height under DLSS Quality (0.667 without), about
+/// 0.54 under Balanced; with the title's own upscaler (no DLSS/FSR answer) the scale is not lowered and 15 % more
+/// pixels are rendered. Measured (runs os2, osb1/osp1/osb2/osp2, osl1): no side strip, 47 % of the turn's latency
+/// removed, no fps change within about 1 fps (the walk's turns land differently each run); within each pair +3-4 %
+/// draws and +1-2 % card time a present, so about 1 % expected. A band stays in the top or bottom corner on the
+/// side turned to: 10 to 40 px seen in the turn stills of osp1/osp2, about 35 px by geometry at the 4 degree cap.
 /// </summary>
 public static class FrameWarp
 {
