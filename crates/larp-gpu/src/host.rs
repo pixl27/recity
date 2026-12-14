@@ -2595,6 +2595,34 @@ fn worked() -> u64 {
     WORKING[0].load(Ordering::Relaxed) + now
 }
 
+/// `LARP_BENCH_PREP_SLOWER_PCT` (a bench's test, read once; unset or 0 off):
+/// after each list's steps in [`Host::submit`], the submitting thread spins
+/// that percentage of the steps' own time more, under the submission lock,
+/// so a bench can measure what larp's preparing costs in frame time and
+/// latency (how much a faster preparing would give back). Capped at 200.
+fn prep_slower() -> u32 {
+    static PCT: OnceLock<u32> = OnceLock::new();
+    *PCT.get_or_init(|| {
+        let pct = std::env::var("LARP_BENCH_PREP_SLOWER_PCT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(200);
+        if pct != 0 {
+            tracing::info!(pct, "LARP_BENCH_PREP_SLOWER_PCT: each list's steps are followed by a spin of that share of their time (bench test)");
+        }
+        pct
+    })
+}
+
+/// Spins `long` on this thread (`prep_slower`).
+fn prep_spin(long: std::time::Duration) {
+    let until = std::time::Instant::now() + long;
+    while std::time::Instant::now() < until {
+        std::hint::spin_loop();
+    }
+}
+
 /// The thread that holds the submission lock stood waiting for the card
 /// from `since` until now ([`CARD_CLOCK_US`]).
 fn stood(since: std::time::Instant) {
@@ -12971,7 +12999,12 @@ impl Host {
                     settled += waited;
                 }
             }
+            let slower = prep_slower();
+            let steps_from = (slower != 0).then(std::time::Instant::now);
             let had_deferred = list.run_deferred(&mut batch);
+            if let Some(from) = steps_from {
+                prep_spin(from.elapsed() * slower / 100);
+            }
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]

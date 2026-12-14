@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 43] = [
+const RUNTIME_ONLY: [&str; 48] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -129,6 +129,17 @@ const RUNTIME_ONLY: [&str; 43] = [
     "LARP_FRAME_WARP_ORBIT",
     "LARP_FRAME_WARP_STEADY",
     "LARP_LATEWARP_PATH",
+    // The launcher's frame generation latency choice (`crate::cardpace`,
+    // `host::sendprep`): a sleep before the title's tick and how a
+    // submission is cut into groups; neither reaches a pipeline's
+    // description, and the player switching between them would otherwise
+    // find the manifest another build's at every switch.
+    "LARP_FG_CARD_PACE",
+    "LARP_FG_CARD_PACE_KICK",
+    "LARP_SEND_AS_PREPARED",
+    "LARP_SEND_AS_PREPARED_PARTS",
+    // A bench's slower preparing (`host::prep_slower`).
+    "LARP_BENCH_PREP_SLOWER_PCT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
