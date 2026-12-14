@@ -65,6 +65,9 @@ pub mod mfg;
 /// `LARP_MIP_BIAS`: an opt-in LOD bias on the samplers the title makes, and
 /// the title's own global bias said against the upscaler's render scale.
 pub(crate) mod mip_bias;
+/// `LARP_ANISO`: opt-in anisotropic filtering on the samplers the title
+/// makes in its heaps.
+pub(crate) mod aniso;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;

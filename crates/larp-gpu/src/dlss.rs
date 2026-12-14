@@ -1819,6 +1819,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if a_minute_after_the_first_dispatch() {
         tracing::info!("{}", crate::mip_bias::title_bias_line(render[0], upscale[0]));
         crate::mip_bias::summarise_now();
+        crate::aniso::summarise_now();
         if let Some(line) = mask_counts_line() {
             tracing::info!("{line}");
         }
