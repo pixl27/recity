@@ -443,6 +443,33 @@ pub unsafe fn ultrawide_output(hash: &str, base: usize, series_s: bool, output: 
     Ok(())
 }
 
+/// The overscan's display mode (`LARP_OVERSCAN`, `larp_gpu::overscan`): the
+/// title's SDR display mode made `output`, the output widened, as the native
+/// ultrawide output does (its first patch alone: the temporal scale, the
+/// settings copy and the HUD stay the 16:9 output's), so the title takes an
+/// output that is not 16:9.
+///
+/// # Safety
+/// `base` is the mapped retail image and no title thread runs yet.
+pub unsafe fn overscan_mode(hash: &str, base: usize, output: (u32, u32)) -> anyhow::Result<()> {
+    anyhow::ensure!(hash == RETAIL_BUILD, "unsupported build for the overscan");
+    let mode = base + 0x0615_c100;
+    // SAFETY: the caller holds the mapped retail image, identified above.
+    unsafe {
+        let stock_mode = (mode as *const [u8; 16]).read_unaligned();
+        anyhow::ensure!(
+            blake3::hash(&stock_mode).to_hex().as_str()
+                == "abfb5438d8153b6a0b8d08f33f4f0066e5383925b55aacc5f669131f3f51d4cf",
+            "unexpected SDR mode"
+        );
+        let mut new_mode = stock_mode;
+        new_mode[..4].copy_from_slice(&output.0.to_le_bytes());
+        new_mode[4..8].copy_from_slice(&output.1.to_le_bytes());
+        larp_loader::patch(mode, &stock_mode, &new_mode)?;
+    }
+    Ok(())
+}
+
 /// Patches the Series X (`+0x247AD4A`) and Series S (`+0x247AD45`) UI memory
 /// pool sizes in the retail build when a custom output resolution is requested,
 /// preventing the `+0x247AF2D` (`exit -2147483645`) assert at `System Init`.

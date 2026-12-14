@@ -442,6 +442,10 @@ pub(crate) fn record(
         if maps_interface(blend, crate::hud_layout::active(), larp_core::NATIVE_OUTPUT.get().copied(), size) {
             let source = plane.GetDesc();
             bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
+        } else if !blend {
+            // The overscanned scene: its middle only, texel for pixel.
+            let source = plane.GetDesc();
+            bar_u_scale = crate::output_mode::shown_part([source.Width, u64::from(source.Height)], size);
         }
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);

@@ -418,6 +418,11 @@ public sealed class Choices
 /// person at 22 fps, turned about the lens (LARP_FRAME_WARP_ORBIT=off: no holes around the character).
 /// Measured that day on full-stick turns under XeSS 3x (bench E:\larp\jeu-fw, run gO15a): 43 % of the turn's
 /// latency removed, a thin strip at the screen's edge repeated while turning fast, no fps change.
+/// From 14/12 it comes with LARP_OVERSCAN 144 (larp's output_mode.rs): the title renders 144 px more on each side
+/// of a 16:9 output with the DLSS scale lowered to keep the pixels rendered, only the middle is shown, and the
+/// turn stays within that margin (about 4 degrees), so the edge shows rendered pixels, not a repeated strip.
+/// Measured (runs os2, osb1/osp1/osb2/osp2): no side strip, 47 % of the turn's latency removed, no fps change
+/// out of the runs' noise; a thin band (about 10 px) stays in the top or bottom corner on the side turned to.
 /// </summary>
 public static class FrameWarp
 {
@@ -438,6 +443,7 @@ public static class FrameWarp
             s.Add(new("LARP_FRAME_WARP_ORBIT", "off"));
             s.Add(new("LARP_FRAME_WARP_MAX_DEG", "15"));
         }
+        s.Add(new("LARP_OVERSCAN", on ? "144" : "0"));
         return s;
     }
 }

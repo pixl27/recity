@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 50] = [
+const RUNTIME_ONLY: [&str; 51] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -131,6 +131,11 @@ const RUNTIME_ONLY: [&str; 50] = [
     "LARP_FRAME_WARP_PITCH",
     "LARP_FRAME_WARP_EDGE_PAD",
     "LARP_LATEWARP_PATH",
+    // The overscan for Frame Warp (`crate::output_mode::overscan`): the
+    // title's output and render sizes, which no pipeline's description holds
+    // (runs osp1/osp2 of 14/12 with the manifest off made no blob, at the
+    // start or after it, over the cache of the 1920x1080 runs).
+    "LARP_OVERSCAN",
     // The launcher's frame generation latency choice (`crate::cardpace`,
     // `host::sendprep`): a sleep before the title's tick and how a
     // submission is cut into groups; neither reaches a pipeline's
@@ -899,6 +904,7 @@ mod tests {
             "LARP_FRAME_WARP_PITCH",
             "LARP_FRAME_WARP_EDGE_PAD",
             "LARP_LATEWARP_PATH",
+            "LARP_OVERSCAN",
         ] {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }

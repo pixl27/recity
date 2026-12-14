@@ -235,11 +235,11 @@ public partial class MainWindow : Window
                 ("12", "Réduite", true, "15 à 25 ms de moins, et autant sur les pires 10 % des images. À scène égale, même temps par image qu'en Normale (à 0,5 ms près en moyenne) ; images générées jusqu'à 5 points moins régulières (mesuré le 14/12)"),
                 ("8", "Minimale", true, "22 à 25 ms de moins (5 à 9 de moins que Réduite, 3 à 10 sur les pires 10 %) ; larp envoie aussi ses gros lots en morceaux, ce qui réduit le coût de cette cible. Mais 0 à 2 ms de plus par image que Réduite selon les mesures (environ 1 ms, 0,5 fps), environ 14 % des images en 4x et des images générées 2 à 4 points moins régulières (mesuré le 14/12)")));
         var warp = FrameWarp.Ready(config.LarpDir);
-        Row(RowFrameWarp, "NVIDIA Reflex 2 (Frame Warp)", "Chaque image affichée, les générées aussi, tourne au dernier moment vers où pointe le stick droit. Mesuré ici en XeSS 3x, stick à fond : 43 % du retard de la caméra en virage enlevé, fps inchangés ; en tournant vite, une fine bande au bord de l'écran se répète. Compte au prochain lancement.",
+        Row(RowFrameWarp, "NVIDIA Reflex 2 (Frame Warp)", "Chaque image affichée, les générées aussi, tourne au dernier moment vers où pointe le stick droit. Le jeu calcule 144 px de plus de chaque côté, hors de l'écran, avec le même nombre de pixels rendus : en tournant, ce sont eux qui apparaissent au bord, au lieu d'une bande répétée. Mesuré ici avec la génération d'images, stick à fond : 47 % du retard de la caméra en virage enlevé, pas de perte de fps mesurée (14/12). Compte au prochain lancement.",
             Seg(() => config.FrameWarp, v => { config.FrameWarp = v; config.Save(); }, null,
                 ("off", "Off", true, ""),
                 ("4", "4°", warp, warp
-                    ? "Jusqu'à environ 4° de rotation par image (vue à la 3e personne, 22 fps), autour de l'objectif : pas de trous autour du personnage. Plus d'angle enlèverait plus de retard, mais la bande répétée du bord devient large (250 à 380 px mesurés vers 10°)."
+                    ? "Jusqu'à environ 4° de rotation par image, autour de l'objectif : pas de trous autour du personnage, pas de bande sur les côtés. En virage rapide reste une fine bande (une dizaine de px) dans le coin haut ou bas du côté où l'on tourne. Écran 16:9 seulement pour la marge."
                     : "Il faut nvngx_latewarp.dll à côté de larp.exe")));
 
         Row(RowFullscreen, "Plein écran", "La fenêtre couvre l'écran, sans bord, dès le démarrage. Alt+Entrée bascule en jeu.",

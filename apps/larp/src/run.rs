@@ -248,7 +248,18 @@ pub fn run(
             let _ = larp_core::NATIVE_OUTPUT.set(res);
             println!("resolution     native SDR display mode {}x{}", res.0, res.1);
         } else {
-            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, res);
+            // The title is given the output widened by the overscan
+            // (`LARP_OVERSCAN`; its middle alone is shown).
+            let rendered = larp_gpu::rendered_size(res);
+            if rendered != res {
+                // SAFETY: the mapped image is live and no title thread has started.
+                unsafe { crate::hooks::overscan_mode(&hash, image.base(), rendered)? };
+                println!(
+                    "resolution     overscan: the title renders {}x{}, the middle {}x{} is shown",
+                    rendered.0, rendered.1, res.0, res.1
+                );
+            }
+            crate::hooks::ui_pool_for_resolution(&hash, image.base(), series_s, rendered);
         }
     } else if matches!(console, Console::SeriesS) {
         larp_hle::modules::d3d12x::set_default_present_cap(1920, 1080);

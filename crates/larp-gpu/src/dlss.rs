@@ -351,7 +351,14 @@ pub fn answers() -> bool {
 /// line of the title's grid ([`GRID`]) that is not past the output's.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
     let selected = taken();
-    let scale = f64::from(f32::from_bits(selected as u32));
+    // Under the overscan (`crate::output_mode::overscan`), the output is
+    // wider by its margins: the scale is lowered on both sides so as many
+    // pixels are rendered as for the output chosen.
+    let same_pixels = match (u32::try_from(width), u32::try_from(height)) {
+        (Ok(w), Ok(h)) => crate::output_mode::same_pixels_scale((w, h)),
+        _ => 1.0,
+    };
+    let scale = f64::from(f32::from_bits(selected as u32)) * same_pixels;
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID

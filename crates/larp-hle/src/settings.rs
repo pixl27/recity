@@ -1263,10 +1263,15 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
     unsafe {
         match target {
             Target::Field { at, kind } => Some(read(block, at, kind)),
-            Target::OutputSize { width_at, height_at } => Some(size(
-                read(block, width_at, Kind::U32) as u32,
-                read(block, height_at, Kind::U32) as u32,
-            )),
+            Target::OutputSize { width_at, height_at } => {
+                // The title's output is the one chosen widened by the
+                // overscan (`put`): read back as the one chosen.
+                let (w, h) = larp_gpu::chosen_size((
+                    read(block, width_at, Kind::U32) as u32,
+                    read(block, height_at, Kind::U32) as u32,
+                ));
+                Some(size(w, h))
+            }
             Target::UpscalerScale
             | Target::Reflex
             | Target::Vsync
@@ -1307,7 +1312,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
         match target {
             Target::Field { at, kind } => write(block, at, kind, v),
             Target::OutputSize { width_at, height_at } => {
-                let (w, h) = size_of(v);
+                // Wider by the overscan (`LARP_OVERSCAN`), whose middle
+                // alone is shown (`larp_gpu::overscan`).
+                let (w, h) = larp_gpu::rendered_size(size_of(v));
                 write(block, width_at, Kind::U32, f64::from(w));
                 write(block, height_at, Kind::U32, f64::from(h));
                 // When rendering below 4K (e.g. 2560x1440 or 1920x1080 on Series X), enable

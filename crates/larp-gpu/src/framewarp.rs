@@ -135,7 +135,7 @@ static ORBIT: AtomicBool = AtomicBool::new(true);
 static PITCH_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
 /// The mirrored margin around the warp's picture and depth, in the output's
 /// pixels on each side (`LARP_FRAME_WARP_EDGE_PAD`, whole groups of 8, 0 for
-/// none, at most 512; 96 unless set): section 5.
+/// none, at most 512; 96 unless set, 0 under `LARP_OVERSCAN`): section 5.
 static EDGE_PAD: AtomicU32 = AtomicU32::new(96);
 /// `LARP_FRAME_WARP_STEADY=on` (off by default, not measured yet): the warp
 /// is meant never to jump for a reason other than the look input. The
@@ -240,8 +240,12 @@ pub fn configure(ini_mode: Option<&str>, ini_fg: Option<&str>) {
     if let Some(part) = number(var("LARP_FRAME_WARP_PITCH")) {
         PITCH_BITS.store(part.clamp(0.0, 1.0).to_bits(), Relaxed);
     }
-    if let Some(px) = number(var("LARP_FRAME_WARP_EDGE_PAD")) {
-        EDGE_PAD.store(px.clamp(0.0, 512.0) as u32 / 8 * 8, Relaxed);
+    match number(var("LARP_FRAME_WARP_EDGE_PAD")) {
+        Some(px) => EDGE_PAD.store(px.clamp(0.0, 512.0) as u32 / 8 * 8, Relaxed),
+        // Under the overscan the picture already has rendered pixels past
+        // the screen's edges, and the turn stays within them (`within_margin`).
+        None if crate::output_mode::overscan() > 0 => EDGE_PAD.store(0, Relaxed),
+        None => {}
     }
     let _ = SOURCES.set(format!(
         "frame_warp = {} ({mode_from}), frame_warp_fg = {} ({fg_from})",
@@ -849,7 +853,7 @@ impl PoseTracker {
         };
         let alpha = 1.0 - (-seconds / response).exp();
         let limit = self.limit(view, c);
-        let goal = radial_clamp(raw, limit);
+        let goal = within_margin(radial_clamp(raw, limit), view);
         for i in 0..2 {
             let old = self.correction[i];
             let weight = if old * goal[i] < 0.0 || goal[i] == 0.0 { alpha.max(0.88) } else { alpha };
@@ -859,6 +863,7 @@ impl PoseTracker {
         if mag > limit {
             self.correction = self.correction.map(|x| x * limit / mag);
         }
+        self.correction = within_margin(self.correction, view);
         let trusted = newer.is_some() || scales.iter().any(|&s| s != 0.0);
         let sampled = self.sampled_at(now, delay);
         Prediction {
@@ -908,7 +913,7 @@ impl PoseTracker {
         let look = Look { mouse: remaining != [0.0; 2], pad: pad != [0.0; 2] };
         let s = self.scales();
         let raw = [s[0] * remaining[0] + s[2] * pad[0], s[1] * remaining[1] + s[3] * pad[1] * pitch_part()];
-        let [yaw, pitch] = radial_clamp(raw, self.limit(base, c));
+        let [yaw, pitch] = within_margin(radial_clamp(raw, self.limit(base, c)), base);
         let sampled = self.sampled_at(now, delay);
         (
             orbit_view(base, yaw, pitch, orbit_radius(self.orbit.effective())),
@@ -1010,6 +1015,25 @@ fn orbit_radius(radius: f64) -> f64 {
 
 fn radius_if(orbit: bool, radius: f64) -> f64 {
     if orbit { radius } else { 0.0 }
+}
+
+/// Under the overscan (`crate::output_mode::overscan`), where `part` of the
+/// title's picture width is shown: the widest yaw (radians) a turn from
+/// `view`'s camera makes before the shown middle reaches past the rendered
+/// picture's edge. None without one.
+fn margin_yaw(view: &View, part: Option<f64>) -> Option<f64> {
+    let part = part.filter(|p| *p > 0.0 && *p < 1.0)?;
+    // The tangent of the half width the title rendered.
+    let wide = 1.0 / view.to_clip[0][0];
+    (wide.is_finite() && wide > 0.0).then(|| wide.atan() - (wide * part).atan())
+}
+
+/// `turn` with its yaw within [`margin_yaw`] of `view`, under the overscan.
+fn within_margin(turn: [f64; 2], view: &View) -> [f64; 2] {
+    match margin_yaw(view, crate::output_mode::overscan_part()) {
+        Some(cap) => [turn[0].clamp(-cap, cap), turn[1]],
+        None => turn,
+    }
 }
 
 fn radial_clamp(turn: [f64; 2], limit: f64) -> [f64; 2] {
@@ -2714,6 +2738,24 @@ mod tests {
     /// A row vector times a matrix, as the views' matrices are applied.
     fn times(v: [f64; 4], m: &crate::dlssfg::M4) -> [f64; 4] {
         std::array::from_fn(|c| (0..4).map(|r| v[r] * m[r][c]).sum())
+    }
+
+    #[test]
+    fn the_overscan_caps_the_yaw_where_the_shown_edge_meets_the_rendered_one() {
+        // 1920 of 2208 shown, the shown view 79.3 degrees wide (the title's
+        // 50 vertical at 16:9).
+        let shown = (25.0f64.to_radians().tan()) * 16.0 / 9.0;
+        let part = 1920.0 / 2208.0;
+        let mut view = test_view([0.0; 3], 0.0, 0.0);
+        view.to_clip[0][0] = part / shown;
+        let cap = margin_yaw(&view, Some(part)).unwrap();
+        let expected = (shown / part).atan() - shown.atan();
+        assert!((cap - expected).abs() < 1e-12);
+        assert!((cap.to_degrees() - 3.97).abs() < 0.02, "{}", cap.to_degrees());
+        // The shown edge turned by the cap lands on the rendered edge.
+        assert!(((shown.atan() + cap).tan() - shown / part).abs() < 1e-9);
+        assert_eq!(margin_yaw(&view, None), None);
+        assert_eq!(margin_yaw(&view, Some(1.0)), None);
     }
 
     #[test]
