@@ -47,8 +47,8 @@ public sealed class Config
     /// <summary>
     /// Frame generation's card pacing (larp's LARP_FG_CARD_PACE, targets measured on 13-14/12; CardPace.Switches):
     /// "off", "12" (the default: about 15-25 ms less from the pads to the screen at no measured frame time cost
-    /// against 12 alone) or "8" (about 30 ms less, but about 1 ms a frame slower in the heaviest scenes); both
-    /// with the kick (LARP_FG_CARD_PACE_KICK=2).
+    /// against 12 alone) or "8" (about 30 ms less, but about 1 ms a frame slower than "12"); both with the kick
+    /// (LARP_FG_CARD_PACE_KICK=2), "8" also with LARP_SEND_AS_PREPARED=1.
     /// </summary>
     public string CardPace { get; set; } = "12";
     /// <summary>
@@ -460,14 +460,24 @@ public static class FrameWarp
 /// 130.4; 12 ms + kick 105.4 and 104.2 / 122.7 and 119.7 at the same frame time (-0.06 ms at equal draws, none over
 /// 8,500 draws); 8 ms + kick 99.4 and 95.0 / 111.6 and 111.5, +1.0 ms a frame against 12 + kick (+1.3 to +1.8 over
 /// 8,000 draws) and about 13 % of frames at 4x; off 128.4 and 128.7 / 148.7 and 144.2.
+/// Minimale also gives LARP_SEND_AS_PREPARED=1. Series 17 (LARP_CARD_CLOCK=1): the lower the target, the longer the
+/// card has nothing of ours to run, mostly while larp still prepares (12 + kick 0.1-0.6 ms a frame, 8 + kick 0.4-1.1,
+/// 4 + kick 1.5-2.6). Series 18 (14/12, 190-235 s, 3x): 8 + kick + send as prepared 101.7 and 100.8 / 112.9 and
+/// 112.2 against 8 + kick 103.0 and 102.4 / 117.1 and 117.3 and 12 + kick 107.7 and 107.5 / 119.3 and 122.7; frame
+/// time at equal draws (190-295 s) -2.33 ms against 8 + kick, +0.95 against 12 + kick; send as prepared with 12 + kick
+/// +1.18 ms (one run on the route), so not for Réduite. Shots at 176 and 205 s clean.
 /// </summary>
 public static class CardPace
 {
     /// <summary>The variables a start gives for `choice`.</summary>
-    public static List<KeyValuePair<string, string>> Switches(string choice) =>
-        choice is "12" or "8"
-            ? new() { new("LARP_FG_CARD_PACE", choice), new("LARP_FG_CARD_PACE_KICK", "2") }
-            : new() { new("LARP_FG_CARD_PACE", "off") };
+    public static List<KeyValuePair<string, string>> Switches(string choice) => choice switch
+    {
+        "12" => new() { new("LARP_FG_CARD_PACE", "12"), new("LARP_FG_CARD_PACE_KICK", "2") },
+        // With so short a queue the card waits for larp's preparing of the next submission; sending a large title
+        // submission in groups as they are prepared feeds it (series 18: -2.3 ms a frame against 8 ms + kick alone).
+        "8" => new() { new("LARP_FG_CARD_PACE", "8"), new("LARP_FG_CARD_PACE_KICK", "2"), new("LARP_SEND_AS_PREPARED", "1") },
+        _ => new() { new("LARP_FG_CARD_PACE", "off") },
+    };
 }
 
 /// <summary>
