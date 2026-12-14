@@ -124,6 +124,19 @@ static TRACE: AtomicBool = AtomicBool::new(false);
 /// (orbit radius 0), so the warp is a pure rotation: nothing near the camera
 /// moves against what is behind it, and no depth edge opens.
 static ORBIT: AtomicBool = AtomicBool::new(true);
+/// How much of the up and down turn foretold from the stick the warp makes
+/// (`LARP_FRAME_WARP_PITCH`, 0 to 1; 0 unless set; the mouse's is made
+/// whole). A stick pushed sideways is rarely level, and a third-person
+/// camera that levels itself does not follow what is left of it: the warp
+/// then pushed the picture up or down by a turn the title never made, and a
+/// band at the top or the bottom of the screen had no picture. From
+/// vodka-fw (tomk134/vodka-fw at 3d9d7e9ba1, patch series on vodka v0.7.0:
+/// 27b6d77a, with the 0 default of 622df2a2).
+static PITCH_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
+/// The mirrored margin around the warp's picture and depth, in the output's
+/// pixels on each side (`LARP_FRAME_WARP_EDGE_PAD`, whole groups of 8, 0 for
+/// none, at most 512; 96 unless set): section 5.
+static EDGE_PAD: AtomicU32 = AtomicU32::new(96);
 /// `LARP_FRAME_WARP_STEADY=on` (off by default, not measured yet): the warp
 /// is meant never to jump for a reason other than the look input. The
 /// calibrators' trust reaches the aims through a weight eased over
@@ -190,6 +203,11 @@ fn number(value: Option<String>) -> Option<f32> {
     value.and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| v.is_finite())
 }
 
+/// [`PITCH_BITS`] as a factor.
+fn pitch_part() -> f64 {
+    f32::from_bits(PITCH_BITS.load(Relaxed)) as f64
+}
+
 /// Sets the mode from the settings file's `frame_warp` and `frame_warp_fg`
 /// (`ini_mode`, `ini_fg`, as written) and the variables, which win; reads
 /// the tunables (`LARP_FRAME_WARP_MAX_DEG`, `LARP_FRAME_WARP_INPUT_DELAY_MS`,
@@ -218,6 +236,12 @@ pub fn configure(ini_mode: Option<&str>, ini_fg: Option<&str>) {
     }
     if let Some(ms) = number(var("LARP_FRAME_WARP_INPUT_DELAY_MS")) {
         INPUT_DELAY_MS_BITS.store(ms.clamp(0.0, 50.0).to_bits(), Relaxed);
+    }
+    if let Some(part) = number(var("LARP_FRAME_WARP_PITCH")) {
+        PITCH_BITS.store(part.clamp(0.0, 1.0).to_bits(), Relaxed);
+    }
+    if let Some(px) = number(var("LARP_FRAME_WARP_EDGE_PAD")) {
+        EDGE_PAD.store(px.clamp(0.0, 512.0) as u32 / 8 * 8, Relaxed);
     }
     let _ = SOURCES.set(format!(
         "frame_warp = {} ({mode_from}), frame_warp_fg = {} ({fg_from})",
@@ -287,9 +311,13 @@ fn start_line(fg_each: u32) -> String {
         )
     };
     format!(
-        "frame warp: on ({sources}); runtime {runtime}; {generation}; budget {:.2} degrees, input delay {:.1} ms",
+        "frame warp: on ({sources}); runtime {runtime}; {generation}; budget {:.2} degrees, input delay {:.1} ms, \
+         orbit {}, the stick's foretold up and down turn {:.2} of it, mirrored margin {} pixels a side",
         f32::from_bits(MAX_DEG_BITS.load(Relaxed)),
         f32::from_bits(INPUT_DELAY_MS_BITS.load(Relaxed)),
+        if ORBIT.load(Relaxed) { "on" } else { "off" },
+        f32::from_bits(PITCH_BITS.load(Relaxed)),
+        EDGE_PAD.load(Relaxed),
     )
 }
 
@@ -805,8 +833,9 @@ impl PoseTracker {
         };
         let mut raw = [lx, ly];
         if ts > 0 && now.saturating_sub(ts) < 100_000_000 {
+            let part = [1.0, if use_mouse { 1.0 } else { pitch_part() }];
             for i in 0..2 {
-                raw[i] += axes[i] * units[i];
+                raw[i] += axes[i] * units[i] * part[i];
             }
         }
         // Smooth changes to the correction, never the underlying rendered
@@ -878,7 +907,7 @@ impl PoseTracker {
         }
         let look = Look { mouse: remaining != [0.0; 2], pad: pad != [0.0; 2] };
         let s = self.scales();
-        let raw = [s[0] * remaining[0] + s[2] * pad[0], s[1] * remaining[1] + s[3] * pad[1]];
+        let raw = [s[0] * remaining[0] + s[2] * pad[0], s[1] * remaining[1] + s[3] * pad[1] * pitch_part()];
         let [yaw, pitch] = radial_clamp(raw, self.limit(base, c));
         let sampled = self.sampled_at(now, delay);
         (
@@ -1794,6 +1823,13 @@ struct Lane {
     out: Option<(ID3D12Resource, [u32; 2], DXGI_FORMAT)>,
     timer: Option<Timer>,
     timer_tried: Option<bool>,
+    /// The mirrored margin's pass (made once; none if it could not be) and
+    /// textures (section 5), and textures of earlier sizes that lists in
+    /// flight may still read.
+    margin_pass: Option<MarginPass>,
+    margin_tried: bool,
+    margin: Option<Margin>,
+    margin_kept: VecDeque<ID3D12Resource>,
 }
 
 // SAFETY: NGX's objects are used under `crate::dlss::lock`; the timer's
@@ -1893,13 +1929,34 @@ fn warp(
     if let Some((_, Some((timed, ms)))) = stamp {
         count(timed, |c| c.gpu_ms.push(ms));
     }
-    // SAFETY: an open list of ours; our textures in their states of rest.
-    unsafe { list.ResourceBarrier(&[transition(&out, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]) };
-    let done = lane.ngx.as_mut().ok_or(Unwarped::NoFeature).and_then(|ngx| {
-        ngx.evaluate(list, color, depth.0, &out, size, depth.1, depth.2, target, rendered)
-    });
-    // SAFETY: as above.
-    unsafe { list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST)]) };
+    let done = match record_margin(lane, host, list, color, size, format, (depth.0, depth.1)) {
+        // The warp reads and writes the wider pictures; the frame is their
+        // middle.
+        Some(m) => {
+            let done = lane.ngx.as_mut().ok_or(Unwarped::NoFeature).and_then(|ngx| {
+                let (wide_target, wide_rendered) = (padded_view(target, m.scale), padded_view(rendered, m.scale));
+                ngx.evaluate(list, &m.color, &m.depth, &m.out, m.size, m.depth_size, depth.2, &wide_target, &wide_rendered)
+            });
+            if done.is_ok() {
+                record_middle(list, &m, &out, size);
+            } else {
+                // SAFETY: an open list of ours; the wider output left in
+                // unordered access by `record_margin`.
+                unsafe { list.ResourceBarrier(&[transition(&m.out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST)]) };
+            }
+            done
+        }
+        None => {
+            // SAFETY: an open list of ours; our textures in their states of rest.
+            unsafe { list.ResourceBarrier(&[transition(&out, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]) };
+            let done = lane.ngx.as_mut().ok_or(Unwarped::NoFeature).and_then(|ngx| {
+                ngx.evaluate(list, color, depth.0, &out, size, depth.1, depth.2, target, rendered)
+            });
+            // SAFETY: as above.
+            unsafe { list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST)]) };
+            done
+        }
+    };
     if let (Some((slot, _)), Some(timer)) = (stamp, lane.timer.as_mut()) {
         timer.end(list, slot, kind);
     }
@@ -2292,6 +2349,345 @@ fn trace_show(kind: Kind, generated: Option<usize>, now: u64, base: &View, shown
     );
 }
 
+// ============================================================================
+// 5. A mirrored margin around the warp's picture and depth
+// ============================================================================
+//
+// A turn moves the picture, and along the edges it moves away from there is
+// nothing rendered to take: `nvngx_latewarp.dll` fills that strip from the
+// edge line. So the warp is given a picture and a depth with a mirrored
+// margin around them (`LARP_FRAME_WARP_EDGE_PAD` pixels a side), and cameras
+// whose projections cover that wider picture; the frame is the middle of its
+// output. What the margin brings in is the picture's own edge reflected, not
+// what is really there, but with the edge's texture. A turn wider than the
+// margin still shows the edge line past it. From vodka-fw (tomk134/vodka-fw
+// at 3d9d7e9ba1, patch series on vodka v0.7.0: 1d559c9a), onto larp's lanes.
+
+const MARGIN_HLSL: &str = r#"
+cbuffer Cb : register(b0) {
+    int2 g_src_size;
+    int2 g_pad;
+};
+Texture2D<float4> g_src : register(t0);
+RWTexture2D<float4> g_dst : register(u0);
+
+int mirrored(int v, int n) {
+    v = v < 0 ? -v - 1 : v;
+    v = v >= n ? 2 * n - 1 - v : v;
+    return clamp(v, 0, n - 1);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    int2 p = int2(id.xy) - g_pad;
+    int2 s = int2(mirrored(p.x, g_src_size.x), mirrored(p.y, g_src_size.y));
+    g_dst[id.xy] = g_src.Load(int3(s, 0));
+}
+"#;
+
+/// The wider depth's format: what the warp reads of a depth is its first
+/// channel.
+const MARGIN_DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
+/// Tables of two descriptors (the source's, the copy's) in a lane's ring: a
+/// warp takes two, so a table is written again 128 warps on, long after the
+/// list that read it ran.
+const MARGIN_TABLES: u32 = 256;
+/// Textures of earlier sizes a lane keeps for lists in flight.
+const MARGIN_KEPT: usize = 9;
+
+/// The margin's compute pass: a root signature of four constants and a
+/// table (t0, u0), its pipeline and a ring of tables in its own heap.
+struct MarginPass {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    heap: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: u32,
+}
+
+impl MarginPass {
+    fn new(device: &ID3D12Device) -> Result<MarginPass, String> {
+        let range = |kind, at| D3D12_DESCRIPTOR_RANGE {
+            RangeType: kind,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: at,
+        };
+        let ranges = [range(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 0), range(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1)];
+        let params = [
+            crate::host::root_param_constants(0, 4),
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            NumStaticSamplers: 0,
+            pStaticSamplers: std::ptr::null(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+        };
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: the description points at the live parameters and ranges;
+        // the blob's bytes are used before it is dropped; plain heap creation.
+        let (root, heap) = unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+                .map_err(|e| format!("its root signature ({e})"))?;
+            let blob = blob.ok_or("its root signature (no blob)")?;
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let root: ID3D12RootSignature =
+                device.CreateRootSignature(0, bytes).map_err(|e| format!("its root signature ({e})"))?;
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: MARGIN_TABLES * 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| format!("its heap ({e})"))?;
+            (root, heap)
+        };
+        let code = crate::host::compile(MARGIN_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .map_err(|e| format!("its shader did not compile ({e})"))?;
+        // SAFETY: the description points at the live code and root signature
+        // through the call.
+        let pso = unsafe {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })
+        }
+        .map_err(|e| format!("its pipeline ({e})"))?;
+        // SAFETY: plain queries of a live heap and device.
+        unsafe {
+            Ok(MarginPass {
+                cpu: heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: heap.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: device.GetDescriptorHandleIncrementSize(kind),
+                heap,
+                root,
+                pso,
+                next: 0,
+            })
+        }
+    }
+}
+
+/// What the warp reads and writes in place of the frame's own textures,
+/// each at rest in [`REST`]: the wider picture and depth and the warp's
+/// wider output.
+#[derive(Clone)]
+struct Margin {
+    color: ID3D12Resource,
+    depth: ID3D12Resource,
+    out: ID3D12Resource,
+    /// The wider picture's and depth's sizes.
+    size: [u32; 2],
+    depth_size: [u32; 2],
+    /// The margin, in the picture's pixels and in the depth's.
+    pad: u32,
+    depth_pad: [u32; 2],
+    /// The frame's part of the wider picture, on x and y.
+    scale: [f64; 2],
+    /// What they were made for: the frame's size and format, its depth's
+    /// size, the margin.
+    made_for: ([u32; 2], DXGI_FORMAT, [u32; 2], u32),
+}
+
+/// The margin's textures for a frame of `size`, `format` and `depth_size`,
+/// with `pad` pixels a side: of the sizes the warp reads.
+fn margin_textures(size: [u32; 2], format: DXGI_FORMAT, depth_size: [u32; 2], pad: u32) -> Option<Margin> {
+    // The depth's margin is the same part of its picture.
+    let depth_pad = [0, 1].map(|i| (f64::from(pad) * f64::from(depth_size[i]) / f64::from(size[i])).round() as u32);
+    let wide = [size[0] + 2 * pad, size[1] + 2 * pad];
+    let wide_depth = [depth_size[0] + 2 * depth_pad[0], depth_size[1] + 2 * depth_pad[1]];
+    let texture = |size: [u32; 2], format| {
+        crate::dlssfg::texture(
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(size[0]),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            },
+            REST,
+        )
+    };
+    Some(Margin {
+        color: texture(wide, format)?,
+        depth: texture(wide_depth, MARGIN_DEPTH_FORMAT)?,
+        out: texture(wide, format)?,
+        size: wide,
+        depth_size: wide_depth,
+        pad,
+        depth_pad,
+        scale: [0, 1].map(|i| f64::from(size[i]) / f64::from(wide[i])),
+        made_for: (size, format, depth_size, pad),
+    })
+}
+
+/// The camera `view` with its projection over a picture `scale` times as
+/// wide: what was at the frame's edge is `scale` of the way to the wider
+/// picture's.
+fn padded_view(view: &View, scale: [f64; 2]) -> View {
+    let mut wide = *view;
+    for r in 0..4 {
+        wide.to_clip[r][0] *= scale[0];
+        wide.to_clip[r][1] *= scale[1];
+    }
+    for c in 0..4 {
+        wide.from_clip[0][c] /= scale[0];
+        wide.from_clip[1][c] /= scale[1];
+    }
+    wide
+}
+
+/// Records on `list` the wider copies of the frame's picture `color` (ours,
+/// of `size` and `format`, in [`REST`]) and of its depth (`depth`'s first
+/// `depth.1` pixels, in a shader's read outside the pixel stage), each
+/// mirrored into its margin, and gives the lane's margin textures, left in
+/// [`REST`]. None (the warp then reads the frame's own): no margin is set,
+/// the picture's format cannot be written by a shader, or something of it
+/// could not be made.
+fn record_margin(
+    lane: &mut Lane,
+    host: &Host,
+    list: &ID3D12GraphicsCommandList,
+    color: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    depth: (&ID3D12Resource, [u32; 2]),
+) -> Option<Margin> {
+    let pad = EDGE_PAD.load(Relaxed);
+    if pad == 0 || size.contains(&0) || depth.1.contains(&0) {
+        return None;
+    }
+    let wide_format = crate::mvfg::write_format(format);
+    if wide_format != crate::mvfg::read_format(format) {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(format = format.0, "frame warp: no mirrored margin for pictures of this format (said once)");
+        }
+        return None;
+    }
+    if !lane.margin_tried {
+        lane.margin_tried = true;
+        match MarginPass::new(&host.device) {
+            Ok(pass) => lane.margin_pass = Some(pass),
+            Err(why) => tracing::warn!("frame warp: no mirrored margin: {why}; the warp reads the frame as it is"),
+        }
+    }
+    lane.margin_pass.as_ref()?;
+    let made_for = (size, wide_format, depth.1, pad);
+    if lane.margin.as_ref().is_none_or(|m| m.made_for != made_for) {
+        if let Some(old) = lane.margin.take() {
+            lane.margin_kept.extend([old.color, old.depth, old.out]);
+            while lane.margin_kept.len() > MARGIN_KEPT {
+                lane.margin_kept.pop_front();
+            }
+        }
+        let made = margin_textures(size, wide_format, depth.1, pad)?;
+        tracing::info!(
+            pixels = pad,
+            width = made.size[0],
+            height = made.size[1],
+            depth_width = made.depth_size[0],
+            depth_height = made.depth_size[1],
+            "frame warp: the warp reads a picture with a mirrored margin"
+        );
+        lane.margin = Some(made);
+    }
+    let m = lane.margin.clone()?;
+    let pass = lane.margin_pass.as_mut()?;
+    // SAFETY: a live resource.
+    let depth_format = crate::mvfg::read_format(unsafe { depth.0.GetDesc() }.Format);
+    let jobs = [
+        (color, wide_format, &m.color, wide_format, size, [m.pad; 2], m.size),
+        (depth.0, depth_format, &m.depth, MARGIN_DEPTH_FORMAT, depth.1, m.depth_pad, m.depth_size),
+    ];
+    // SAFETY: an open list of ours; live resources; tables of our own ring
+    // that no list in flight reads; each copy left at rest.
+    unsafe {
+        list.SetDescriptorHeaps(&[Some(pass.heap.clone())]);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pso);
+        for (src, src_format, dst, dst_format, src_size, margin, dst_size) in jobs {
+            let table = pass.next % MARGIN_TABLES * 2;
+            pass.next = pass.next.wrapping_add(1);
+            let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((table + at) * pass.step) as usize };
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: src_format,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+                },
+            };
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: dst_format,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+            };
+            host.device.CreateShaderResourceView(src, Some(&srv), cpu(0));
+            host.device.CreateUnorderedAccessView(dst, None::<&ID3D12Resource>, Some(&uav), cpu(1));
+            let constants: [i32; 4] = [src_size[0] as i32, src_size[1] as i32, margin[0] as i32, margin[1] as i32];
+            list.ResourceBarrier(&[transition(dst, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(table * pass.step) });
+            list.Dispatch(dst_size[0].div_ceil(8), dst_size[1].div_ceil(8), 1);
+            list.ResourceBarrier(&[transition(dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST)]);
+        }
+        list.ResourceBarrier(&[transition(&m.out, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+    }
+    Some(m)
+}
+
+/// Records on `list` the copy of the middle of `m`'s output (in unordered
+/// access, after the warp) into `out` (of `size`, in [`REST`]); both left in
+/// [`REST`].
+fn record_middle(list: &ID3D12GraphicsCommandList, m: &Margin, out: &ID3D12Resource, size: [u32; 2]) {
+    let middle = D3D12_BOX { left: m.pad, top: m.pad, front: 0, right: m.pad + size[0], bottom: m.pad + size[1], back: 1 };
+    // SAFETY: an open list of ours; our textures in the states named; the
+    // copy's locations borrow them for the call alone.
+    unsafe {
+        list.ResourceBarrier(&[
+            transition(&m.out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(out, REST, D3D12_RESOURCE_STATE_COPY_DEST),
+        ]);
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(out),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&m.out),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&middle));
+        list.ResourceBarrier(&[
+            transition(&m.out, D3D12_RESOURCE_STATE_COPY_SOURCE, REST),
+            transition(out, D3D12_RESOURCE_STATE_COPY_DEST, REST),
+        ]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2313,6 +2709,36 @@ mod tests {
             aspect: 16.0 / 9.0,
         };
         if yaw_right == 0.0 && pitch_up == 0.0 { base } else { orbit_view(&base, yaw_right, pitch_up, 0.0) }
+    }
+
+    /// A row vector times a matrix, as the views' matrices are applied.
+    fn times(v: [f64; 4], m: &crate::dlssfg::M4) -> [f64; 4] {
+        std::array::from_fn(|c| (0..4).map(|r| v[r] * m[r][c]).sum())
+    }
+
+    #[test]
+    fn the_wider_view_puts_the_frame_edge_inside_the_margin_and_still_inverts() {
+        // A 2560x1440 frame with 96 pixels a side.
+        let scale = [2560.0 / 2752.0, 1440.0 / 1632.0];
+        let view = test_view([0.0; 3], 0.3, -0.1);
+        let wide = padded_view(&view, scale);
+        // A point in camera space at the frame's top right corner.
+        let corner = times([1.0, 1.0, 0.5, 1.0], &view.from_clip);
+        let corner = corner.map(|x| x / corner[3]);
+        let in_frame = times(corner, &view.to_clip);
+        let in_wide = times(corner, &wide.to_clip);
+        assert!((in_frame[0] / in_frame[3] - 1.0).abs() < 1e-6);
+        assert!((in_frame[1] / in_frame[3] - 1.0).abs() < 1e-6);
+        // In the wider picture it is the margin's width in from its edge:
+        // 96 pixels of 2752 across 2 units of x, of 1632 for y.
+        assert!((in_wide[0] / in_wide[3] - (1.0 - 2.0 * 96.0 / 2752.0)).abs() < 1e-6);
+        assert!((in_wide[1] / in_wide[3] - (1.0 - 2.0 * 96.0 / 1632.0)).abs() < 1e-6);
+        assert!((in_wide[2] - in_frame[2]).abs() < 1e-12 && (in_wide[3] - in_frame[3]).abs() < 1e-12);
+        // The wider projection's inverse is still its inverse.
+        let back = times(in_wide, &wide.from_clip);
+        for i in 0..4 {
+            assert!((back[i] / back[3] - corner[i]).abs() < 1e-6, "{i}: {back:?} {corner:?}");
+        }
     }
 
     #[test]

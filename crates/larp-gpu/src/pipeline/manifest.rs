@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 48] = [
+const RUNTIME_ONLY: [&str; 50] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -128,6 +128,8 @@ const RUNTIME_ONLY: [&str; 48] = [
     "LARP_FRAME_WARP_TRACE",
     "LARP_FRAME_WARP_ORBIT",
     "LARP_FRAME_WARP_STEADY",
+    "LARP_FRAME_WARP_PITCH",
+    "LARP_FRAME_WARP_EDGE_PAD",
     "LARP_LATEWARP_PATH",
     // The launcher's frame generation latency choice (`crate::cardpace`,
     // `host::sendprep`): a sleep before the title's tick and how a
@@ -894,6 +896,8 @@ mod tests {
             "LARP_FRAME_WARP_TRACE",
             "LARP_FRAME_WARP_ORBIT",
             "LARP_FRAME_WARP_STEADY",
+            "LARP_FRAME_WARP_PITCH",
+            "LARP_FRAME_WARP_EDGE_PAD",
             "LARP_LATEWARP_PATH",
         ] {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
