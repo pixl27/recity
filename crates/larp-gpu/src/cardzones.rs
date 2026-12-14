@@ -1162,6 +1162,24 @@ pub(crate) fn report() {
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     let heaviest: Vec<String> =
         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+    // `LARP_CARD_TIMES_FIND=<hash>,<hash>`: the kinds whose names hold one of them, wherever
+    // they rank (a light program's dispatches are rarely among the heaviest forty): whether
+    // a program ran at all, and what it took.
+    if let Ok(find) = std::env::var("LARP_CARD_TIMES_FIND") {
+        let wanted: Vec<&str> = find.split(',').map(str::trim).filter(|w| !w.is_empty()).collect();
+        let found: Vec<String> = all
+            .iter()
+            .filter(|(.., name)| wanted.iter().any(|w| name.contains(w)))
+            .map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})"))
+            .collect();
+        tracing::info!(
+            "the card's time of the kinds asked for (LARP_CARD_TIMES_FIND), per frame over {frames:.0} frames: {} kinds \
+             for {} asked: {}",
+            found.len(),
+            wanted.len(),
+            found.join("; ")
+        );
+    }
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();

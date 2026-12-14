@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 55] = [
+const RUNTIME_ONLY: [&str; 56] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -125,6 +125,8 @@ const RUNTIME_ONLY: [&str; 55] = [
     // description.
     "LARP_HEAP_REAPER",
     "LARP_DRIVER_CACHE_LATER",
+    // The card's time of programs asked for by hash (`crate::cardzones`).
+    "LARP_CARD_TIMES_FIND",
     // Frame Warp (`crate::framewarp`, vodka v0.7.0 has it): a warp of the
     // picture at its present, its tunables and where its runtime is; none
     // reaches a pipeline's description.
@@ -918,6 +920,7 @@ mod tests {
             "LARP_ANISO",
             "LARP_HEAP_REAPER",
             "LARP_DRIVER_CACHE_LATER",
+            "LARP_CARD_TIMES_FIND",
         ] {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
