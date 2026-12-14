@@ -42,9 +42,25 @@
 //!   s8_gb): -37 to -40 ms at 3x but +2.1 ms a frame, the card busy
 //!   95.7-96.8 %: about half the frames then begin under the target, not one
 //!   in nine. Not kept.
+//! - the kick ([`kick_divisor`], `LARP_FG_CARD_PACE_KICK=2`: half the excess
+//!   slept once by the next tick, the steered sleep untouched), under the
+//!   multiplier auto, 3x, the walk's common window 190-235 s. Series 16
+//!   (one exe, both rounds, runs d16_*): 12 ms 113.2 / 115.8 ms p50 (132.4
+//!   / 130.4 p90), 12 + kick 105.4 / 104.2 (122.7 / 119.7), 8 + kick 99.4 /
+//!   95.0 (111.6 / 111.5), kick 1 like kick 2, off 128.4 / 128.7 (148.7 /
+//!   144.2). Frame time at equal draws, 190-295 s, runs on the route: 12 +
+//!   kick against 12 -0.06 ms, over 8,500 draws +0.2 / -0.1 / 0.0; 8 + kick
+//!   against 12 + kick +1.0 ms, +1.3 to +1.8 over 8,000 draws, and about 13 %
+//!   of the window's frames at 4x (none for 12 and 12 + kick). Series 13:
+//!   12 + kick 107.2 / 110.5 ms against 12 112.6 / 117.5 and off 123.2 /
+//!   124.8; +0.36 ms a frame against off. The larp submit path's own wait
+//!   for the card: off 4.3-8.8 ms a frame, 12 2.5-4.6, 12 + kick 0.4-1.4.
+//!   Shown gaps within 3 ms (PresentMon): 12 + kick 72.0 / 74.7 / 72.0 /
+//!   71.4 %, 12 73.6 / 76.6 / 69.6 / 72.0, off 67.0 / 76.0 / 78.1 / 75.4.
 //!
 //! Off by default; the launcher's "Latence de la génération d'images" row
-//! gives `LARP_FG_CARD_PACE=12` (Réduite, its default) or `8` (Minimale).
+//! gives `LARP_FG_CARD_PACE=12` (Réduite, its default) or `8` (Minimale),
+//! both with `LARP_FG_CARD_PACE_KICK=2`.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -100,7 +116,8 @@ const MOST_US: u32 = 40_000;
 /// `LARP_FG_CARD_PACE_KICK=<k>` (1 to 16; unset or 0: none): when a frame's
 /// queue was over the target, the next tick alone sleeps its excess over `k`
 /// more ([`KICK_US`]), not kept in [`SLEEP_US`]: the queue's long tail cut
-/// without moving where the steered sleep settles. A test switch.
+/// without moving where the steered sleep settles. The launcher gives 2 with
+/// its targets (see the module's bench).
 fn kick_divisor() -> u32 {
     static K: OnceLock<u32> = OnceLock::new();
     *K.get_or_init(|| {

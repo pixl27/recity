@@ -46,8 +46,9 @@ public sealed class Config
     public string FrameWarp { get; set; } = "off";
     /// <summary>
     /// Frame generation's card pacing (larp's LARP_FG_CARD_PACE, targets measured on 13-14/12; CardPace.Switches):
-    /// "off", "12" (the default: 20-25 ms less from the pads to the screen, a small cost in the heaviest
-    /// scenes under the multiplier auto) or "8" (about 30 ms less, but slower in the heaviest scenes).
+    /// "off", "12" (the default: about 15-25 ms less from the pads to the screen at no measured frame time cost
+    /// against 12 alone) or "8" (about 30 ms less, but about 1 ms a frame slower in the heaviest scenes); both
+    /// with the kick (LARP_FG_CARD_PACE_KICK=2).
     /// </summary>
     public string CardPace { get; set; } = "12";
     /// <summary>
@@ -454,12 +455,19 @@ public static class FrameWarp
 /// Under the multiplier auto from E:\larp\jeu (series 12), 12 ms: 3x 113.5 and 116.6 / 127.7 and 131.2 against
 /// 139.2 and 138.9 / 148.8 and 151.4; frame time +0.54 ms, +1.2 to +1.5 over 8,500 draws; 209 and 579 frames at 4x
 /// against none; gaps within 3 ms at 3x 84.9 and 87.8 % against 90.5 and 91.0.
+/// Both targets go with LARP_FG_CARD_PACE_KICK=2 (a frame begun over the target makes the next tick sleep half the
+/// excess more, once). Series 16 (14/12, one exe, multiplier auto, 3x, 190-235 s): 12 ms 113.2 and 115.8 / 132.4 and
+/// 130.4; 12 ms + kick 105.4 and 104.2 / 122.7 and 119.7 at the same frame time (-0.06 ms at equal draws, none over
+/// 8,500 draws); 8 ms + kick 99.4 and 95.0 / 111.6 and 111.5, +1.0 ms a frame against 12 + kick (+1.3 to +1.8 over
+/// 8,000 draws) and about 13 % of frames at 4x; off 128.4 and 128.7 / 148.7 and 144.2.
 /// </summary>
 public static class CardPace
 {
-    /// <summary>The variable a start gives for `choice`.</summary>
+    /// <summary>The variables a start gives for `choice`.</summary>
     public static List<KeyValuePair<string, string>> Switches(string choice) =>
-        new() { new("LARP_FG_CARD_PACE", choice is "12" or "8" ? choice : "off") };
+        choice is "12" or "8"
+            ? new() { new("LARP_FG_CARD_PACE", choice), new("LARP_FG_CARD_PACE_KICK", "2") }
+            : new() { new("LARP_FG_CARD_PACE", "off") };
 }
 
 /// <summary>
