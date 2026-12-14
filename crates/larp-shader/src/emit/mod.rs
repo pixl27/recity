@@ -101,6 +101,9 @@ mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
+/// Several returning LDS counters in a console wave split on a host of 32-lane waves.
+#[cfg(test)]
+mod lds_atomics_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
@@ -545,9 +548,88 @@ fn emit_forms(
     lower::take_live_quads();
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
-    let _hash = by_hash::enter_hash(by_hash::hash(c));
+    let hash = by_hash::hash(c);
+    let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    let chosen = choose_form(c, native, p, st, io, res)?;
+    // Only the form chosen counts: an earlier attempt may have split where it does not.
+    let paired = chosen.split_lds_atomics.then(|| lane_pairs(c, native, p));
+    paired_or_refused(Ok(chosen.shader), paired, hash, lower::host_max_wave() == 32)
+}
+
+/// A translated form, with what the lowering found of it that decides whether its lanes are
+/// paired after all ([`emit_forms`]); kept with its form through the retries.
+struct Form {
+    shader: HostShader,
+    /// See [`lower::Lowered::split_lds_atomics`].
+    split_lds_atomics: bool,
+}
+
+impl Form {
+    fn resolved(shader: HostShader) -> Self {
+        Self { shader, split_lds_atomics: false }
+    }
+}
+
+/// Whether the program's thread group is one console wave of 64 lanes.
+fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64 && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+}
+
+/// The form chosen, or its lane pairs where it splits one console wave whose two host waves
+/// race at its LDS counters ([`Form::split_lds_atomics`]). On a host of 32-lane waves the
+/// split form is never kept: if the pairs are refused, so is the program (as vodka v0.7.1,
+/// adapted from LarpCity #6131 and #6509). On a 64-lane host the 32-lane form was a retry
+/// and the chosen one stays.
+fn paired_or_refused(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+) -> Result<HostShader, ShaderError> {
+    let why = match paired {
+        None => return chosen,
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        Some(_) if !host_wave32 => return chosen,
+        // (retried by [`emit`] with measured descriptors)
+        Some(Err(e @ ShaderError::Unsupported { what: lower::ONLY_DATA, .. })) => return Err(e),
+        Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
+        Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
+        Some(Err(e)) => e.to_string(),
+    };
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: kept_text(format!(
+            "program {hash:016x}: multiple returning LDS counter atomics, in a group of one \
+             console wave run as two 32-lane host waves; lane pairs refused: {why}"
+        )),
+    })
+}
+
+/// `text` as the `&'static str` a [`ShaderError`] holds: each distinct text is allocated once
+/// and kept for the life of the process (one per program [`paired_or_refused`] refuses).
+fn kept_text(text: String) -> &'static str {
+    static KEPT: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut kept = KEPT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = kept.get(text.as_str()) {
+        return known;
+    }
+    let new: &'static str = Box::leak(text.into_boxed_str());
+    kept.insert(new);
+    new
+}
+
+/// [`emit_forms`]: the forms tried, the first that translates as the host runs it chosen.
+fn choose_form(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Result<Form, ShaderError> {
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -577,13 +659,13 @@ fn emit_forms(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
-        let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        let done = |r: &Result<(Form, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
-            if done(&paired) {
-                return paired.map(|(shader, _)| shader);
+            if matches!(&paired, Ok((_, wave)) if *wave != Some(64)) {
+                return paired.map(|(shader, _)| Form::resolved(shader));
             }
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
@@ -744,8 +826,12 @@ fn emit_forms(
             if ir::stall_guard_off() {
                 ir::note_still_wide();
             } else {
-                let (again, wide) =
-                    ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res));
+                // (the pairing is decided once, on the form this retry chooses: [`emit_forms`])
+                let (again, wide) = ir::without_stall_guard(|| {
+                    lower::take_needs();
+                    lower::take_live_quads();
+                    choose_form(c, native, p, st, io, res)
+                });
                 if again.is_ok() && !wide {
                     return again;
                 }
@@ -829,7 +915,7 @@ fn widen(
     p: &ir::Program,
     per_lane_resources: bool,
     first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     widen_with(c, native, p, per_lane_resources, Vec::new(), first)
 }
 
@@ -843,7 +929,7 @@ fn widen_with(
     per_lane_resources: bool,
     initial_wide: Vec<usize>,
     first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
         what: "wave-wide branches in a thread group of several console waves",
@@ -948,7 +1034,8 @@ fn corner_index_mask() -> u32 {
 ///
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
-/// threads).
+/// threads). A group of one console wave may use group memory too: both lanes of each pair
+/// reach it in the console's instruction order within one host wave.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =
@@ -959,7 +1046,7 @@ fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<
     lower::take_needs();
     let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
     lower::take_needs();
-    r
+    r.map(|(form, wave)| (form.shader, wave))
 }
 
 /// The translated program, and the wave size it requires of the host.
@@ -970,7 +1057,7 @@ fn emit_program(
     st: &structure::Structured,
     io: &io::Io,
     res: &resource::Resources,
-) -> Result<(HostShader, Option<u32>), ShaderError> {
+) -> Result<(Form, Option<u32>), ShaderError> {
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
@@ -1054,6 +1141,7 @@ fn emit_program(
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
     let wave_size = l.wave_size;
+    let split_lds_atomics = l.split_lds_atomics;
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -1081,7 +1169,7 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
     };
-    Ok((shader, wave_size))
+    Ok((Form { shader, split_lds_atomics }, wave_size))
 }
 
 /// Per-element interpolation modes from a console container's `PSV0` part,

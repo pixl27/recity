@@ -58,6 +58,12 @@ enum Val {
 }
 
 pub(crate) struct Lowered {
+    /// A console wave split into two 32-lane host waves runs several returning LDS counter
+    /// atomics (`ds_add_rtn_u32`, `ds_sub_rtn_u32`): the two host waves race at each one on
+    /// their own and can take the counters in different orders, where the console's one wave
+    /// takes them in its lanes' order (vodka v0.7.1). This attempt's only: another form may
+    /// not split.
+    pub split_lds_atomics: bool,
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
@@ -2585,6 +2591,15 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
     n
 }
 
+/// The host GPU's `WaveLaneCountMax` (`0` when unknown), lane pairs or not.
+pub fn host_max_wave() -> u32 {
+    #[cfg(test)]
+    if let Some(wave32) = TEST_HOST_WAVE32.get() {
+        return if wave32 { 32 } else { 64 };
+    }
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
 pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
@@ -2889,8 +2904,11 @@ impl<'a> Lower<'a> {
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
-                // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                // (a branch the wave takes together asks the wave; lane pairs read every
+                // thread id through the flat id and the lane index, which the pairing maps:
+                // vodka v0.7.1)
+                || !x.st.wide.is_empty()
+                || LANE_PAIRS.get();
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -3938,6 +3956,21 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
+        // CS_Visibility (369cbe906ea72764) gives each emitter its sort-key prefix and its
+        // sorted buffer's base with two `ds_add_rtn_u32` on dwords of their own: two host
+        // waves racing at each match an emitter to another's textures and positions.
+        let split_lds_atomics = self.halves.is_some()
+            && self.split_lds
+            && super::one_console_wave(self.x.native)
+            && self
+                .x
+                .p
+                .blocks
+                .iter()
+                .flat_map(|blk| &blk.insts)
+                .filter(|inst| matches!(inst.name(), "ds_add_rtn_u32" | "ds_sub_rtn_u32"))
+                .count()
+                >= 2;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -3956,6 +3989,7 @@ impl<'a> Lower<'a> {
             self.s.finish()
         };
         Ok(Lowered {
+            split_lds_atomics,
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
             #[cfg(test)]
