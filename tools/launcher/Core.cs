@@ -460,12 +460,17 @@ public static class FrameWarp
 /// 130.4; 12 ms + kick 105.4 and 104.2 / 122.7 and 119.7 at the same frame time (-0.06 ms at equal draws, none over
 /// 8,500 draws); 8 ms + kick 99.4 and 95.0 / 111.6 and 111.5, +1.0 ms a frame against 12 + kick (+1.3 to +1.8 over
 /// 8,000 draws) and about 13 % of frames at 4x; off 128.4 and 128.7 / 148.7 and 144.2.
-/// Minimale also gives LARP_SEND_AS_PREPARED=1. Series 17 (LARP_CARD_CLOCK=1): the lower the target, the longer the
-/// card has nothing of ours to run, mostly while larp still prepares (12 + kick 0.1-0.6 ms a frame, 8 + kick 0.4-1.1,
-/// 4 + kick 1.5-2.6). Series 18 (14/12, 190-235 s, 3x): 8 + kick + send as prepared 101.7 and 100.8 / 112.9 and
+/// Minimale also gives LARP_SEND_AS_PREPARED=1. Series 17 (LARP_CARD_CLOCK=1): the card has nothing of ours to run
+/// 0.1-0.6 ms a frame at 12 + kick, 0.4-1.1 at 8 + kick, 1.5-2.6 at 4 + kick: at 8 far less than the frame time it
+/// costs, so why a low target costs is not established. Series 18 (14/12, 190-235 s, 3x): 8 + kick + send as prepared 101.7 and 100.8 / 112.9 and
 /// 112.2 against 8 + kick 103.0 and 102.4 / 117.1 and 117.3 and 12 + kick 107.7 and 107.5 / 119.3 and 122.7; frame
 /// time at equal draws (190-295 s) -2.33 ms against 8 + kick, +0.95 against 12 + kick; send as prepared with 12 + kick
-/// +1.18 ms (one run on the route), so not for Réduite. Shots at 176 and 205 s clean.
+/// +1.18 ms (one run on the route), so not for Réduite. Shots at 176 and 205 s clean. Series 19 (14/12, with an
+/// adjacent off arm, 190-235 s, 3x): off 121.6 and 123.8 / 139.0 and 136.4; 12 + kick 106.2 and 104.8 / 115.0 and
+/// 121.5, -0.11 ms a frame against off; 8 + kick + send as prepared 98.9 and 99.6 / 111.2 and 112.8, +1.58 ms against
+/// off and +2.24 against 12 + kick; send as prepared with 12 + kick 110.3 and 109.1 / 125.8 and 123.9. Series 20:
+/// 12 + kick 107.2 and 105.3 / 118.1 and 123.4; 8 + kick + send as prepared 98.7 and 95.2 / 111.8 and 113.7, +0.17 ms
+/// a frame against 12 + kick; parts 2 against 3: -1.30 (series 19) and +1.38 ms (series 20), so 3 kept.
 /// </summary>
 public static class CardPace
 {

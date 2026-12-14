@@ -58,13 +58,16 @@
 //!   Shown gaps within 3 ms (PresentMon): 12 + kick 72.0 / 74.7 / 72.0 /
 //!   71.4 %, 12 73.6 / 76.6 / 69.6 / 72.0, off 67.0 / 76.0 / 78.1 / 75.4.
 //!
-//! - why a low target costs (series 17, `LARP_CARD_CLOCK=1`): the card has
+//! - what a low target costs (series 17, `LARP_CARD_CLOCK=1`): the card has
 //!   nothing of ours to run 0.1-0.6 ms a frame at 12 + kick, 0.4-1.1 at
 //!   8 + kick, 1.5-2.6 at 4 + kick, mostly while larp still prepares the next
-//!   submission. With 8 + kick, `LARP_SEND_AS_PREPARED=1` (large title
-//!   submissions sent in groups as prepared) takes back 2.3 ms a frame
-//!   (series 18, 190-295 s): 3x 101.7 / 100.8 ms p50 (112.9 / 112.2 p90),
-//!   +0.95 ms a frame against 12 + kick; with 12 + kick it costs 1.2 ms.
+//!   submission; at 8 that is far less than the frame time the target costs,
+//!   so the cause is not established. With 8 + kick, `LARP_SEND_AS_PREPARED=1`
+//!   (large title submissions sent in groups as prepared) takes back 2.3 ms a
+//!   frame (series 18, 190-295 s): 3x 101.7 / 100.8 ms p50 (112.9 / 112.2
+//!   p90), +0.95 ms a frame against 12 + kick (series 19: +2.24, against an
+//!   adjacent off 121.6 / 123.8 ms p50 and +1.58 ms a frame); with 12 + kick
+//!   it costs 0.4-1.2 ms and 4 ms of latency.
 //!
 //! Off by default; the launcher's "Latence de la génération d'images" row
 //! gives `LARP_FG_CARD_PACE=12` (Réduite, its default) or `8` (Minimale),

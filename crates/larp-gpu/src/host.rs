@@ -2596,10 +2596,13 @@ fn worked() -> u64 {
 }
 
 /// `LARP_BENCH_PREP_SLOWER_PCT` (a bench's test, read once; unset or 0 off):
-/// after each list's steps in [`Host::submit`], the submitting thread spins
-/// that percentage of the steps' own time more, under the submission lock,
-/// so a bench can measure what larp's preparing costs in frame time and
-/// latency (how much a faster preparing would give back). Capped at 200.
+/// in [`Host::submit`], before each list's steps and once more before the
+/// submission counts as prepared, the submitting thread spins that
+/// percentage of the preparing done since the last spin (its waits for
+/// flights left out), under the submission lock, so a bench can measure what
+/// larp's preparing costs in frame time and latency (how much a faster
+/// preparing would give back). Capped at 200. (A first version spun only
+/// after the lists' deferred steps: too small a share to show, 14/12.)
 fn prep_slower() -> u32 {
     static PCT: OnceLock<u32> = OnceLock::new();
     *PCT.get_or_init(|| {
@@ -12976,7 +12979,15 @@ impl Host {
             }
             waits
         });
+        // A bench's slower preparing (`prep_slower`): from `started`, the
+        // work since the last spin, without the waits for flights.
+        let slower = prep_slower();
+        let mut slow_mark = (slower != 0).then_some((started, std::time::Duration::ZERO));
         for (i, list) in runs.iter().enumerate() {
+            if let Some((from, waited)) = &mut slow_mark {
+                prep_spin(from.elapsed().saturating_sub(settled.saturating_sub(*waited)) * slower / 100);
+                (*from, *waited) = (std::time::Instant::now(), settled);
+            }
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
@@ -12999,12 +13010,7 @@ impl Host {
                     settled += waited;
                 }
             }
-            let slower = prep_slower();
-            let steps_from = (slower != 0).then(std::time::Instant::now);
             let had_deferred = list.run_deferred(&mut batch);
-            if let Some(from) = steps_from {
-                prep_spin(from.elapsed() * slower / 100);
-            }
             sendprep::prepared();
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
@@ -13191,6 +13197,9 @@ impl Host {
             self.sends_signal(&mut submitted, late);
             false
         };
+        if let Some((from, waited)) = slow_mark {
+            prep_spin(from.elapsed().saturating_sub(settled.saturating_sub(waited)) * slower / 100);
+        }
         let prepared = std::time::Instant::now();
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
