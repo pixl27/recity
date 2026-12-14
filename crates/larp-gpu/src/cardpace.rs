@@ -97,6 +97,25 @@ const UP_US: u32 = 200;
 const DOWN_US: u32 = 1_600;
 const MOST_US: u32 = 40_000;
 
+/// `LARP_FG_CARD_PACE_KICK=<k>` (1 to 16; unset or 0: none): when a frame's
+/// queue was over the target, the next tick alone sleeps its excess over `k`
+/// more ([`KICK_US`]), not kept in [`SLEEP_US`]: the queue's long tail cut
+/// without moving where the steered sleep settles. A test switch.
+fn kick_divisor() -> u32 {
+    static K: OnceLock<u32> = OnceLock::new();
+    *K.get_or_init(|| {
+        let k = std::env::var("LARP_FG_CARD_PACE_KICK").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|k| *k <= 16).unwrap_or(0);
+        if k != 0 {
+            tracing::info!(k, "frame generation: a queue over the target adds its excess over k to the next tick's sleep, once (LARP_FG_CARD_PACE_KICK)");
+        }
+        k
+    })
+}
+
+/// The next tick's extra sleep in microseconds (see [`kick_divisor`]).
+static KICK_US: AtomicU32 = AtomicU32::new(0);
+const KICK_MOST_US: u32 = 20_000;
+
 /// The next sleep, from the one before and whether the title's work of the
 /// frame before was queued on the card longer than the target when the next
 /// frame began: up by [`UP_US`] if so, down by [`DOWN_US`] if not.
@@ -215,6 +234,11 @@ fn time(receive: Receiver<Begun>) {
             }
         }
         steer_by(over);
+        let k = kick_divisor();
+        if k != 0 {
+            let kick = if over { ((queued - target) / k).min(KICK_MOST_US) } else { 0 };
+            KICK_US.store(kick, Relaxed);
+        }
     }
 }
 
@@ -224,7 +248,7 @@ pub(crate) fn sleep() {
     if !on() || crate::dlssfg::generated_each() == 0 {
         return;
     }
-    let us = SLEEP_US.load(Relaxed);
+    let us = SLEEP_US.load(Relaxed).saturating_add(KICK_US.swap(0, Relaxed)).min(MOST_US);
     if us == 0 {
         return;
     }

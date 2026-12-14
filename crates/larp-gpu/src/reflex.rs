@@ -480,11 +480,17 @@ thread_local! {
     static IN_TICK: Cell<bool> = const { Cell::new(false) };
     /// The title's waits of this tick so far: place, begin, end.
     static TICK_WAITS: RefCell<Vec<(usize, Instant, Instant)>> = const { RefCell::new(Vec::new()) };
+    /// This thread is the title's submit thread between a frame's origin
+    /// event ([`submit_begin`]) and its present ([`present_begin`]), since.
+    static SUBMIT_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The title's waits of this submission so far: place, begin, end.
+    static SUBMIT_WAITS: RefCell<Vec<(usize, Instant, Instant)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A wait of the title's (`place`: its return address in the title)
 /// from `begin` to `end`, on the calling thread; counted when that is the
-/// update thread inside a tick ([`tick_waits_wanted`]).
+/// update thread inside a tick ([`tick_waits_wanted`]), or the submit thread
+/// between a frame's origin event and its present (under [`latency_times`]).
 pub fn title_waited(place: usize, begin: Instant, end: Instant) {
     if IN_TICK.get() {
         TICK_WAITS.with_borrow_mut(|waits| {
@@ -493,6 +499,79 @@ pub fn title_waited(place: usize, begin: Instant, end: Instant) {
             }
         });
     }
+    if SUBMIT_AT.get().is_some() {
+        SUBMIT_WAITS.with_borrow_mut(|waits| {
+            if waits.len() < 256 {
+                waits.push((place, begin, end));
+            }
+        });
+    }
+}
+
+/// The submissions' spans (origin event to present) and the title's waits in
+/// them since the last line: per frame the span and the time waited, and by
+/// place the waits and their microseconds.
+#[derive(Default)]
+struct SubmitWaits {
+    span_us: Vec<u32>,
+    waited_us: Vec<u32>,
+    by_place: HashMap<usize, Vec<u32>>,
+}
+
+fn submit_waits() -> std::sync::MutexGuard<'static, SubmitWaits> {
+    static WAITS: OnceLock<Mutex<SubmitWaits>> = OnceLock::new();
+    WAITS.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// At the origin event, on the title's submit thread: its waits are timed
+/// from now until its present.
+fn submit_waits_begin() {
+    if latency_times() && tick_waits_wanted() {
+        SUBMIT_WAITS.with_borrow_mut(Vec::clear);
+        SUBMIT_AT.set(Some(Instant::now()));
+    }
+}
+
+/// At the present, on the title's submit thread: the submission's span and
+/// waits counted.
+fn submit_waits_end() {
+    let Some(at) = SUBMIT_AT.take() else { return };
+    let span = at.elapsed().as_micros() as u32;
+    let waits = SUBMIT_WAITS.with_borrow_mut(std::mem::take);
+    let mut s = submit_waits();
+    if s.span_us.len() >= 4096 {
+        return;
+    }
+    s.span_us.push(span);
+    s.waited_us.push(waits.iter().map(|(_, b, e)| e.saturating_duration_since(*b).as_micros() as u32).sum());
+    for (place, begin, end) in &waits {
+        s.by_place.entry(*place).or_default().push(end.saturating_duration_since(*begin).as_micros() as u32);
+    }
+}
+
+/// The submissions' waits since the last line, for [`latency_line`].
+fn submit_waits_line(q: &dyn Fn(&Vec<u32>, f64) -> f64) {
+    let s = std::mem::take(&mut *submit_waits());
+    if s.span_us.is_empty() {
+        return;
+    }
+    let frames = s.span_us.len();
+    let mut most: Vec<_> = s.by_place.iter().map(|(place, durs)| (place, durs, durs.iter().map(|&d| u64::from(d)).sum::<u64>())).collect();
+    most.sort_by_key(|(_, _, total)| std::cmp::Reverse(*total));
+    let most: Vec<String> = most
+        .iter()
+        .take(5)
+        .map(|(place, durs, total)| {
+            format!("{place:#x} x{} {:.1} ms/frame p50 {:.2}", durs.len(), *total as f64 / 1e3 / frames as f64, q(durs, 0.5))
+        })
+        .collect();
+    tracing::info!(
+        frames,
+        span = format_args!("{:.1}/{:.1}", q(&s.span_us, 0.5), q(&s.span_us, 0.9)),
+        waited = format_args!("{:.1}/{:.1}", q(&s.waited_us, 0.5), q(&s.waited_us, 0.9)),
+        most = %most.join("; "),
+        "  submit waits (LARP_LATENCY_TIMES): the title's submit thread from a frame's origin event to its present, p50/p90 ms, and its waits by place in the title"
+    );
 }
 
 /// The wait for the render thread: the tick's last wait, if it ended this
@@ -875,6 +954,7 @@ fn latency_line() {
         for (set, s) in waits.iter().enumerate() {
             tick_waits_line(s, set == 1, &q);
         }
+        submit_waits_line(&q);
     }
 }
 
@@ -963,6 +1043,7 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
+    submit_waits_begin();
     let Some(api) = api() else { return };
     let frame = {
         let mut submitting = submitting();
@@ -979,6 +1060,7 @@ pub(crate) fn submit_begin() {
 /// The title presents: the frame its submission ends and its present
 /// begins with, for [`present_end`]; 0 without the mode.
 pub(crate) fn present_begin() -> u64 {
+    submit_waits_end();
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
