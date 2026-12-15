@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 56] = [
+const RUNTIME_ONLY: [&str; 58] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -158,6 +158,10 @@ const RUNTIME_ONLY: [&str; 56] = [
     "LARP_SEND_AS_PREPARED_PARTS",
     // A bench's slower preparing (`host::prep_slower`).
     "LARP_BENCH_PREP_SLOWER_PCT",
+    // The weather fixes (`larp_hle` `weather`, `weather::rain`): the title's
+    // weather state and its falling rain's intensity, nothing of a pipeline.
+    "LARP_WEATHER_FIX",
+    "LARP_RAIN_FIX",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -921,6 +925,8 @@ mod tests {
             "LARP_HEAP_REAPER",
             "LARP_DRIVER_CACHE_LATER",
             "LARP_CARD_TIMES_FIND",
+            "LARP_WEATHER_FIX",
+            "LARP_RAIN_FIX",
         ] {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }

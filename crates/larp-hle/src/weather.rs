@@ -64,6 +64,8 @@ use std::time::{Duration, Instant};
 
 use larp_loader::callhook::{self, Regs};
 
+mod rain;
+
 /// Whether the fix is on where the settings file and `LARP_WEATHER_FIX`
 /// say nothing. Off: no run on a save that has the stuck weather is known
 /// yet (see `docs/weather.md`).
@@ -215,8 +217,18 @@ pub fn saved(container: &str) {
 /// `base` is the mapped title image of `size` bytes; no title thread runs
 /// yet.
 pub unsafe fn install(blake3_hex: &str, base: usize, size: usize) {
+    // The rain fix (`LARP_RAIN_FIX`) runs on the same hook.
+    let rain = rain::wanted();
     // SAFETY: the caller's promise.
-    PLACED.store(unsafe { place(on(), blake3_hex, base, size) }, Relaxed);
+    let placed = unsafe { place(on() || rain, blake3_hex, base, size) };
+    PLACED.store(placed, Relaxed);
+    if rain {
+        if placed == PLACED_YES {
+            rain::install(base, size);
+        } else {
+            tracing::info!("rain fix: not placed (1.0.2.1 only, the weather update's code as expected)");
+        }
+    }
 }
 
 /// [`install`] with the option's value given; how the hook stands after
@@ -243,10 +255,14 @@ unsafe fn place(wanted: bool, blake3_hex: &str, base: usize, size: usize) -> u8 
             .map_err(|e| format!("the weather update not hooked: {e}"))
     });
     match placed {
-        Ok(()) => {
+        Ok(()) if on() => {
             tracing::info!(
                 "weather fix: on for build 1.0.2.1 (expired weather holds, weather locks left behind, the season of the story's chapter); weather_fix = off or LARP_WEATHER_FIX=0 turns it off"
             );
+            PLACED_YES
+        }
+        Ok(()) => {
+            tracing::debug!("weather fix: off; the weather update hooked for the rain fix only");
             PLACED_YES
         }
         Err(why) => {
@@ -663,6 +679,10 @@ unsafe fn at<T: Copy>(rva: usize) -> T {
 }
 
 unsafe extern "C" fn on_update(_regs: *mut Regs) {
+    // SAFETY: the hook is placed, at the entry of the title's weather
+    // update, on its thread; it does nothing unless `rain::install` took
+    // the image.
+    unsafe { rain::tick() };
     if !on() {
         return;
     }
