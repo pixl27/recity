@@ -14716,12 +14716,11 @@ impl HostList {
             if *readable {
                 self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
             }
-            // What shaders of this list wrote to the copy before, first.
+            // What shaders of this list wrote to the copy before, first: a
+            // global barrier whose after is the copy (a UAV barrier orders
+            // shading alone).
             crate::barstat::barrier(crate::barstat::K::CardConstants, 1);
-            self.list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                ..Default::default()
-            }]);
+            crate::barriers::card_copy_before(self);
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
             *readable = true;
