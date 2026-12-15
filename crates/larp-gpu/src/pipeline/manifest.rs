@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 59] = [
+const RUNTIME_ONLY: [&str; 60] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -119,6 +119,8 @@ const RUNTIME_ONLY: [&str; 59] = [
     "LARP_DLSS_REACTIVE",
     // Its transparency and composition mask in the reactive mask's place.
     "LARP_DLSS_COMPOSITION",
+    // The preset taken while it rains (a feature remade, nothing of a pipeline).
+    "LARP_DLSS_RAIN_PRESET",
     // `LARP_ANISO` (`crate::aniso`): the anisotropy of the same heap
     // samplers, as far from a pipeline's description as their bias.
     "LARP_ANISO",
@@ -930,6 +932,7 @@ mod tests {
             "LARP_WEATHER_FIX",
             "LARP_RAIN_FIX",
             "LARP_DLSS_COMPOSITION",
+            "LARP_DLSS_RAIN_PRESET",
         ] {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }

@@ -972,6 +972,59 @@ fn preset(ids: Option<(u32, u32)>) -> u32 {
     })
 }
 
+/// Whether it rains at the camera ([`set_wet`]).
+static WET: AtomicBool = AtomicBool::new(false);
+/// A feature made with the rain preset failed: it is not asked again.
+static RAIN_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Said by the title's weather update (`larp_hle` `weather::rain`, with
+/// `LARP_RAIN_FIX` on): whether it rains at the camera, held a few seconds
+/// before it is said. While it does, a feature is made with
+/// `LARP_DLSS_RAIN_PRESET`'s preset where one is named.
+pub fn set_wet(wet: bool) {
+    WET.store(wet, Relaxed);
+}
+
+/// `LARP_DLSS_RAIN_PRESET`: the preset while it rains at the camera (a
+/// letter or the number, as `LARP_DLSS_PRESET`; read once). Measured
+/// 15/12/2026 on an RTX 3060 Ti in a tropical storm (DLSS quality,
+/// 1280x720 to 1920x1080): K, the card's own, wipes the falling rain's
+/// streaks and drops out of the picture, M keeps them; M costs about 1 fps
+/// in the walk (2.54 ms of the card a frame against K's 1.13, 07/12), so
+/// it is taken only while it rains.
+fn rain_preset() -> Option<u32> {
+    static PRESET: OnceLock<Option<u32>> = OnceLock::new();
+    *PRESET.get_or_init(|| {
+        let value = std::env::var("LARP_DLSS_RAIN_PRESET").ok()?;
+        if value.trim().is_empty() {
+            return None;
+        }
+        match parse_preset(Some(&value)) {
+            Ok(preset) => {
+                tracing::info!(
+                    preset = preset_name(preset),
+                    "DLSS: the rain preset (LARP_DLSS_RAIN_PRESET), taken while it rains at the camera; said only with \
+                     LARP_RAIN_FIX on, which reads the rain"
+                );
+                Some(preset)
+            }
+            Err(v) => {
+                tracing::warn!("LARP_DLSS_RAIN_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): none is taken");
+                None
+            }
+        }
+    })
+}
+
+/// The preset a feature is made with now: the rain preset while it rains
+/// at the camera, else NGX's.
+fn preset_now(ngx: &Ngx) -> u32 {
+    match rain_preset() {
+        Some(rain) if WET.load(Relaxed) => rain,
+        _ => ngx.preset,
+    }
+}
+
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
 /// and a number is taken as it is if NGX has it (0, its default, to 15).
 /// Unset or blank is M; anything else is the trimmed value, refused.
@@ -1168,6 +1221,8 @@ struct Feature {
     /// Made to find the exposure itself (the context's flag, or a dispatch
     /// without an exposure texture).
     auto_exposure: bool,
+    /// NGX's preset it was made with ([`preset_now`]).
+    preset: u32,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1224,7 +1279,7 @@ struct Context {
     /// What the last feature that could not be made was asked for (render
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
-    refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+    refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1659,6 +1714,7 @@ fn make_feature(
     render: [u32; 2],
     output: [u32; 2],
     auto_exposure: bool,
+    preset: u32,
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1704,7 +1760,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1729,7 +1785,8 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset),
+        wet = preset != ngx.preset,
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1740,6 +1797,7 @@ fn make_feature(
         render,
         output,
         auto_exposure,
+        preset,
     })
 }
 
@@ -1992,13 +2050,17 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             let mut slot = ctx.feature.lock().unwrap_or_else(|e| e.into_inner());
             // With no exposure texture the feature finds the exposure.
             let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+            // The rain preset while it rains, until a feature made with it
+            // fails: NGX's own from then on in the run.
+            let preset = if RAIN_REFUSED.load(Relaxed) { ngx.preset } else { preset_now(ngx) };
             let fits = slot.as_ref().is_some_and(|f| {
                 f.output == upscale
                     && render[0] <= f.render[0]
                     && render[1] <= f.render[1]
                     && (f.auto_exposure || !auto_exposure)
+                    && f.preset == preset
             });
-            let asked = (wanted_render, upscale, auto_exposure);
+            let asked = (wanted_render, upscale, auto_exposure, preset);
             let mut refused = ctx.refused.lock().unwrap_or_else(|e| e.into_inner());
             if fits {
                 (slot.clone(), None)
@@ -2009,8 +2071,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure)
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, preset)
                 };
+                if made.is_none() && preset != ngx.preset && !RAIN_REFUSED.swap(true, Relaxed) {
+                    tracing::warn!(
+                        preset = preset_name(preset),
+                        "DLSS: a feature with the rain preset was refused; NGX's own preset is taken for the rest of the run"
+                    );
+                }
                 *refused = made.is_none().then_some(asked);
                 let feature = made.map(Arc::new);
                 let old = std::mem::replace(&mut *slot, feature.clone());

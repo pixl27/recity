@@ -37,6 +37,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 const TYPE_COUNT: usize = 0xab4_5e80;
 const TYPES: usize = 0xab4_5eb8;
@@ -49,6 +50,19 @@ const ON_MISSION: usize = 0x9e4_0e38;
 const ATMOS_MANAGER: usize = 0x856_e340;
 /// The falling rain's intensity; negative: the title's own.
 const FALLING_RAIN: usize = 0x9e6_ffd0;
+/// The rain at the camera (`f32`, 0 dry), written by the title's weather
+/// update at 0x2371230 + 0x18 (`vmovss [rip+0x87d4fba], xmm1`; VarIable
+/// Weather Everywhere's `RAIN_WRITE`).
+const RAIN_AT_CAMERA: usize = 0xab4_6204;
+
+/// Rain at the camera above `WET_FROM` for `WET_AFTER` makes it wet for
+/// DLSS (`larp_gpu::dlss::set_wet`); at or below `DRY_BELOW` for
+/// `DRY_AFTER` dry again: a feature is remade at each change, so a short
+/// shelter or a gust keeps it.
+const WET_FROM: f32 = 0.05;
+const DRY_BELOW: f32 = 0.01;
+const WET_AFTER: Duration = Duration::from_secs(3);
+const DRY_AFTER: Duration = Duration::from_secs(60);
 
 const STRIDE: usize = 0x38;
 const PRESET_AT: usize = 0x28;
@@ -101,6 +115,7 @@ pub(super) fn install(base: usize, size: usize) -> bool {
         (ON_MISSION, 1, false),
         (ATMOS_MANAGER, 8, false),
         (FALLING_RAIN, 4, true),
+        (RAIN_AT_CAMERA, 4, false),
     ];
     let bad = fields.iter().find(|&&(rva, len, write)| {
         rva + len > size || !(base + rva).is_multiple_of(len) || region(base + rva, len, write).is_none()
@@ -148,6 +163,14 @@ pub(super) unsafe fn tick() {
         let blend = if mission { None } else { Some(shown(base)) };
         let fx = AtomicU32::from_ptr((base + FALLING_RAIN) as *mut u32);
         state.update(types, blend, fx);
+        // Whether it rains at the camera, for DLSS's rain preset.
+        let camera = f32::from_bits(AtomicU32::from_ptr((base + RAIN_AT_CAMERA) as *mut u32).load(Relaxed));
+        let was = state.wet.wet;
+        let wet = state.wet.step(camera, Instant::now());
+        if wet != was {
+            larp_gpu::dlss::set_wet(wet);
+            tracing::info!(wet, camera, "rain fix: rain at the camera {}", if wet { "held: wet" } else { "gone: dry" });
+        }
         let patches = state.patches;
         let now = state.fx.map(|(_, mine)| {
             let b = blend.unwrap_or(Blend { prev: -1, next: -1, interp: 0.0 });
@@ -491,6 +514,33 @@ impl Types {
     }
 }
 
+/// Whether it rains at the camera, said only once the rain has held
+/// (`WET_FROM`, `WET_AFTER`) or the dry has (`DRY_BELOW`, `DRY_AFTER`).
+struct Wet {
+    wet: bool,
+    /// Since when the rain has stood on the other side.
+    since: Option<Instant>,
+}
+
+impl Wet {
+    /// One look at the rain at the camera (`rain`, a value that is not a
+    /// number counting as dry) at `now`: whether it is wet.
+    fn step(&mut self, rain: f32, now: Instant) -> bool {
+        let other_side = if self.wet { !(rain > DRY_BELOW) } else { rain > WET_FROM };
+        if !other_side {
+            self.since = None;
+            return self.wet;
+        }
+        let since = *self.since.get_or_insert(now);
+        let hold = if self.wet { DRY_AFTER } else { WET_AFTER };
+        if now.duration_since(since) >= hold {
+            self.wet = !self.wet;
+            self.since = None;
+        }
+        self.wet
+    }
+}
+
 struct State {
     table: Option<Types>,
     patches: [Option<Patch>; 2],
@@ -500,6 +550,7 @@ struct State {
     census: bool,
     roots: (usize, usize),
     regions: Regions,
+    wet: Wet,
 }
 
 impl State {
@@ -512,6 +563,7 @@ impl State {
             census: false,
             roots: (0, 0),
             regions: Regions::new(),
+            wet: Wet { wet: false, since: None },
         }
     }
 
@@ -659,6 +711,28 @@ mod tests {
         assert_eq!(rainy_base(SUNNY), None);
         // The title rains for a tropical storm by itself.
         assert_eq!(rainy_base(0x6515_d1fa), None);
+    }
+
+    #[test]
+    fn it_is_wet_once_the_rain_has_held_and_dry_once_the_dry_has() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_millis(s);
+        let mut w = Wet { wet: false, since: None };
+        // A gust shorter than the hold, then a drop to dry, starts nothing.
+        assert!(!w.step(1.0, at(0)));
+        assert!(!w.step(1.0, at(2_999)));
+        assert!(!w.step(0.0, at(3_000)));
+        assert!(!w.step(1.0, at(4_000)));
+        assert!(w.step(0.6, at(7_000)));
+        // Wet: a short shelter and a light rain keep it; a long dry ends it.
+        assert!(w.step(0.0, at(8_000)));
+        assert!(w.step(0.02, at(30_000)));
+        assert!(w.step(0.0, at(31_000)));
+        assert!(w.step(f32::NAN, at(90_999)));
+        assert!(!w.step(0.0, at(91_000)));
+        // Below the wet mark stays dry.
+        assert!(!w.step(0.05, at(200_000)));
+        assert!(!w.step(0.05, at(300_000)));
     }
 
     #[test]
