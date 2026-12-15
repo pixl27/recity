@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 58] = [
+const RUNTIME_ONLY: [&str; 59] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -117,6 +117,8 @@ const RUNTIME_ONLY: [&str; 58] = [
     // (vodka v0.7.0 keeps the first in the identity).
     "LARP_MIP_BIAS",
     "LARP_DLSS_REACTIVE",
+    // Its transparency and composition mask in the reactive mask's place.
+    "LARP_DLSS_COMPOSITION",
     // `LARP_ANISO` (`crate::aniso`): the anisotropy of the same heap
     // samplers, as far from a pipeline's description as their bias.
     "LARP_ANISO",
@@ -927,6 +929,7 @@ mod tests {
             "LARP_CARD_TIMES_FIND",
             "LARP_WEATHER_FIX",
             "LARP_RAIN_FIX",
+            "LARP_DLSS_COMPOSITION",
         ] {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }

@@ -1259,6 +1259,28 @@ const _: () = {
     assert!(REACTIVE + 2 * std::mem::size_of::<crate::ffx::Resource>() == 0x138);
 };
 
+/// The transparency and composition mask, right after the reactive mask:
+/// FidelityFX's mask of where alpha-blended and composited things are drawn
+/// (particles, falling rain).
+const COMPOSITION: usize = REACTIVE + 0x30;
+
+/// Since the start: DLSS dispatches whose description named a transparency
+/// and composition mask, and evaluations that succeeded with it passed in
+/// the reactive mask's place.
+static COMPOSITION_GIVEN: AtomicU64 = AtomicU64::new(0);
+static COMPOSITION_PASSED: AtomicU64 = AtomicU64::new(0);
+
+/// `LARP_DLSS_COMPOSITION`: where the title names no reactive mask, its
+/// transparency and composition mask goes to DLSS in its place (on with
+/// `1`, `on`, `true` or `yes`; read once).
+fn composition_wanted() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_DLSS_COMPOSITION")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+    })
+}
+
 /// Since the start: DLSS dispatches that came to an evaluation's inputs,
 /// those of them whose description named a reactive mask, and evaluations
 /// that succeeded with it passed ([`Mask`]).
@@ -1335,11 +1357,15 @@ fn mask_counts_line() -> Option<String> {
     (dispatches > 0).then(|| {
         format!(
             "DLSS: the title's reactive mask (LARP_DLSS_REACTIVE {}) named in {} of {dispatches} DLSS dispatches, \
-             passed to {} evaluations that succeeded{}",
+             passed to {} evaluations that succeeded{}; its transparency and composition mask named in {} \
+             (LARP_DLSS_COMPOSITION {}), passed in its place to {}",
             if reactive_wanted() { "on" } else { "off" },
             MASK_GIVEN.load(Relaxed),
             MASK_PASSED.load(Relaxed),
             if MASK_REFUSED.load(Relaxed) { "; refused after an evaluation with it failed" } else { "" },
+            COMPOSITION_GIVEN.load(Relaxed),
+            if composition_wanted() { "on" } else { "off" },
+            COMPOSITION_PASSED.load(Relaxed),
         )
     })
 }
@@ -1791,6 +1817,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     // The title's reactive mask, with its description and the state the
     // title states it in ([`Mask`]).
     let reactive: crate::ffx::Resource = read(desc, REACTIVE);
+    let composition: crate::ffx::Resource = read(desc, COMPOSITION);
     let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
@@ -1887,6 +1914,35 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
         }
+        // The title's transparency and composition mask, counted, and said
+        // once with its shape and state at the first dispatch that names one.
+        let composition_given = !composition.resource.is_null();
+        COMPOSITION_GIVEN.fetch_add(u64::from(composition_given), Relaxed);
+        if composition_given {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                let d = composition.description;
+                let host = crate::resource::host_resource(composition.resource as This)
+                    // SAFETY: a live host texture.
+                    .map(|r| unsafe { r.GetDesc() });
+                tracing::info!(
+                    title_format = d.format,
+                    title_size = format_args!("{}x{}", d.width, d.height),
+                    title_state = format_args!("{:#x}", composition.state),
+                    host = %host.map_or("none".to_owned(), |h| format!("{:?} {}x{}", h.Format, h.Width, h.Height)),
+                    reactive_given = !reactive.resource.is_null(),
+                    passed = reactive.resource.is_null() && composition_wanted(),
+                    "DLSS: the title's transparency and composition mask (FidelityFX dispatch +0x108) at the first \
+                     dispatch that names one; LARP_DLSS_COMPOSITION=1 passes it where no reactive mask is named (said once)"
+                );
+            }
+        }
+        MASK_GIVEN.fetch_add(u64::from(!reactive.resource.is_null()), Relaxed);
+        // The mask DLSS is handed: the reactive mask, or where the title
+        // names none and `LARP_DLSS_COMPOSITION` asks, the transparency and
+        // composition mask in its place (the same moves and checks).
+        let from_composition = reactive.resource.is_null() && composition_given && composition_wanted();
+        let reactive = if from_composition { composition } else { reactive };
         // The title's reactive mask: its host copy is looked at (made, if it
         // is not there) only with the switch on.
         let mask_title = reactive.resource as This;
@@ -1904,7 +1960,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             reactive.state,
         );
         MASK_DISPATCHES.fetch_add(1, Relaxed);
-        MASK_GIVEN.fetch_add(u64::from(!mask_title.is_null()), Relaxed);
         {
             // Said at the first DLSS dispatch and, where that one named no
             // mask (a menu's), again at the first that names one: 1 said
@@ -2053,6 +2108,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if mask_input.is_some() {
             if succeeded(result) {
                 MASK_PASSED.fetch_add(1, Relaxed);
+                COMPOSITION_PASSED.fetch_add(u64::from(from_composition), Relaxed);
             } else if !MASK_REFUSED.swap(true, Relaxed) {
                 tracing::warn!(
                     result = %result_text(result),
