@@ -68,7 +68,9 @@ fn rainy_base(kind: u32) -> Option<usize> {
         0xe7cb_5783 => 10, // heavyshower: thunderstorm
         0x995c_7f44 => 7,  // drizzle
         0x7c1c_4a13 => 10, // thunderstorm
-        0x6515_d1fa => 11, // tropicalstorm: hurricane
+        // tropicalstorm (0x6515_d1fa) is left alone: its preset is dry, yet the
+        // title rains at full strength at the camera for it (1.00, 15/12); a
+        // hurricane's preset would lower it to 0.80.
         0x320d_0951 => 11, // hurricane
         0xb677_829f => 8,  // thunder: rain (the title's own thunder is dry)
         0x606d_fa69 => 10, // thunderlightning: thunderstorm
@@ -651,10 +653,12 @@ mod tests {
 
     #[test]
     fn every_wet_kind_takes_a_base_type_that_rains_and_a_dry_one_none() {
-        for kind in [RAIN, 0x7d71_0bf6, 0xe726_79d5, 0x995c_7f44, 0x7c1c_4a13, 0x6515_d1fa, 0xb677_829f, 0x606d_fa69] {
+        for kind in [RAIN, 0x7d71_0bf6, 0xe726_79d5, 0x995c_7f44, 0x7c1c_4a13, 0xb677_829f, 0x606d_fa69] {
             assert!(rainy_base(kind).is_some_and(|b| RAINY_BASES.contains(&b)), "{kind:#x}");
         }
         assert_eq!(rainy_base(SUNNY), None);
+        // The title rains for a tropical storm by itself.
+        assert_eq!(rainy_base(0x6515_d1fa), None);
     }
 
     #[test]
