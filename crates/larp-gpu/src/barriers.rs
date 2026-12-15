@@ -1176,18 +1176,6 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     record(&list.list7, &[wait.global()], &[]);
 }
 
-/// Before a copy into the list's constants on the card
-/// (`HostList::card_constants_at`): what any earlier work wrote (a compute
-/// shader's stores in this list), then the copy, as [`Wait::CopyBefore`].
-/// The legacy UAV barrier it replaces orders shading with shading only (its
-/// enhanced equivalent is ALL_SHADING / UNORDERED_ACCESS on both sides), so
-/// a copy behind it was not ordered after the stores it reads: the four-byte
-/// live counts of the weather's particles could reach their draws stale, as
-/// zero, and no rain fell (vodka v0.7.4 17b0a519, which names them).
-pub(crate) fn card_copy_before(list: &HostList) {
-    record(&list.list7, &[Wait::CopyBefore.global()], &[]);
-}
-
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {

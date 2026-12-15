@@ -37,7 +37,7 @@ pub(crate) enum K {
     LegacyUav,
     /// The layer's own waits (`crate::barriers::wait`).
     LayerWaits,
-    /// Constants copied on the card behind a global barrier before a copy
+    /// Constants copied on the card behind a UAV barrier on everything
     /// (`HostList::card_constants_at`): barrier, two transitions, a copy.
     CardConstants,
     Dispatches,
