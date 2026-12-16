@@ -27,6 +27,8 @@ const STEP: u64 = 64 << 10;
 const CLASSES: usize = 15;
 /// Target bytes per standing PC slab heap.
 const HEAP_TARGET: u64 = 4 << 20;
+/// How long a heap with every piece free stays before it is let go.
+const IDLE_HELD: Duration = Duration::from_secs(30);
 
 fn class_of(size: u64) -> Option<usize> {
     if size == 0 || !size.is_multiple_of(STEP) {
@@ -285,7 +287,7 @@ fn surplus_heaps(
 }
 
 fn trim_idle(s: &Slabs, now: Instant) {
-    let ttl = crate::heaps::idle_pool_ttl();
+    let ttl = IDLE_HELD;
     for (i, class) in s.classes.iter().enumerate() {
         let n = pieces_per_heap(i);
         let (pieces, heaps) = {
