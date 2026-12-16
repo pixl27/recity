@@ -46,6 +46,7 @@ fn check_includes(path: &Path, checked: &mut std::collections::HashSet<std::path
 }
 
 #[test]
+#[ignore = "reads tonemap.rs of larp-more-better's engine, which this one does not have"]
 fn runtime_hdr_covers_the_composites_and_output_blits() {
     let mut expected: Vec<_> = composite_variants()
         .iter()

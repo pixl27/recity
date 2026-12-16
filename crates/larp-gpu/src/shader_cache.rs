@@ -521,6 +521,10 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            global_sampler_regs: false,
+            flat_tables: Vec::new(),
+            promo_cbvs: Vec::new(),
+            store_provenance: larp_shader::emit::StoreProvenance::unknown(),
         }
     };
 

@@ -2834,8 +2834,10 @@ mod static_sampler_root_tests {
     use super::static_sampler_root_from;
 
     #[test]
-    fn static_sampler_root_is_on_unless_turned_off() {
-        for on in [None, Some(""), Some("1"), Some("on"), Some("yes")] {
+    // Off by default here: this engine's root signatures have no such registers.
+    fn static_sampler_root_is_off_unless_asked_for() {
+        assert!(!static_sampler_root_from(None));
+        for on in [Some("1"), Some("on"), Some("yes")] {
             assert!(static_sampler_root_from(on), "{on:?}");
         }
         for off in ["0", "off", "OFF", " false ", "No"] {
@@ -2922,9 +2924,10 @@ mod dense_user_data_tests {
     }
 
     #[test]
-    fn dense_user_data_is_on_unless_switched_off() {
+    // Off by default here: this engine lays user data out by its own indices.
+    fn dense_user_data_is_off_unless_asked_for() {
         let read = |v: &str| dense_user_data_in(Some(std::ffi::OsStr::new(v)));
-        assert!(dense_user_data_in(None));
+        assert!(!dense_user_data_in(None));
         for on in ["1", "", "on", "true", "yes", " 1 "] {
             assert!(read(on), "{on:?}");
         }

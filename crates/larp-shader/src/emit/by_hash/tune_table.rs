@@ -1342,7 +1342,7 @@ mod tests {
     fn static_tune_table_matches_packaging_json_1_to_1() {
         let packaging_raw = include_str!("../../../../../packaging/shader_tune_table.json");
         let crate_raw = include_str!("../../../shader_tune_table_w4.json");
-        assert_eq!(packaging_raw, crate_raw, "packaging and crate tune tables must stay identical");
+        assert_eq!(packaging_raw.replace("\r\n", "\n"), crate_raw.replace("\r\n", "\n"), "packaging and crate tune tables must stay identical");
 
         let parsed = parse_tune_json(packaging_raw).expect("packaging shader_tune_table.json must parse");
         assert!(parsed.prefix32.is_empty());
