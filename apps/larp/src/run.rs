@@ -283,10 +283,21 @@ pub fn run(
     crate::hooks::spatial_audio_init(&hash, image.base());
     crate::hooks::capacities(&hash, image.base());
     crate::hooks::range_allocator(&hash, image.base());
+    // More parallel-for batch contexts (an `int3` at title+0x8F67E7 without, LARP_JOBPOOL_SCALE),
+    // larger record pools, a full element pool that answers "none" instead of a trap, and the
+    // vehicle pool's list walks bounded (a freeze to the title's 30 s watchdog without).
+    crate::jobpool::install(&hash, image.base());
+    crate::poolfix::install(&hash, image.base());
+    crate::poolfull::install(&hash, image.base());
+    crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
+    // Sleeping job workers woken for the work queued behind a join of the title's main thread
+    // (build 1.0.2.1 only; LARP_JOIN_WAKE=0 turns it off).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base(), None) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
@@ -307,6 +318,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
+    crate::hooks::turn_limit(&hash, image.base());
     // The vignette switch (F10), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::screenfx::install(&hash, image.base()) };
@@ -336,6 +348,17 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // A child entity that is gone is skipped (a read of 0x28 without; LARP_CHILD_GUARD=0).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::crashguard::install(&hash, image.base()) };
+    {
+        let known = larp_game::hooks::hooks(&hash).is_some();
+        let size = image.info().size_of_image as usize;
+        // The 16-bit record-set overflow (LARP_RECSET_GUARD=0 turns the guard off).
+        // SAFETY: the mapped title image of `size` bytes; no title thread runs yet.
+        unsafe { larp_hle::recguard::install(image.base(), size, known) };
+        crate::hair::install(image.base(), size);
+    }
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

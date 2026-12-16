@@ -28,15 +28,18 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod crashguard;
 pub mod firstperson;
 pub mod fov;
 mod host;
+pub mod joinwake;
 pub mod mousehook;
 pub mod screenfx;
 pub mod modules;
 pub mod inputnames;
 mod registry;
 pub mod rainrange;
+pub mod recguard;
 pub mod runtime;
 pub mod mapmouse;
 pub mod population;

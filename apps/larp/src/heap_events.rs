@@ -13,6 +13,8 @@ use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
 use larp_hle::heapfeed::{self, Event};
 
+mod view_guard;
+
 /// The build's table and the image's base, set before the first detour is
 /// placed.
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
@@ -215,6 +217,7 @@ extern "system" fn flipping() -> u64 {
         // update thread with the render thread idle, so each heap's base and
         // cursors are those of the ending frame.
         unsafe { flip_ranges(t, *image) };
+        view_guard::flipped();
         let flips = FLIPS.fetch_add(1, Ordering::Relaxed) + 1;
         if flips % FLIPS_PER_LINE == 0 {
             print_seen();
@@ -1581,5 +1584,8 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         }
     }
     heapfeed::hooked();
+    // The view finish's fill bounded (LARP_VIEW_FINISH_GUARD=0 turns it off).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { view_guard::install(blake3_hex, base) };
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
 }

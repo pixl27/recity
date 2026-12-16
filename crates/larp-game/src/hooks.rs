@@ -1417,6 +1417,15 @@ pub struct Hooks {
     /// The density functions the pedestrian and traffic density options
     /// scale (`larp_hle::population`).
     pub population: Option<Population>,
+    /// The jump to where the title turns the last frame's camera towards this
+    /// one when the turn between them is above a rate (~330 deg/s) times the
+    /// frame's time: motion vectors made from that camera are far too short in
+    /// fast turns (`apps/larp` `hooks.rs` `turn_limit`).
+    pub turn_limit: Option<Load>,
+    pub job_pool: Option<JobPool>,
+    pub record_pools: Option<RecordPools>,
+    pub pool_full: Option<PoolFull>,
+    pub veh_free_list: Option<VehFreeList>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2211,6 +2220,76 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    // ja +326h becomes nops (fast turns keep full motion vectors).
+    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    record_pools: Some(RecordPools {
+        // `push r15, r14, rsi, rdi, rbx; sub rsp, 40h` (0x5C5FF00).
+        gpu_slabs_init: Function {
+            rva: 0x5C5_FF00,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x40],
+            rip_relative: &[],
+        },
+        r3_slab_size: 0xA94_3918,
+        r4_slab_size: 0xA94_3920,
+        // `push r15, r14, r13, r12, rsi, rdi, rbp, rbx` (0x0CC8170).
+        frameheap_layout_init: Function {
+            rva: 0x0CC_8170,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        record48_count_offset: 0x18,
+        // `mov rax, [rip + 0x5AEFFD9]` (`g_gameconfig_pools`, 0x50CEF10).
+        gpupool_count_lookup: Function {
+            rva: 0x50C_EF10,
+            entry: &[0x48, 0x8B, 0x05, 0xD9, 0xFF, 0xAE, 0x05],
+            rip_relative: &[3],
+        },
+        record32_pool_index: 9,
+    }),
+    pool_full: Some(PoolFull {
+        take: Function {
+            rva: 0xC3_2580,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53],
+            rip_relative: &[],
+        },
+        trap: Load {
+            rva: 0xC3_263B,
+            old: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xCC, 0x31, 0xFF],
+            new: &[0x31, 0xFF, 0xE9, 0xA6, 0x00, 0x00, 0x00, 0xEB, 0xF7, 0xCC],
+        },
+        pool: 0xA9E_C960,
+        storage_at: 0x0,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        head_at: 0x20,
+        empty: 0x1_FFFE,
+    }),
+    job_pool: Some(JobPool {
+        // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
+        size_lookup: CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
+        lookup: 0x50C_EF40,
+        hash: 0x2B86_8553,
+        default: 1,
+        pool: 0x99A_AD38,
+        element_size_at: 0x8,
+        count_at: 0xC,
+        in_use_at: 0x10,
+        element_size: 0x9660,
+    }),
+    veh_free_list: Some(VehFreeList {
+        first_fit: Function { rva: 0x262_6830, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        last_fit: Function { rva: 0x262_6930, entry: &[0x56, 0x48, 0x83, 0xEC, 0x20], rip_relative: &[] },
+        free: Function { rva: 0xAD_5100, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        count: 0x908_F01C,
+        table: 0x908_F020,
+        first_free: 0x908_F02E,
+        head: 0x908_F030,
+        sentinel: 0x908_F032,
+        header: 0x908_F018,
+        header_len: 0x30,
+        records: 0x908_EFF0,
+        record_count: 0x908_F040,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2325,4 +2404,83 @@ mod tests {
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
     }
+}
+
+/// Boot-time expansion of the 48-byte render record pool (`g_heap_events_pool`,
+/// backed by GPU slab R3) and the 32-byte GPU record pool (`pool[9]`, hash
+/// `0x037D22C8`, backed by GPU slab R4) to prevent `0xC0000005` write `+0x10`
+/// exhaustion crashes at `title+0x4F3FC13` (`apps/larp` `poolfix.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordPools {
+    /// `FUN_145c5ff00() -> u64`: allocates GPU slabs R3 and R4 from the u64 byte
+    /// sizes stored at `r3_slab_size` and `r4_slab_size`.
+    pub gpu_slabs_init: Function,
+    pub r3_slab_size: usize,
+    pub r4_slab_size: usize,
+    /// `FUN_140cc8170(cfg, r4_bytes, param_3)`: slices R3/R4; reads the 48-byte
+    /// render record pool count `u32` at `cfg + record48_count_offset`.
+    pub frameheap_layout_init: Function,
+    pub record48_count_offset: usize,
+    /// `FUN_1450cef10(pool_idx: u32) -> u32`: returns the configured entry count
+    /// for each of the 24 GPU sub-pools (used by R4 sizing, `atMemoryPool` setup,
+    /// and graphics/compute SRV binding).
+    pub gpupool_count_lookup: Function,
+    /// Index of the 32-byte GPU record pool in `DAT_146500890[0..24]` (stride 32).
+    pub record32_pool_index: u32,
+}
+
+/// A title pool whose take traps (`int3`) when its free list is empty or
+/// its storage was never made (`apps/larp` `poolfull.rs`). The take's other
+/// empty return is already checked by every caller, so the trap is turned
+/// into a jump to it, and the take is detoured to count the empty returns
+/// that met a full or unbacked pool.
+#[derive(Debug, Clone, Copy)]
+pub struct PoolFull {
+    /// `take(kind, source, key, flag, extra) -> element or 0`.
+    pub take: Function,
+    /// The take's empty return (`xor edi, edi; jmp` to the epilogue), then
+    /// the trap both pool checks branch to and the `xor edi, edi` after it:
+    /// `new` makes the trap a short jump back to the empty return.
+    pub trap: Load,
+    /// The title's global that points at the pool, and in the pool its
+    /// storage pointer, element count, elements in use and free-list head.
+    pub pool: usize,
+    pub storage_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub head_at: usize,
+    /// The free-list head's low 32 bits when no element is free.
+    pub empty: u32,
+}
+
+/// The frame task graph's pool of parallel-for batch contexts (`apps/larp` `jobpool.rs`):
+/// scaled at boot so heavy frames do not run out of batch contexts and hit `int3` at title+0x8F67E7.
+#[derive(Debug, Clone, Copy)]
+pub struct JobPool {
+    pub size_lookup: CallSite,
+    pub lookup: usize,
+    pub hash: u32,
+    pub default: u32,
+    pub pool: usize,
+    pub element_size_at: usize,
+    pub count_at: usize,
+    pub in_use_at: usize,
+    pub element_size: u32,
+}
+
+/// The vehicles' GPU buffer pool's free list, its walks guarded against loops (`apps/larp` `vehfree.rs`).
+#[derive(Debug, Clone, Copy)]
+pub struct VehFreeList {
+    pub first_fit: Function,
+    pub last_fit: Function,
+    pub free: Function,
+    pub count: usize,
+    pub table: usize,
+    pub first_free: usize,
+    pub head: usize,
+    pub sentinel: usize,
+    pub header: usize,
+    pub header_len: usize,
+    pub records: usize,
+    pub record_count: usize,
 }
