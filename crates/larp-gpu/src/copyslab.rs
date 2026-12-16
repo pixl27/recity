@@ -653,8 +653,14 @@ mod tests {
         };
         assert!(nested.is_none());
         // Another thread waits until `guard` drops, then gets `Turn::Waited`.
-        let handle = std::thread::spawn(|| matches!(turn(0x1000, 0x2000, 0, false), Turn::Waited));
-        std::thread::sleep(Duration::from_millis(15));
+        let (asking, asked) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            asking.send(()).unwrap();
+            matches!(turn(0x1000, 0x2000, 0, false), Turn::Waited)
+        });
+        // It runs (a loaded PC can start a thread late), then has time to ask.
+        asked.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
         drop(guard);
         assert!(handle.join().unwrap(), "second thread should observe Turn::Waited");
     }
