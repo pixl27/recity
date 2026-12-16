@@ -2359,7 +2359,7 @@ pub fn e3_gfx_uldc_s3_enabled() -> bool {
         return v;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_GFX_ULDC_S3", "E3-GFX-ULDC-S3", true))
+    *ON.get_or_init(|| parse_env_or_opt_flag("LARP_GFX_ULDC_S3", "E3-GFX-ULDC-S3", false))
 }
 
 pub fn with_e3_gfx_uldc_s3<R>(on: bool, f: impl FnOnce() -> R) -> R {
