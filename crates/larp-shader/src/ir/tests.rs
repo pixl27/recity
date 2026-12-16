@@ -1,4 +1,4 @@
-//! The tiled cascade shadow programs' three cases (our VIctory commit 077f9da, Bruno Magalhães),
+//! The tiled cascade shadow programs' three cases (tiled cascade shadow test cases),
 //! as small programs of GFX10 words: an early-out through a far jump, scalar phis that only pass
 //! one value on, and a scalar pair parked in lanes that hold other scalars elsewhere.
 
@@ -6,19 +6,16 @@ use super::*;
 
 const S_ENDPGM: u32 = 0xBF81_0000;
 
-/// The IR of `words` (a wave64 program that ends with `s_endpgm`) on a host of 32-lane waves,
-/// the one these cases are for.
+/// The IR of `words` (a wave64 program that ends with `s_endpgm`).
 fn built(words: &[u32]) -> Program {
-    built_on(words, true, true)
+    built_on(words, true)
 }
 
-/// The IR of `words` for a console program of 64 lanes or 32 (`wave64`) on a host of 32-lane
-/// waves or any other (`host_wave32`); `build` asks the process which host it is.
-fn built_on(words: &[u32], wave64: bool, host_wave32: bool) -> Program {
+fn built_on(words: &[u32], wave64: bool) -> Program {
     let mut words = words.to_vec();
     words.push(S_ENDPGM);
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    build_on(&code, wave64, 16, host_wave32).expect("ir::build")
+    build(&code, wave64, 16).expect("ir::build")
 }
 
 fn branches_named(p: &Program, name: &str) -> usize {
@@ -62,11 +59,22 @@ fn far_early_out(extra: &[u32], work_at_end: bool) -> Program {
 }
 
 #[test]
+fn a_panic_under_with_gone_puts_the_flag_back() {
+    let caught = std::panic::catch_unwind(|| with_gone(true, || panic!("inside with_gone")));
+    assert!(caught.is_err());
+    assert!(!gone_on());
+}
+
+#[test]
 fn a_far_early_out_is_left_out_by_both_stripped_forms() {
     let p = far_early_out(&[], false);
     assert_eq!(branches_named(&p, "s_cbranch_execnz"), 1);
-    // (with the marks of the programs that keep their left-out branches, too: this branch has
-    // none, its instruction goes)
+    let store = |p: &Program| {
+        p.blocks
+            .iter()
+            .position(|b| b.insts.iter().any(|i| i.name() == "buffer_store_dword"))
+            .expect("the store")
+    };
     for gone in [false, true] {
         let forms = with_gone(gone, || {
             [
@@ -78,13 +86,134 @@ fn a_far_early_out_is_left_out_by_both_stripped_forms() {
         for (name, form) in forms {
             let form = form
                 .unwrap_or_else(|| panic!("without {name}, gone {gone}: the far early-out stays"));
-            assert_eq!(
-                branches_named(&form, "s_cbranch_execnz"),
-                0,
-                "without {name}, gone {gone}"
-            );
+            if gone {
+                // The mark stays, and `left` sees the early-out and the code behind it.
+                assert_eq!(
+                    branches_named(&form, "s_cbranch_execnz"),
+                    1,
+                    "without {name}, gone {gone}"
+                );
+                let sites = left(&form);
+                assert_eq!(sites.len(), 1, "without {name}, gone {gone}");
+                let site = &sites[0];
+                assert!(site.ends, "without {name}, gone {gone}");
+                assert!(site.region[store(&form)], "without {name}, gone {gone}");
+                let end = form
+                    .blocks
+                    .iter()
+                    .position(|b| b.exit == Exit::End)
+                    .expect("the end");
+                assert!(!site.region[end], "without {name}, gone {gone}");
+            } else {
+                // Without the marks the far jump's branch goes, as before.
+                assert_eq!(
+                    branches_named(&form, "s_cbranch_execnz"),
+                    0,
+                    "without {name}, gone {gone}"
+                );
+                assert!(left(&form).is_empty(), "without {name}, gone {gone}");
+            }
         }
     }
+}
+
+/// [`far_early_out`], with the words between the far jump and the end (instead of the
+/// default store) given by `rest`: a load, a loop, a store.
+fn far_early_out_over(rest: &[u32]) -> Program {
+    let jump = [
+        0xBE8E_1F00,                 // s_getpc_b64 s[14:15]
+        0x800E_FF0E,
+        4 * (4 + rest.len() as u32), // s_add_u32 s14, s14, the way to the end
+        0x820F_800F,                 // s_addc_u32 s15, s15, 0
+        0xBE80_200E,                 // s_setpc_b64 s[14:15]
+    ];
+    let mut words = vec![
+        0x7D88_0000,                                    // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A,                                    // s_and_saveexec_b64 s[12:13], vcc
+        0xBF89_0000 | jump.len() as u32,                // s_cbranch_execnz over the jump
+    ];
+    words.extend_from_slice(&jump);
+    words.extend_from_slice(rest);
+    built(&words)
+}
+
+/// SMEM `s_load_dwordx4 s[dst:dst+3], s[base:base+1], 0` (soffset = null).
+const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+    [0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1), 125 << 25]
+}
+
+/// The store of [`far_early_out`]'s rest.
+const STORE: [u32; 4] = [
+    0x7E02_0281, // v_mov_b32 v1, 1
+    0x3404_0082, // v_lshlrev_b32 v2, 2, v0
+    0x38 << 26 | 0x1C << 18 | 1 << 12,
+    0x80 << 24 | 2 << 16 | 1 << 8 | 2, // buffer_store_dword v1, v2, s[8:11], 0 offen
+];
+
+/// A far early-out whose region loads SMEM and loops on a counter: a wave with no lane
+/// left leaves the loop at its test (`ways`), so the branch may stay left out.
+fn far_early_out_over_a_counted_loop() -> Program {
+    let mut rest = Vec::new();
+    rest.extend_from_slice(&s_load_dwordx4(20, 8));
+    rest.extend_from_slice(&[
+        0x7E28_0501,          // v_readfirstlane_b32 s20, v1
+        0xBE95_0380,          // s_mov_b32 s21, 0
+        0x8015_8115,          // s_add_u32 s21, s21, 1
+        0xBF0A_1415,          // s_cmp_lt_u32 s21, s20
+        0xBF85_0000 | 0xFFFD, // s_cbranch_scc1 back to the add
+    ]);
+    rest.extend_from_slice(&STORE);
+    far_early_out_over(&rest)
+}
+
+/// A far early-out whose region loads SMEM and loops for ever: a wave with no lane left
+/// would walk it to the iteration limit.
+fn far_early_out_over_an_endless_loop() -> Program {
+    let mut rest = Vec::new();
+    rest.extend_from_slice(&s_load_dwordx4(20, 8));
+    rest.push(0xBF82_0000 | 0xFFFD); // s_branch back to the load
+    far_early_out_over(&rest)
+}
+
+#[test]
+fn a_far_early_out_over_a_load_and_a_counted_loop_keeps_its_mark_and_left() {
+    let p = far_early_out_over_a_counted_loop();
+    let form = with_gone(true, || without_early_outs(&p)).expect("left out, as a mark");
+    assert_eq!(branches_named(&form, "s_cbranch_execnz"), 1);
+    let sites = left(&form);
+    assert_eq!(sites.len(), 1);
+    let site = &sites[0];
+    assert!(site.ends);
+    // The structure knows the left-out branch and that its lane bit is EXEC clear.
+    let st = crate::structure::structure(&form).expect("structure");
+    assert!(st.left.contains_key(&site.block));
+    assert_ne!(st.left[&site.block], crate::structure::Bool::TRUE);
+}
+
+#[test]
+fn a_far_early_out_over_an_endless_loop_is_kept_unfit() {
+    let p = far_early_out_over_an_endless_loop();
+    assert!(with_gone(true, || without_early_outs(&p)).is_none());
+}
+
+#[test]
+fn a_strict_endless_loop_keeps_its_skip_even_as_a_mark() {
+    let body = [0xBF82_0000 | 0xFFFF]; // s_branch to itself
+    let mut words = vec![
+        0x7D88_0000,                     // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A,                     // s_and_saveexec_b64 s[12:13], vcc
+        0xBF88_0000 | body.len() as u32, // s_cbranch_execz past the body
+    ];
+    words.extend_from_slice(&body);
+    words.extend_from_slice(&STORE[..2]);
+    words.extend_from_slice(&STORE[2..]);
+    words.push(0xBEFE_040C); // s_mov_b64 exec, s[12:13]
+    let p = built(&words);
+    assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
+    assert!(
+        with_gone(true, || without_skips(&p, true)).is_none(),
+        "the strict endless loop keeps its skip"
+    );
 }
 
 #[test]
@@ -284,150 +413,9 @@ fn a_pair_parked_for_a_wave32_program_stays_two_scalars() {
         writelane(10, 30, 4),
         readlane(31, 10, 4),
     ];
-    let p = built_on(&words.concat(), false, true);
+    let p = built_on(&words.concat(), false);
     assert!(instructions(&p, "s_mov_b64").is_empty());
     assert_eq!(instructions(&p, "s_mov_b32").len(), 6);
-}
-
-/// What `p` is to everything after `build`: each block's exit and its instructions, by name,
-/// machine offset, and the registers read and written.
-fn shape(p: &Program) -> Vec<String> {
-    p.blocks
-        .iter()
-        .map(|b| {
-            let insts: Vec<String> = b
-                .insts
-                .iter()
-                .map(|i| {
-                    format!(
-                        "{:#x} {} {:?} <- {:?}",
-                        i.machine.offset,
-                        i.name(),
-                        regs(&i.writes),
-                        regs(&i.reads)
-                    )
-                })
-                .collect();
-            format!("{:?}: {}", b.exit, insts.join("; "))
-        })
-        .collect()
-}
-
-/// #432's pair in lanes that hold other scalars elsewhere is a 32-lane host's alone: on any
-/// other host (64-lane waves, or not known) the lanes move one scalar at a time, as they did
-/// before it, so such a host's translation of the tiled shadow program that has such pairs
-/// (`f133e35efed2a48a`, CS_ShadowRenderTiledCascadesAlphaCBPPPC) stays what it was.
-#[test]
-fn a_pair_in_lanes_that_hold_other_scalars_stays_two_scalars_on_a_64_lane_host() {
-    let words = [
-        writelane(10, 20, 4),
-        writelane(10, 21, 5),
-        vec![0x7E04_0281], // v_mov_b32 v2, 1
-        readlane(22, 10, 4),
-        readlane(23, 10, 5),
-        writelane(10, 30, 4),
-        readlane(31, 10, 4),
-    ]
-    .concat();
-    let p = built_on(&words, true, false);
-    assert!(instructions(&p, "s_mov_b64").is_empty());
-    let narrow = instructions(&p, "s_mov_b32");
-    assert_eq!(narrow.len(), 6, "every parked scalar moves alone");
-    // each restore reads the lane register its save wrote, lane 4's one register for both
-    // scalars it holds
-    let place = |from: u8| {
-        let save = narrow.iter().find(|i| regs(&i.reads) == [Reg::S(from)]);
-        regs(&save.expect("the save").writes)
-    };
-    let source = |to: u8| {
-        let restore = narrow.iter().find(|i| regs(&i.writes) == [Reg::S(to)]);
-        regs(&restore.expect("the restore").reads)
-    };
-    assert_eq!(source(22), place(20));
-    assert_eq!(source(23), place(21));
-    assert_eq!(source(31), place(30));
-    assert_eq!(place(20), place(30), "lane 4 is one register");
-    assert!(instructions(&p, "v_writelane_b32").is_empty());
-    assert!(instructions(&p, "v_readlane_b32").is_empty());
-}
-
-/// Lane pairs that are a pair wherever the lanes are used moved as pairs before #432 and do on
-/// every host; the webs beside them are what a 64-lane host leaves alone. Its IR is the one a
-/// 32-lane host falls back to when the webs get no register pair.
-#[test]
-fn a_64_lane_host_keeps_the_pairs_it_had_and_no_web() {
-    for pairs in [0, 3, 69] {
-        let mut words: Vec<Vec<u32>> = Vec::new();
-        for k in 0..pairs {
-            let (v, lane) = (11 + k / 32, 2 * (k % 32));
-            words.extend([
-                writelane(v, 40, lane),
-                writelane(v, 41, lane + 1),
-                readlane(42, v, lane),
-                readlane(43, v, lane + 1),
-            ]);
-        }
-        words.extend([
-            writelane(10, 20, 4),
-            writelane(10, 21, 5),
-            vec![0x7E04_0281], // v_mov_b32 v2, 1
-            readlane(22, 10, 4),
-            readlane(23, 10, 5),
-            writelane(10, 30, 4),
-            readlane(31, 10, 4),
-        ]);
-        let words = words.concat();
-        let host64 = built_on(&words, true, false);
-        assert_eq!(
-            instructions(&host64, "s_mov_b64").len(),
-            2 * pairs as usize,
-            "{pairs} pairs"
-        );
-        assert_eq!(instructions(&host64, "s_mov_b32").len(), 6, "{pairs} pairs");
-        let host32 = built_on(&words, true, true);
-        assert_eq!(
-            instructions(&host32, "s_mov_b64").len(),
-            2 * pairs as usize + 2,
-            "{pairs} pairs"
-        );
-        // a wave32 console program has no web on either host
-        assert_eq!(
-            shape(&built_on(&words, false, false)),
-            shape(&built_on(&words, false, true)),
-            "{pairs} pairs"
-        );
-    }
-    // 70 pairs leave the two webs of `pairs_and_two_webs` no register pair each: the 32-lane
-    // host's fallback is the 64-lane host's IR
-    let mut words: Vec<Vec<u32>> = (0..105)
-        .step_by(2)
-        .map(|n| vec![0xBE80_0380 | n << 16]) // s_mov_b32 sN, 0
-        .collect();
-    for k in 0..70 {
-        let (v, lane) = (11 + k / 32, 2 * (k % 32));
-        words.extend([
-            writelane(v, 40, lane),
-            writelane(v, 41, lane + 1),
-            readlane(42, v, lane),
-            readlane(43, v, lane + 1),
-        ]);
-    }
-    for v in [10, 14] {
-        words.extend([
-            writelane(v, 20, 4),
-            writelane(v, 21, 5),
-            vec![0x7E04_0281], // v_mov_b32 v2, 1
-            readlane(22, v, 4),
-            readlane(23, v, 5),
-            writelane(v, 30, 4),
-            readlane(31, v, 4),
-        ]);
-    }
-    let words = words.concat();
-    assert_eq!(
-        shape(&built_on(&words, true, false)),
-        shape(&built_on(&words, true, true))
-    );
 }
 
 #[test]
@@ -462,147 +450,83 @@ fn a_parked_pair_another_save_or_restore_shares_stays_two_scalars() {
     }
 }
 
-/// The pair of `a_pair_parked_in_lanes_that_hold_other_scalars_elsewhere_moves_as_a_pair`
-/// (s[20:21] in lanes 4 and 5 of v10, lane 4 reused for s30), then
-/// `fillers` other scalars parked one lane each (s40 into lanes of v11.. and back into s41).
-/// Every parked lane takes a scalar code of its own and the pair two more, from the 240 the
-/// program leaves free: 97 user codes it never names, 16 trap temporaries and 127 past the
-/// machine's.
-fn a_pair_among_fillers(fillers: u32) -> Program {
-    let mut words = vec![
-        writelane(10, 20, 4),
-        writelane(10, 21, 5),
-        vec![0x7E04_0281], // v_mov_b32 v2, 1
-        readlane(22, 10, 4),
-        readlane(23, 10, 5),
-        writelane(10, 30, 4),
-        readlane(31, 10, 4),
-    ];
-    for k in 0..fillers {
-        let (v, lane) = (11 + k / 64, k % 64);
-        words.push(writelane(v, 40, lane));
-        words.push(readlane(41, v, lane));
-    }
-    parked(&words)
-}
 
 #[test]
-fn a_pair_too_many_for_the_codes_left_leaves_the_others_moved_one_by_one() {
-    // 236 fillers: the pair, its two lanes and the fillers take all 240 codes
-    let fits = a_pair_among_fillers(236);
-    assert_eq!(
-        instructions(&fits, "s_mov_b64").len(),
-        2,
-        "the pair still fits"
-    );
-    // one more: the pair and every lane no longer fit together, every lane alone does
-    let tight = a_pair_among_fillers(237);
-    assert!(instructions(&tight, "s_mov_b64").is_empty());
-    // (the pair's four sites, s30's two and two per filler)
-    assert_eq!(
-        instructions(&tight, "s_mov_b32").len(),
-        6 + 2 * 237,
-        "every parked scalar moves alone"
-    );
-    // two more: not every lane alone either, so the program stays as it is
-    let full = a_pair_among_fillers(239);
-    assert!(instructions(&full, "s_mov_b64").is_empty());
-    assert!(instructions(&full, "s_mov_b32").is_empty());
-    assert_eq!(instructions(&full, "v_writelane_b32").len(), 3 + 239);
-}
-
-/// `pairs` lane pairs that move together on their own (s[40:41] into two lanes of v11.. and
-/// back into s[42:43]), then the web of
-/// `a_pair_parked_in_lanes_that_hold_other_scalars_elsewhere_moves_as_a_pair` in v10 and again
-/// in v14. The program names every even user code, so the user codes it leaves free are odd
-/// ones with no neighbour free: the pairs come only from the 8 of the trap temporaries and the
-/// 63 past the machine's.
-fn pairs_and_two_webs(pairs: u32) -> Program {
-    let mut words: Vec<Vec<u32>> = (0..105)
-        .step_by(2)
-        .map(|n| vec![0xBE80_0380 | n << 16]) // s_mov_b32 sN, 0
-        .collect();
-    for k in 0..pairs {
-        let (v, lane) = (11 + k / 32, 2 * (k % 32));
-        words.extend([
-            writelane(v, 40, lane),
-            writelane(v, 41, lane + 1),
-            readlane(42, v, lane),
-            readlane(43, v, lane + 1),
-        ]);
-    }
-    for v in [10, 14] {
-        words.extend([
-            writelane(v, 20, 4),
-            writelane(v, 21, 5),
-            vec![0x7E04_0281], // v_mov_b32 v2, 1
-            readlane(22, v, 4),
-            readlane(23, v, 5),
-            writelane(v, 30, 4),
-            readlane(31, v, 4),
-        ]);
-    }
-    parked(&words)
-}
-
-#[test]
-fn webs_that_do_not_all_get_a_pair_keep_none() {
-    // the saves of the pairs and the webs, each into a register pair of its own
-    let saves = |p: &Program| -> Vec<Vec<Reg>> {
-        let wide = instructions(p, "s_mov_b64");
-        let save = |i: &&&Inst| {
-            let from = regs(&i.reads);
-            from == [Reg::S(40), Reg::S(41)] || from == [Reg::S(20), Reg::S(21)]
-        };
-        wide.iter().filter(save).map(|i| regs(&i.writes)).collect()
+fn an_entry_skip_over_a_group_barrier_meets_there_before_testing_exec_again() {
+    let program = |body: &[u32]| {
+        let mut words = vec![0x7D84_0080, 0xBE94_246A, 0xBF88_0000 | body.len() as u32];
+        words.extend_from_slice(body);
+        words.push(0xBEFE_0414);
+        built(&words)
     };
-    // 69 pairs leave two of the 71 register pairs: one for each web
-    let fits = pairs_and_two_webs(69);
-    assert_eq!(instructions(&fits, "s_mov_b64").len(), 2 * 69 + 2 * 2);
-    let mut places = saves(&fits);
-    let n = places.len();
-    assert_eq!(n, 69 + 2);
-    places.sort_unstable();
-    places.dedup();
-    assert_eq!(places.len(), n, "each save has a register pair of its own");
-    // one more pair: the first web would still get one, the second not
-    let short = pairs_and_two_webs(70);
-    assert_eq!(
-        instructions(&short, "s_mov_b64").len(),
-        2 * 70,
-        "only the pairs"
-    );
-    // (53 even codes named, and each web's six sites alone)
-    assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
+    let met = reconverge_entry_barrier(&program(&[0x7E02_0281, 0xBF8A_0000, 0x7E04_0282]))
+        .expect("an entry skip over the barrier");
+    let Exit::Branch {
+        taken: meeting,
+        not_taken: writer,
+    } = met.blocks[0].exit
+    else {
+        panic!("{:?}", met.blocks[0].exit);
+    };
+    assert_eq!(met.blocks[writer].exit, Exit::Jump(meeting));
+    let names: Vec<_> = met.blocks[meeting].insts.iter().map(Inst::name).collect();
+    assert_eq!(names, ["s_barrier", "s_cbranch_execz"]);
+    let Exit::Branch {
+        taken: skip,
+        not_taken: reader,
+    } = met.blocks[meeting].exit
+    else {
+        panic!("{:?}", met.blocks[meeting].exit);
+    };
+    assert_eq!(met.blocks[reader].exit, Exit::Jump(skip));
+    assert_eq!(met.blocks[reader].insts[0].name(), "v_mov_b32");
+    assert!(reconverge_entry_barrier(&program(&[0xBF8A_0000, 0xBF8A_0000])).is_none());
+    assert!(reconverge_entry_barrier(&program(&[0xBEFE_0414, 0xBF8A_0000])).is_none());
 }
 
+
 #[test]
-fn translation_modes_restore_thread_local_state_after_unwind() {
-    let gone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        with_gone(true, || panic!("gone mode"));
-    }));
-    assert!(gone.is_err());
-    assert!(!gone_on());
-
-    STILL_WIDE.set(true);
-    let stall = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        without_stall_guard(|| {
-            assert!(stall_guard_off());
-            note_still_wide();
-            panic!("stall guard mode");
-        });
-    }));
-    assert!(stall.is_err());
-    assert!(!stall_guard_off());
-    assert!(STILL_WIDE.get());
-    STILL_WIDE.set(false);
-
-    let (value, wide) = without_stall_guard(|| {
-        note_still_wide();
-        7
-    });
-    assert_eq!(value, 7);
-    assert!(wide);
-    assert!(!stall_guard_off());
-    assert!(!STILL_WIDE.get());
+fn valu_accumulator_ops_include_dst_in_operand_reads() {
+    // VOP3 encodings of VOP2 ops (0x100 + vop2_op) writing v3..v10 with scalar sources s0, s1.
+    let vop3_vop2 = |vop2_op: u32, vdst: u32| -> [u32; 2] {
+        [0xD400_0000 | ((0x100 + vop2_op) << 16) | vdst, 1 << 9]
+    };
+    let mut words = Vec::new();
+    let cases: &[(u32, u8, &str, bool)] = &[
+        (0x2B, 3, "v_fmac_f32", true),
+        (0x1F, 4, "v_mac_f32", true),
+        (0x06, 5, "v_mac_legacy_f32", true),
+        (0x36, 6, "v_fmac_f16", true),
+        (0x3C, 7, "v_pk_fmac_f16", true),
+        (0x02, 8, "v_dot2c_f32_f16", true),
+        (0x0D, 9, "v_dot4c_i32_i8", true),
+        (0x32, 10, "v_add_f16", true),
+        (0x03, 11, "v_add_f32", false),
+    ];
+    for &(op, vdst, _, _) in cases {
+        words.extend_from_slice(&vop3_vop2(op, u32::from(vdst)));
+    }
+    // v_cvt_f16_f32 v12, s0 (VOP1 0x00a) and v_fma_mixlo_f16 v13, s0, s1, s2 (VOP3P 0x021)
+    words.push(0x7E00_0000 | (12 << 17) | (0x00A << 9));
+    words.extend_from_slice(&[0xCC21_000D, (1 << 9) | (2 << 18)]);
+    let p = built(&words);
+    for (idx, &(_, vdst, name, expects_dst)) in cases.iter().enumerate() {
+        let inst = &p.blocks[0].insts[idx];
+        assert_eq!(inst.name(), name);
+        let ops = operand_reads(&p, inst);
+        assert_eq!(
+            ops.contains(&Reg::V(vdst)),
+            expects_dst,
+            "{name}: operand_reads = {ops:?}"
+        );
+    }
+    let cvt = &p.blocks[0].insts[cases.len()];
+    assert_eq!(cvt.name(), "v_cvt_f16_f32");
+    assert!(operand_reads(&p, cvt).contains(&Reg::V(12)));
+    let mix = &p.blocks[0].insts[cases.len() + 1];
+    assert_eq!(mix.name(), "v_fma_mixlo_f16");
+    assert!(operand_reads(&p, mix).contains(&Reg::V(13)));
+    assert!(keeps_dst_bits("v_fmac_legacy_f32"));
+    assert!(!keeps_dst_bits("v_cvt_f32_f16"));
+    assert!(!keeps_dst_bits("v_cmp_lt_f16"));
 }

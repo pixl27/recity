@@ -907,7 +907,7 @@ fn with_views(host: &HostShader, views: &[View]) -> Result<HostShader, String> {
             }
         } else {
             let index = with.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0);
-            with.user_data.push(UserData { index, slot: v.slot, root, dword: v.dword });
+            with.user_data.push(UserData { index, slot: v.slot, root, dword: v.dword, sparse: index });
         }
         let slot = SLOT_RTAS + v.k;
         if !with.root_srvs.contains(&slot) {
@@ -1161,6 +1161,10 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         return refuse("the program does not translate and has a spilled user-data table".to_owned());
     }
     let mut host = HostShader {
+        store_provenance: larp_shader::emit::StoreProvenance::unknown(),
+        global_sampler_regs: false,
+        flat_tables: Vec::new(),
+        promo_cbvs: Vec::new(),
         stage: native.stage,
         dxil: Vec::new(),
         user_data: Vec::new(),
@@ -1182,7 +1186,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
                 for dword in 0..p.sgprs.max(1) {
                     let index = u32::from(p.user_data) + dword;
                     if !host.user_data.iter().any(|u| u.index == index) {
-                        host.user_data.push(UserData { index, slot: p.slot, root: p.root, dword });
+                        host.user_data.push(UserData { index, slot: p.slot, root: p.root, dword, sparse: index });
                     }
                 }
             }
@@ -1221,7 +1225,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         if host.user_data.iter().any(|u| u.index == index) {
             return refuse(format!("user-data dword {index} is the layout's and the group base's"));
         }
-        host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0 });
+        host.user_data.push(UserData { index, slot: 0, root: RootType::Other(USER_GROUP_BASE), dword: 0, sparse: index });
     }
     for &(words, compare) in &f.samplers {
         let mut s = StaticSampler::from_words(words);

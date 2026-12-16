@@ -343,6 +343,7 @@ dependencies = [
  "blake3",
  "larp-tracy",
  "thiserror",
+ "unicode-ident",
  "windows",
  "windows-sys",
  "zlib-rs",

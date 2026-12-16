@@ -1,307 +1,306 @@
-//! `larp_shader::sources` (part of what identifies the translator, and so
-//! of every kept translation's key) holds every source of the crate but the
-//! data entries of the rules by hash and the files only tests compile, each
-//! exactly once.
-//!
-//! Here, not in `src/`: `lib.rs` is among the sources, and a test added to
-//! it would change the key of every kept translation.
-
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// What a file of data entries begins with (`emit/by_hash/`, and
-/// `emit/sites/table.rs`): each program's key takes its own entries, not
-/// the translator's.
-const DATA_ENTRIES: &str = "// The entries of ";
+#[allow(dead_code)]
+#[path = "../build_normalize.rs"]
+mod normalize;
 
-/// Whether `name` (relative to `src`, `/`-separated) is a module its parent
-/// declares only for tests: `#[cfg(test)]` on the line before `mod <stem>;`.
-/// Such a file is never compiled into the translator, so editing it must not
-/// change every kept translation's key. Nothing else is exempt: a file the
-/// translator compiles, `#[cfg(test)]` blocks inside it included, stays listed.
-fn test_only(src: &Path, name: &str) -> bool {
-    let path = Path::new(name);
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return false };
-    let dir = path.parent().unwrap_or(Path::new(""));
-    // The parent module: `dir/mod.rs`, or `dir.rs` beside the folder, or
-    // `lib.rs` for a file at the top.
-    let parents = if dir.as_os_str().is_empty() {
-        vec![src.join("lib.rs")]
-    } else {
-        vec![src.join(dir).join("mod.rs"), src.join(dir.with_extension("rs"))]
-    };
-    let decl = format!("#[cfg(test)]\nmod {stem};");
-    parents
-        .iter()
-        .filter_map(|p| std::fs::read_to_string(p).ok())
-        .any(|t| t.replace("\r\n", "\n").lines().map(str::trim).collect::<Vec<_>>().join("\n").contains(&decl))
-}
-
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+fn source_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
-            rust_files(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
+            source_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "rs" | "ll")) {
             out.push(path);
         }
     }
 }
 
-const SCOPED: &[&str] = &[
-    "emit/alike.rs",
-    "emit/bitcode/pairs.rs",
-    "emit/counted.rs",
-    "emit/intersect.rs",
-    "emit/lower/perm.rs",
-    "emit/own_bits.rs",
-    "emit/rayquery.rs",
-    "emit/sites/plan.rs",
-];
-const AUX: &[&str] = &[
-    "emit/buffer_tests.rs",
-    "emit/host.rs",
-    "emit/rect.rs",
-    "emit/validator.rs",
-    "ir/tests.rs",
-];
-
-#[test]
-fn sources_holds_every_source_but_the_data_entries_once() {
+fn all_sources() -> BTreeMap<String, String> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
-    rust_files(&src, &mut files);
-    files.sort();
-    let core = larp_shader::sources();
-    let scoped = larp_shader::scoped_sources();
-    let aux = larp_shader::aux_sources();
-    let mut code = 0;
-    let mut missing = Vec::new();
-    for path in &files {
-        let text = std::fs::read_to_string(path).unwrap();
-        let name = path
-            .strip_prefix(&src)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let in_core = core.iter().any(|s| *s == text);
-        let in_scoped = scoped.iter().any(|s| *s == text);
-        let in_aux = aux.iter().any(|s| *s == text);
-        if text.starts_with(DATA_ENTRIES) {
-            assert!(
-                name.starts_with("emit/by_hash/") || name == "emit/sites/table.rs",
-                "{name}: data entries outside `emit/by_hash/` and `emit/sites/table.rs`"
-            );
-            assert!(
-                !in_core && !in_scoped && !in_aux,
-                "{name}: data entries are not the translator's sources"
-            );
-        } else {
-            // A module only tests compile (`#[cfg(test)] mod x;`) is never in
-            // the key, but it is still listed explicitly in `aux_sources` (the
-            // `AUX` allowlist below): a heuristic exemption could hide a file
-            // the translator compiles too (#3099 review).
-            if test_only(&src, &name) {
-                assert!(
-                    !in_core && !in_scoped,
-                    "{name}: only tests compile it; it is not the translator's source"
-                );
-            }
-            code += 1;
-            let count = usize::from(in_core) + usize::from(in_scoped) + usize::from(in_aux);
-            assert!(
-                count <= 1,
-                "{name}: listed across multiple source buckets ({in_core}/{in_scoped}/{in_aux})"
-            );
-            if count == 0 {
-                missing.push(name.clone());
-            }
-            if SCOPED.contains(&name.as_str()) {
-                assert!(in_scoped, "{name}: expected in `scoped_sources`");
-            } else if AUX.contains(&name.as_str()) {
-                assert!(in_aux, "{name}: expected in `aux_sources`");
-            } else {
-                assert!(in_core, "{name}: expected in core `sources`");
-            }
-        }
-    }
-    assert!(
-        missing.is_empty(),
-        "sources not in `larp_shader::{{sources,scoped_sources,aux_sources}}`: {missing:?}"
-    );
-    assert_eq!(
-        code,
-        core.len() + scoped.len() + aux.len(),
-        "`larp_shader` source lists hold an entry twice"
-    );
+    source_files(&src, &mut files);
+    files
+        .iter()
+        .map(|path| {
+            let name = path.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+            (name, std::fs::read_to_string(path).unwrap())
+        })
+        .collect()
 }
 
-#[test]
-fn core_reaches_scoped_only_at_known_sites() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_files(&src, &mut files);
-    files.sort();
+fn translator_files() -> impl Iterator<Item = &'static str> {
+    larp_shader::sources().iter().chain(larp_shader::scoped_sources()).copied()
+}
 
-    let mut actual_refs: Vec<(String, String)> = Vec::new();
-    for path in &files {
-        let name = path
-            .strip_prefix(&src)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        if SCOPED.contains(&name.as_str())
-            || AUX.contains(&name.as_str())
-            || name.starts_with("emit/by_hash/")
-            || name == "emit/sites/table.rs"
-        {
-            continue;
-        }
-        let text = std::fs::read_to_string(path).unwrap();
-        for raw_line in text.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            if trimmed.contains("own_bits::")
-                || trimmed.contains("alike::")
-                || trimmed.contains("rayquery::")
-                || trimmed.contains("self.synthetic(")
-                || trimmed.contains("counted::")
-                || trimmed.contains(".bvh(")
-                || trimmed.contains("self.indexed_read(")
-                || trimmed.contains("self.perm_constant(")
-                || trimmed.contains("self.perm_dynamic(")
-                || trimmed.contains(".pair_lanes(")
-                || trimmed.contains("dx_code(")
-                || trimmed.contains("mod plan;")
-                || trimmed.contains("plan::")
-            {
-                actual_refs.push((name.clone(), trimmed.to_owned()));
-            }
-        }
-    }
+fn translator_digest(files: &BTreeMap<String, String>) -> [u8; 32] {
+    let listed = larp_shader::sources().iter().map(|&n| (n, files[n].as_str()));
+    *blake3::hash(&normalize::digest_input(normalize::TRANSLATOR_DOMAIN, listed)).as_bytes()
+}
 
-    let expected_refs: Vec<(String, String)> = vec![
-        ("emit/lower.rs", "alike: Option<super::alike::Alike>,"),
-        ("emit/lower.rs", "own_bits: super::own_bits::OwnBits,"),
-        ("emit/lower.rs", "ray_queries: HashMap<u32, rayquery::OpenQuery>,"),
-        ("emit/lower.rs", "return super::alike::find(p, st, &res.waterfall.reads)?.branches_around(p, st, needs);"),
-        ("emit/lower.rs", "let mut alike: Option<super::alike::Alike> = None;"),
-        ("emit/lower.rs", "alike = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
-        ("emit/lower.rs", "let own_bits: super::own_bits::OwnBits = match &exchange {"),
-        ("emit/lower.rs", "super::own_bits::find(p, x.st)"),
-        ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();"),
-        ("emit/lower.rs", "self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;"),
-        ("emit/lower.rs", "self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;"),
-        ("emit/lower.rs", "return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));"),
-        ("emit/lower.rs", ".bvh(inst, b, i)"),
-        ("emit/lower.rs", "self.indexed_read(c, m0, regs)"),
-        ("emit/lower.rs", "Ok(x) => self.perm_constant(a, b, x),"),
-        ("emit/lower.rs", "Err(sv) => self.perm_dynamic(a, b, sv),"),
-        ("emit/shader.rs", "self.m.pair_lanes(counter)?;"),
-        ("emit/sites.rs", "mod plan;"),
-        ("emit/sites.rs", "pub(crate) use plan::note;"),
-        ("emit/sites.rs", "plan::substituted(c, native, p)"),
-    ]
-    .into_iter()
-    .map(|(f, s)| (f.to_owned(), s.to_owned()))
-    .collect();
-    assert_eq!(
-        actual_refs, expected_refs,
-        "core references to scoped subsystems changed; audit cache keys!"
-    );
-
-    let extract_exports = |rel: &str| -> Vec<String> {
-        let text = std::fs::read_to_string(src.join(rel)).unwrap();
-        let mut items = Vec::new();
-        let mut prev_cfg_test = false;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed == "#[cfg(test)]" {
-                prev_cfg_test = true;
-                continue;
-            }
-            if trimmed.starts_with("mod tests") {
-                break;
-            }
-            let exported = trimmed
-                .strip_prefix("pub(super) ")
-                .or_else(|| trimmed.strip_prefix("pub(crate) "))
-                .or_else(|| trimmed.strip_prefix("pub "));
-            if let Some(rest) = exported {
-                let is_item = rest.starts_with("fn ")
-                    || rest.starts_with("struct ")
-                    || rest.starts_with("enum ")
-                    || rest.starts_with("static ")
-                    || rest.starts_with("const ")
-                    || rest.starts_with("type ");
-                if is_item {
-                    if prev_cfg_test {
-                        prev_cfg_test = false;
-                        continue;
-                    }
-                    let sig = rest
-                        .split(['{', '('])
-                        .next()
-                        .unwrap()
-                        .trim()
-                        .to_owned();
-                    items.push(sig);
-                } else {
-                    prev_cfg_test = false;
-                }
-            } else if !trimmed.starts_with("//") && !trimmed.is_empty() {
-                prev_cfg_test = false;
-            }
-        }
-        items
+fn test_only_modules(name: &str, text: &str) -> Vec<String> {
+    let dir = match name.strip_suffix(".rs") {
+        Some("lib") => String::new(),
+        Some(stem) if stem.ends_with("/mod") => stem.trim_end_matches("mod").to_owned(),
+        Some(stem) => format!("{stem}/"),
+        None => return Vec::new(),
     };
-
-    assert_eq!(
-        extract_exports("emit/alike.rs"),
-        vec!["struct Alike", "fn holds", "fn branches_around", "fn find"]
-    );
-    assert_eq!(
-        extract_exports("emit/own_bits.rs"),
-        vec!["struct OwnBits", "fn find"]
-    );
-    assert_eq!(
-        extract_exports("emit/rayquery.rs"),
-        vec!["struct OpenQuery", "fn synthetic"]
-    );
-    assert_eq!(
-        extract_exports("emit/sites/plan.rs"),
-        vec!["fn substituted", "fn note"]
-    );
-    assert_eq!(
-        extract_exports("emit/bitcode/pairs.rs"),
-        vec!["fn dx_code", "fn pair_lanes"]
-    );
-    assert_eq!(
-        extract_exports("emit/intersect.rs"),
-        vec!["fn bvh"]
-    );
-    assert_eq!(
-        extract_exports("emit/lower/perm.rs"),
-        vec!["fn perm_constant", "fn perm_dynamic", "fn indexed_read"]
-    );
-    assert_eq!(
-        extract_exports("emit/counted.rs"),
-        vec!["struct Counted<'a>", "fn new", "fn passes"]
-    );
+    let lines: Vec<&str> = text.lines().map(str::trim).collect();
+    lines
+        .windows(2)
+        .filter(|w| w[0] == "#[cfg(test)]")
+        .filter_map(|w| w[1].strip_prefix("mod ")?.strip_suffix(';'))
+        .map(|module| format!("{dir}{module}.rs"))
+        .collect()
 }
 
-/// Only a module its parent declares with `#[cfg(test)]` is exempt: the
-/// buffer tests are; a module the translator compiles is not, even one that
-/// holds `#[cfg(test)]` blocks of its own (`emit/lower.rs`).
-#[test]
-fn only_modules_declared_for_tests_are_left_out() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    assert!(test_only(&src, "emit/buffer_tests.rs"));
-    for name in ["emit/lower.rs", "emit/mod.rs", "lib.rs", "emit/bitcode/opt.rs"] {
-        assert!(!test_only(&src, name), "{name}");
+fn literal_after(tokens: &[String], pattern: &[&str]) -> Vec<String> {
+    tokens
+        .windows(pattern.len() + 1)
+        .filter(|w| w.iter().zip(pattern).all(|(t, p)| t == p))
+        .filter_map(|w| Some(w[pattern.len()].strip_prefix('"')?.strip_suffix('"')?.to_owned()))
+        .collect()
+}
+
+fn include_targets(tokens: &[String]) -> impl Iterator<Item = String> {
+    literal_after(tokens, &["include", "!", "("])
+        .into_iter()
+        .chain(literal_after(tokens, &["include_str", "!", "("]))
+}
+
+fn resolve(from: &str, target: &str) -> String {
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for piece in target.split('/') {
+        match piece {
+            ".." => {
+                parts.pop();
+            }
+            "." => {}
+            p => parts.push(p),
+        }
     }
-    let sources = larp_shader::sources();
-    let tests = std::fs::read_to_string(src.join("emit/buffer_tests.rs")).unwrap();
-    assert!(!sources.iter().any(|s| *s == tests), "buffer tests in the translator's key");
+    parts.join("/")
+}
+
+#[test]
+fn every_source_file_sits_in_exactly_one_list() {
+    let files = all_sources();
+    let lists = [
+        ("sources", larp_shader::sources()),
+        ("scoped_sources", larp_shader::scoped_sources()),
+        ("data_sources", larp_shader::data_sources()),
+        ("aux_sources", larp_shader::aux_sources()),
+    ];
+    for (list, names) in lists {
+        let unique: BTreeSet<&str> = names.iter().copied().collect();
+        assert_eq!(unique.len(), names.len(), "{list} holds an entry twice");
+        for name in names {
+            assert!(files.contains_key(*name), "{list} names {name}, which is not under src/");
+        }
+    }
+    for name in files.keys() {
+        let homes: Vec<&str> = lists.iter().filter(|(_, n)| n.contains(&name.as_str())).map(|(l, _)| *l).collect();
+        assert_eq!(homes.len(), 1, "{name} must sit in exactly one list, found {homes:?}");
+    }
+}
+
+#[test]
+fn test_only_modules_are_aux_sources() {
+    let files = all_sources();
+    let tests: BTreeSet<String> = files.iter().flat_map(|(name, text)| test_only_modules(name, text)).collect();
+    assert!(tests.contains("emit/buffer_tests.rs") && tests.contains("ir/tests.rs"), "{tests:?}");
+    for name in &tests {
+        assert!(larp_shader::aux_sources().contains(&name.as_str()), "{name} is test-only but not aux");
+    }
+}
+
+#[test]
+fn include_targets_are_data_and_path_modules_are_translator_code() {
+    let files = all_sources();
+    let data = larp_shader::data_sources();
+    let rust_inputs = || translator_files().chain(data.iter().copied().filter(|name| name.ends_with(".rs")));
+    for name in rust_inputs() {
+        let tokens = normalize::code_tokens(&files[name]);
+        for target in include_targets(&tokens) {
+            let target = resolve(name, &target);
+            assert!(data.contains(&target.as_str()), "{name} includes {target}, which is not a data source");
+        }
+        for target in literal_after(&tokens, &["#", "[", "path", "="]) {
+            let target = resolve(name, &target);
+            assert!(
+                translator_files().any(|n| n == target),
+                "{name} takes module {target}, which is not a translator source"
+            );
+        }
+    }
+    for name in data {
+        let included = rust_inputs().any(|from| {
+            let tokens = normalize::code_tokens(&files[from]);
+            include_targets(&tokens).any(|target| resolve(from, &target) == *name)
+        });
+        assert!(included, "{name} is a data source no translator code includes");
+    }
+}
+
+#[test]
+fn no_translator_code_calls_host_or_validator() {
+    let files = all_sources();
+    for name in translator_files() {
+        let tokens = normalize::code_tokens(&files[name]);
+        for w in tokens.windows(2) {
+            assert!(
+                !(matches!(w[0].as_str(), "host" | "validator") && w[1] == "::"),
+                "{name}: non-test code reaches emit::{}",
+                w[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn no_location_macros_in_translator_code() {
+    let files = all_sources();
+    for name in translator_files() {
+        let tokens = normalize::code_tokens(&files[name]);
+        assert!(!tokens.iter().any(|t| t == "track_caller"), "{name}: #[track_caller]");
+        for w in tokens.windows(2) {
+            assert!(
+                !(matches!(w[0].as_str(), "line" | "file" | "column") && w[1] == "!"),
+                "{name}: {}!() in non-test code",
+                w[0]
+            );
+        }
+    }
+}
+
+#[test]
+fn translator_digests_match_the_normalized_sources_on_disk() {
+    let files = all_sources();
+    assert_eq!(translator_digest(&files), larp_shader::TRANSLATOR_DIGEST);
+    let scoped: Vec<&str> = larp_shader::SCOPED_DIGESTS.iter().map(|(n, _)| *n).collect();
+    assert_eq!(scoped, larp_shader::scoped_sources());
+    for (name, digest) in larp_shader::SCOPED_DIGESTS {
+        let input = normalize::digest_input(normalize::SCOPED_DOMAIN, [(*name, files[*name].as_str())]);
+        assert_eq!(blake3::hash(&input).as_bytes(), digest, "{name}");
+    }
+}
+
+#[test]
+fn comment_doc_and_test_edits_keep_the_digest_and_one_token_flips_it() {
+    let files = all_sources();
+    let base = translator_digest(&files);
+    for name in translator_files() {
+        let text = &files[name];
+        let edited = format!(
+            "// lead\n/// doc\n//! inner\n{text}\n/* block /* nested */ */\n#[cfg(test)]\nmod extra_tests {{\n    #[test]\n    fn extra() {{ assert_eq!(1, 1); }}\n}}\n#[test]\nfn more() {{}}\n"
+        );
+        assert_eq!(normalize::normalized(&edited), normalize::normalized(text), "{name}");
+    }
+    let mut edited = files.clone();
+    edited.get_mut("lib.rs").unwrap().push_str("\n/// a new doc line\n// a new comment\n");
+    assert_eq!(translator_digest(&edited), base);
+    edited.get_mut("lib.rs").unwrap().push_str("\nconst _: u8 = 1;\n");
+    let flipped = translator_digest(&edited);
+    assert_ne!(flipped, base);
+    edited.get_mut("lib.rs").unwrap().push_str("\nconst _: u8 = 2;\n");
+    assert_ne!(translator_digest(&edited), flipped);
+}
+
+#[test]
+fn normalization_keeps_what_compiles_and_drops_only_comments_and_tests() {
+    let same = |a: &str, b: &str| normalize::normalized(a) == normalize::normalized(b);
+    assert!(same("fn a()->u32{1}", "fn a() -> u32 {\n    1\n}"));
+    assert!(!same("fn a() -> u32 { 1 }", "fn a() -> u32 { 2 }"));
+    assert!(!same("let c = a & &b;", "let c = a && b;"));
+    assert!(!same("let s = \"// kept\";", "let s = \"\";"));
+    assert!(!same("let s = r#\"/* kept */\"#;", "let s = r#\"\"#;"));
+    assert!(!same("fn f<'a>(x: &'a u8) -> char { 'a' }", "fn f<'a>(x: &'a u8) -> char { 'b' }"));
+    assert!(!same("const X: u8 = b'a';", "const X: u8 = b'b';"));
+    assert!(!same("#[cfg(not(test))] fn a() {}", ""));
+    assert!(!same("#[cfg(any(test, feature = \"x\"))] fn a() {}", ""));
+    assert!(same("#[cfg(test)] fn a() { 1 }", "#[cfg(test)] fn a() { 2 }"));
+    assert!(same("#[cfg(test)]\nmod tests;\nfn k() {}", "fn k() {}"));
+    assert!(same("#[cfg(test)]\n#[path = \"x.rs\"]\nmod x;\nfn k() {}", "fn k() {}"));
+    assert!(same("struct S { a: u8, #[cfg(test)] b: u8, c: u8 }", "struct S { a: u8, c: u8 }"));
+    assert!(same("fn k() { /* a /* b */ c */ }", "fn k() {}"));
+    assert!(same("#[test]\nfn t() { panic!() }\nfn k() {}", "fn k() {}"));
+}
+
+#[test]
+fn a_trailing_dot_float_is_one_token_apart_from_an_integer_and_a_dot() {
+    let same = |a: &str, b: &str| normalize::normalized(a) == normalize::normalized(b);
+    assert!(!same("m!(1.)", "m!(1 .)"));
+    assert!(!same("let x = [1.];", "let x = [1 .];"));
+    assert_eq!(normalize::tokens("f(1.)"), ["f", "(", "1.", ")"]);
+    assert_eq!(normalize::tokens("1_000. + x"), ["1_000.", "+", "x"]);
+    assert_eq!(normalize::tokens("0..n"), ["0", "..", "n"]);
+    assert_eq!(normalize::tokens("1.max(2)"), ["1", ".", "max", "(", "2", ")"]);
+    assert_eq!(normalize::tokens("t.0._x"), ["t", ".", "0", ".", "_x"]);
+    assert_eq!(normalize::tokens("2.5. "), ["2.5", "."]);
+    assert_eq!(normalize::tokens("1u8. "), ["1u8", "."]);
+    assert_eq!(normalize::tokens("0x1. "), ["0x1", "."]);
+}
+
+#[test]
+fn test_attributes_inside_a_macro_call_stay_in_the_digest() {
+    let same = |a: &str, b: &str| normalize::normalized(a) == normalize::normalized(b);
+    assert!(!same("m!(#[cfg(test)] const X: u8 = 1;);", "m!(#[cfg(test)] const X: u8 = 2;);"));
+    assert!(!same("m![#[test] fn t() {}]", "m![]"));
+    assert!(!same("a::m! { #[cfg(test)] fn t() { 1 } }", "a::m! { #[cfg(test)] fn t() { 2 } }"));
+    assert!(same("#[cfg(test)] const X: u8 = 1;", "#[cfg(test)] const X: u8 = 2;"));
+    assert!(same("fn k() { m!(1) }\n#[cfg(test)]\nmod t { fn a() {} }", "fn k() { m!(1) }"));
+}
+
+#[test]
+fn a_macro_rules_body_is_kept_whole_in_the_digest() {
+    let same = |a: &str, b: &str| normalize::normalized(a) == normalize::normalized(b);
+    assert!(!same(
+        "macro_rules! m { (#[cfg(test)] const X = 1;) => {}; }",
+        "macro_rules! m { (#[cfg(test)] const X = 2;) => {}; }"
+    ));
+    assert!(!same("macro_rules! m { () => { #[test] fn t() {} }; }", "macro_rules! m { () => {}; }"));
+    assert!(!same("macro_rules! m [ (#[cfg(test)] 1) => {} ];", "macro_rules! m [ (#[cfg(test)] 2) => {} ];"));
+    assert!(same("#[cfg(test)]
+macro_rules! m { () => { 1 }; }
+fn k() {}", "fn k() {}"));
+}
+
+#[test]
+fn a_literal_suffix_is_one_token_with_its_literal() {
+    let same = |a: &str, b: &str| normalize::normalized(a) == normalize::normalized(b);
+    assert!(!same("m!(\"x\"tag)", "m!(\"x\" tag)"));
+    assert!(!same("m!(r#\"x\"#tag)", "m!(r#\"x\"# tag)"));
+    assert!(!same("m!('x'tag)", "m!('x' tag)"));
+    assert!(!same("m!(b\"x\"tag)", "m!(b\"x\" tag)"));
+    assert!(!same("m!(\"x\"\u{2118})", "m!(\"x\" \u{2118})"));
+    assert!(!same("m!(\"x\"\u{212E})", "m!(\"x\" \u{212E})"));
+    assert!(!same("m!(\"x\"a\u{2118})", "m!(\"x\"a \u{2118})"));
+    assert!(!same("m!(a\u{2118})", "m!(a \u{2118})"));
+    assert_eq!(normalize::tokens("m!(\"x\"\u{2118})"), ["m", "!", "(", "\"x\"\u{2118}", ")"]);
+    assert_eq!(normalize::tokens("\"x\"\u{309B}"), ["\"x\"", "\u{309B}"]);
+    assert_eq!(normalize::tokens("m!(\"x\"tag)"), ["m", "!", "(", "\"x\"tag", ")"]);
+    assert_eq!(normalize::tokens("f::<'a>(x)"), ["f", "::", "<", "'a", ">", "(", "x", ")"]);
+    assert_eq!(normalize::tokens("'a' as u8"), ["'a'", "as", "u8"]);
+}
+
+#[test]
+fn a_rules_data_edit_leaves_the_translator_digest() {
+    let files = all_sources();
+    let data = "emit/by_hash/sound_legacy_muls.rs";
+    assert!(larp_shader::data_sources().contains(&data));
+    let mut edited = files.clone();
+    let text = edited.get_mut(data).unwrap();
+    *text = text.replacen("&[", "&[\n    0x0123456789abcdef,", 1);
+    assert_ne!(edited[data], files[data]);
+    assert_eq!(translator_digest(&edited), larp_shader::TRANSLATOR_DIGEST);
+}
+
+#[test]
+fn finds_test_only_modules_beside_and_below_their_parent() {
+    let decl = "#[cfg(test)]\nmod tests;\n#[cfg(test)]\n    mod more;\nmod kept;\n";
+    assert_eq!(test_only_modules("ir.rs", decl), ["ir/tests.rs", "ir/more.rs"]);
+    assert_eq!(test_only_modules("emit/mod.rs", decl), ["emit/tests.rs", "emit/more.rs"]);
+    assert_eq!(test_only_modules("lib.rs", decl), ["tests.rs", "more.rs"]);
+    assert!(test_only_modules("ir.rs", "#[cfg(test)]\nmod tests {\n}\n").is_empty());
 }

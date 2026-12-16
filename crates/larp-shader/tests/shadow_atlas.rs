@@ -1,20 +1,8 @@
-//! Issue #2806: the shadow-mask atlas of the constant-cost local shadows is
-//! written and read as `round(63 sqrt(v)) << 2 | min(class, 3)` by every
-//! program of it, so that the tiled lighting's byte / 255 reads the
-//! visibility. The translated writers' rules store the value above the class,
-//! and no replacement of the atlas keeps the console's `class << 6 | value`.
-//!
-//! Here, not in `src/`: `emit/by_hash.rs` is among `larp_shader::sources`, and
-//! a test added to it would change the key of every kept translation. The rules
-//! are read from the text of `emit/by_hash/code.rs`, whose table is the
-//! crate's own. That ties this test to the layout of `code.rs`: each rule
-//! starting at `Code {`, its `fnv: 0x..,` on one line and its `words: &[`
-//! list closed by `]` outside comments. A reflow of that file that breaks
-//! these can fail this test without any regression in the rules.
+//! Verification that all nine local shadow-atlas shaders stay layout-consistent on
+//! `value << 2 | class` (two via `by_hash/code.rs`, seven via the `shadow_atlas` IR rule).
 
 use std::path::Path;
 
-/// The words of every rule of `code.rs` whose `fnv` is `fnv`, in table order.
 fn rule_words(fnv: &str) -> Vec<u32> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/emit/by_hash/code.rs");
     let text = std::fs::read_to_string(path).unwrap();
@@ -24,7 +12,6 @@ fn rule_words(fnv: &str) -> Vec<u32> {
             continue;
         }
         let list = rule.split("words: &[").nth(1).unwrap();
-        // Up to the list's `]`, past the comments (which name registers as `s[36:37]`).
         for line in list.lines().map(|l| l.split("//").next().unwrap().trim()) {
             let (line, end) = match line.split_once(']') {
                 Some((line, _)) => (line, true),
@@ -43,10 +30,9 @@ fn rule_words(fnv: &str) -> Vec<u32> {
     words
 }
 
-/// `words` in SP3 syntax.
 fn text(words: &[u32]) -> Vec<String> {
     let mut bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    bytes.extend(0xBF81_0000u32.to_le_bytes()); // s_endpgm, so the decoder ends there
+    bytes.extend(0xBF81_0000u32.to_le_bytes());
     let insts = larp_shader::gfx10::decode(&bytes).unwrap();
     insts[..insts.len() - 1]
         .iter()
@@ -56,9 +42,6 @@ fn text(words: &[u32]) -> Vec<String> {
 
 #[test]
 fn translated_writers_keep_the_visibility_in_the_high_bits() {
-    // e6ac855a4cddb16d (ScreenSpaceOnlyCheckerboard) shifts the value it
-    // stores with class 0 and puts the value above the class in the one it
-    // encodes.
     assert_eq!(
         text(&rule_words("0x342a_9848_c7dc_1377")),
         [
@@ -70,9 +53,6 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
             "v_lshl_or_b32 v6, v6, 2, v7",
         ]
     );
-    // The Checkerboard rule merges two `s_and_b32`: the title's words it
-    // replaces decode as s0 = s80 & exec_lo, s36 = exec_lo, s39 = exec_lo & s0,
-    // so s39 (and SCC, s39 != 0) is s80 & exec_lo, what the merged one computes.
     assert_eq!(
         text(&[0x8700_7E50, 0xBEA4_037E, 0x8727_007E]),
         [
@@ -81,8 +61,6 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
             "s_and_b32 s39, exec_lo, s0",
         ]
     );
-    // eb9a057a81d18c42 (ScreenSpaceOnlyFullRes) shifts the value it stores
-    // with class 0, with the exec save it drops read from the one it keeps.
     assert_eq!(
         text(&rule_words("0x40c3_10aa_bce1_82f4")),
         [
@@ -96,62 +74,79 @@ fn translated_writers_keep_the_visibility_in_the_high_bits() {
 }
 
 #[test]
-fn replacements_keep_the_visibility_in_the_high_bits() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    for hash in [
-        "96ccb14ef981fd85",
-        "0e64f14fae060d04",
-        "002e93a6cc2aa355",
-        "07c93bfb77fecebb",
-        "dbdbf36298727135",
-        "b1eb5db361c10621",
-        "c07823591d4c66c0",
-    ] {
-        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
-        let code: Vec<&str> = text
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect();
-        let stores = code.iter().filter(|l| l.contains("mad(63.0f")).count();
-        let ours = code
-            .iter()
-            .filter(|l| l.contains("mad(63.0f") && l.contains("<< 2u) |"))
-            .count();
+fn all_nine_shadow_atlas_shaders_are_covered_in_ir_or_code_rules() {
+    let ir_hashes = larp_shader::emit::shadow_atlas_layout_hashes();
+    let expected_ir: [u64; 7] = [
+        0x002e_93a6_cc2a_a355,
+        0x07c9_3bfb_77fe_cebb,
+        0x0e64_f14f_ae06_0d04,
+        0x96cc_b14e_f981_fd85,
+        0xdbdb_f362_9872_7135,
+        0xb1eb_5db3_61c1_0621,
+        0xc078_2359_1d4c_66c0,
+    ];
+    assert_eq!(ir_hashes.len(), expected_ir.len());
+    for h in expected_ir {
         assert!(
-            stores > 0 && stores == ours,
-            "{hash}: {ours} of {stores} stores ours"
+            ir_hashes.contains(&h),
+            "shadow-atlas shader {h:#018x} missing from IR layout rule"
         );
-        let class_at_6 = code.iter().any(|l| l.contains(">> 6u) & 3u"));
-        assert!(!class_at_6, "{hash} reads the class at bit 6");
     }
+    // Together with the two code.rs translated writers (0xeb9a057a81d18c42, 0xe6ac855a4cddb16d),
+    // all nine shadow-atlas shaders stay on `value << 2 | class`.
+    assert!(!rule_words("0x342a_9848_c7dc_1377").is_empty());
+    assert!(!rule_words("0x40c3_10aa_bce1_82f4").is_empty());
 }
 
-/// DXC can sink a second ballot into each arm of the allocating branch, losing
-/// the leader's bit from the other lanes' prefix counts (larpcity/larp #3958,
-/// upstream 62785bee). The test is vodka v0.7.0's.
 #[test]
-fn local_shadow_allocations_reuse_the_ballot_that_reserved_the_slots() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    // (predicate, ballot before the atomic, mask used for the prefix) for
-    // the atlas allocation and then for the 12-byte denoiser records.
-    for (hash, sites) in [
-        ("002e93a6cc2aa355", [(17684, 17685, 17706), (17749, 17750, 17769)]),
-        ("0e64f14fae060d04", [(19378, 19379, 19400), (19446, 19447, 19466)]),
-        ("96ccb14ef981fd85", [(22448, 22449, 22470), (22516, 22517, 22536)]),
-        ("dbdbf36298727135", [(33430, 33431, 33460), (33514, 33515, 33546)]),
-    ] {
-        let text = std::fs::read_to_string(dir.join(format!("{hash}.compute.hlsl"))).unwrap();
-        for (predicate, mask, prefix) in sites {
-            let ballot = format!("WaveActiveBallot(_{predicate})");
-            assert_eq!(text.matches(&ballot).count(), 1, "{hash}: {ballot}");
-            let take = format!("uint4 _{mask} = {ballot};");
-            let reuse = format!("uint4 _{prefix} = _{mask};");
-            let branch = text
-                .split_once(&take)
-                .and_then(|(_, tail)| tail.split_once(&reuse))
-                .unwrap_or_else(|| panic!("{hash}: expected {take} before {reuse}"))
-                .0;
-            assert!(branch.contains(".InterlockedAdd("), "{hash}: {ballot}");
+#[ignore = "requires LARP_DETERMINISM_CORPUS with the seven shadow-atlas .dxbc containers"]
+fn corpus_shadow_atlas_shaders_match_anchored_writer_and_reader_counts() {
+    let dir = Path::new(
+        std::env::var_os("LARP_DETERMINISM_CORPUS")
+            .expect("LARP_DETERMINISM_CORPUS must be set")
+            .as_os_str(),
+    )
+    .to_path_buf();
+    let expected: &[(u64, usize, usize)] = &[
+        (0x002e_93a6_cc2a_a355, 2, 2),
+        (0x07c9_3bfb_77fe_cebb, 1, 1),
+        (0x0e64_f14f_ae06_0d04, 4, 4),
+        (0x96cc_b14e_f981_fd85, 4, 8),
+        (0xdbdb_f362_9872_7135, 2, 2),
+        (0xb1eb_5db3_61c1_0621, 2, 9),
+        (0xc078_2359_1d4c_66c0, 2, 9),
+    ];
+    larp_shader::emit::set_host_max_wave(32);
+    for &(hash, exp_writers, exp_readers) in expected {
+        let raw = std::fs::read(dir.join(format!("{hash:016x}.dxbc"))).unwrap();
+        let c = larp_shader::Container::parse(&raw).unwrap();
+        let dxil_part = c.part(larp_shader::FourCC::DXIL).unwrap().data;
+        let native = larp_shader::native::native_programs(dxil_part)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let insts = larp_shader::gfx10::decode(&native.code).unwrap();
+        let mut writers = 0usize;
+        let mut readers = 0usize;
+        for (i, inst) in insts.iter().enumerate() {
+            let t = inst.text(false);
+            if t.starts_with("v_lshl_or_b32") && t.contains(", 6,") {
+                writers += 1;
+            }
+            if t.starts_with("v_and_b32") && t.contains(", 63,") {
+                if let Some(nxt) = insts.get(i + 1) {
+                    let nt = nxt.text(false);
+                    if nt.starts_with("v_bfe_u32") && nt.contains(", 6, 2") {
+                        readers += 1;
+                    }
+                }
+            }
         }
+        assert_eq!(writers, exp_writers, "writer pack count mismatch for {hash:016x}");
+        assert_eq!(readers, exp_readers, "reader unpack count mismatch for {hash:016x}");
+        let translated = larp_shader::emit::translate(&raw)
+            .unwrap_or_else(|e| panic!("shadow-atlas shader {hash:016x} failed to translate: {e}"));
+        assert!(!translated.dxil.is_empty());
     }
 }

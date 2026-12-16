@@ -6,8 +6,7 @@
 //! `v_interp_p2` (and their f16 forms) evaluate an attribute from a pair of
 //! barycentrics; `v_interp_mov` reads one vertex's value. After the 32-bit
 //! export patch ([`NativeProgram::patched_code`]) exports carry plain
-//! 32-bit values: `mrt<n>` is color export slot n (which can be compacted
-//! across enabled render targets), `mrtz` depth, stencil and
+//! 32-bit values: `mrt<n>` is render target n, `mrtz` depth, stencil and
 //! sample mask, `null` nothing. A lane whose EXEC bit is clear at the
 //! export that ends the program (`done`) is discarded: that export's guard
 //! after structurisation.
@@ -342,7 +341,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
         },
         ..Io::default()
     };
-    let defs: std::collections::HashMap<Value, Site> = p
+    let defs: crate::det::HashMap<Value, Site> = p
         .blocks
         .iter()
         .enumerate()
@@ -354,7 +353,7 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
                 .flat_map(move |(i, inst)| inst.writes.iter().map(move |w| (w.1, (b, i))))
         })
         .collect();
-    let phis: std::collections::HashMap<Value, (usize, usize)> = p
+    let phis: crate::det::HashMap<Value, (usize, usize)> = p
         .blocks
         .iter()
         .enumerate()
@@ -521,8 +520,8 @@ fn push_pair(io: &mut Io, site: Site, pair: Pair, attribute: Attribute) {
 /// Finds the first halves of interpolations.
 struct Halves<'a> {
     p: &'a Program,
-    defs: &'a std::collections::HashMap<Value, Site>,
-    phis: &'a std::collections::HashMap<Value, (usize, usize)>,
+    defs: &'a crate::det::HashMap<Value, Site>,
+    phis: &'a crate::det::HashMap<Value, (usize, usize)>,
 }
 
 impl Halves<'_> {
@@ -601,4 +600,172 @@ impl Halves<'_> {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V_INTERP_P1LL_F16: u16 = 0x342;
+    const V_INTERP_P2_F16: u16 = 0x35a;
+    const V_FMA_MIXLO_F16: u16 = 0x021;
+    const V_CVT_F32_F16: u16 = 0x00b;
+    const V_MOV_B32: u16 = 0x001;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn vop3(opcode: u16, vdst: u8, srcs: [u32; 3], op_sel: u8) -> [u32; 2] {
+        [
+            0x35 << 26 | u32::from(opcode) << 16 | u32::from(op_sel) << 11 | u32::from(vdst),
+            srcs[0] | srcs[1] << 9 | srcs[2] << 18,
+        ]
+    }
+
+    fn vop3p(opcode: u16, vdst: u8, srcs: [u32; 3], op_sel_hi: u8) -> [u32; 2] {
+        [
+            0x33 << 26
+                | u32::from(opcode) << 16
+                | u32::from((op_sel_hi >> 2) & 1) << 14
+                | u32::from(vdst),
+            srcs[0] | srcs[1] << 9 | srcs[2] << 18 | u32::from(op_sel_hi & 3) << 27,
+        ]
+    }
+
+    fn sdwa_dword(op: u16, vdst: u8, src0: u8) -> [u32; 2] {
+        // dst_sel = 6 (DWORD), dst_unused = 2 (UNUSED_PRESERVE), src0_sel = 6 (DWORD)
+        [
+            vop1(op, vdst, 0xF9),
+            u32::from(src0) | 6 << 8 | 2 << 11 | 6 << 16,
+        ]
+    }
+
+    fn attr(index: u8, chan: u8, high: bool) -> u32 {
+        u32::from(index) | u32::from(chan) << 6 | u32::from(high) << 8
+    }
+
+    const fn vgpr(n: u8) -> u32 {
+        256 + n as u32
+    }
+
+    const fn vop1(op: u16, vdst: u8, src0: u32) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 & 0x1FF)
+    }
+
+    fn raise_ps(words: &[u32], fp16: bool) -> (Program, Io) {
+        let code: Vec<u8> = words
+            .iter()
+            .chain(&[S_ENDPGM])
+            .flat_map(|w| w.to_le_bytes())
+            .collect();
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ps {
+                inputs: vec![PsInput {
+                    usage: Usage::Generic,
+                    row: 0,
+                    mask: 0x3,
+                    attr: 0,
+                    flat: false,
+                    fp16,
+                    pack2: false,
+                    row2: 0,
+                }],
+                input_addr: 0b1,
+                db_shader_control: 0,
+                cb_shader_mask: 0xF,
+                patches: Vec::new(),
+            },
+            code,
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let io = raise(&p, &native).expect("io::raise");
+        (p, io)
+    }
+
+    fn p1ll(vdst: u8) -> [u32; 2] {
+        vop3(V_INTERP_P1LL_F16, vdst, [attr(0, 0, false), vgpr(0), 0], 0)
+    }
+
+    fn p2_f16(vdst: u8, first_dst: u8) -> [u32; 2] {
+        vop3(
+            V_INTERP_P2_F16,
+            vdst,
+            [attr(0, 0, false), vgpr(1), vgpr(first_dst)],
+            0,
+        )
+    }
+
+    #[test]
+    fn p1ll_p2_f16_followed_by_fma_mixlo_f16_stays_interpolated() {
+        // Matches 38bf0814e721a1b3: p1ll writes v2, p2 consumes v2 into v3,
+        // v_fma_mixlo_f16 overwrites low 16 bits of v2, then v_cvt_f32_f16 reads low 16 bits.
+        let first = p1ll(2);
+        let second = p2_f16(3, 2);
+        let mixlo = vop3p(V_FMA_MIXLO_F16, 2, [vgpr(4), vgpr(5), 0x80], 1);
+        let cvt = vop1(V_CVT_F32_F16, 6, vgpr(2));
+        let words = [
+            first[0], first[1], second[0], second[1], mixlo[0], mixlo[1], cvt,
+        ];
+        let (p, io) = raise_ps(&words, true);
+        let names: Vec<&str> = p.blocks[0].insts.iter().map(Inst::name).collect();
+        assert_eq!(
+            &names[..4],
+            &[
+                "v_interp_p1ll_f16",
+                "v_interp_p2_f16",
+                "v_fma_mixlo_f16",
+                "v_cvt_f32_f16",
+            ]
+        );
+        assert_eq!(io.interps.len(), 1, "{:?}", io.interps);
+        assert!(
+            matches!(io.interps[0], ((0, 1), Interp::Interpolated { .. })),
+            "expected single Interp::Interpolated, got {:?}",
+            io.interps
+        );
+    }
+
+    #[test]
+    fn p1ll_p2_f16_followed_by_sdwa_dword_stays_interpolated() {
+        // Matches 823fea5847ec6d4d / ptfx_PS_*: p1ll writes v2, p2 consumes v2 into v3,
+        // then sdwa dst_sel:DWORD overwrites v2 and v_mov_b32 reads v2.
+        let first = p1ll(2);
+        let second = p2_f16(3, 2);
+        let overwrite = sdwa_dword(V_CVT_F32_F16, 2, 1);
+        let read = vop1(V_MOV_B32, 4, vgpr(2));
+        let words = [
+            first[0],
+            first[1],
+            second[0],
+            second[1],
+            overwrite[0],
+            overwrite[1],
+            read,
+        ];
+        let (p, io) = raise_ps(&words, true);
+        let names: Vec<&str> = p.blocks[0].insts.iter().map(Inst::name).collect();
+        assert_eq!(
+            &names[..4],
+            &[
+                "v_interp_p1ll_f16",
+                "v_interp_p2_f16",
+                "v_cvt_f32_f16",
+                "v_mov_b32",
+            ]
+        );
+        let Fields::Valu(v) = &p.blocks[0].insts[2].fields else {
+            panic!("expected SDWA VALU instruction");
+        };
+        assert_eq!(v.sdwa.map(|s| s.dst_sel), Some(6), "expected dst_sel:DWORD");
+        assert_eq!(io.interps.len(), 1, "{:?}", io.interps);
+        assert!(
+            matches!(io.interps[0], ((0, 1), Interp::Interpolated { .. })),
+            "expected single Interp::Interpolated, got {:?}",
+            io.interps
+        );
+    }
+
 }

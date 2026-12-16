@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use larp_pipeline::{Cache, Converter};
-use larp_shader::emit::{HostShader, StaticSampler, UserData};
+use larp_shader::emit::{HostShader, StaticSampler, StoreProvenance, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
@@ -74,8 +74,8 @@ fn build() -> &'static [u8; 32] {
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        // And whether functions return from one block (under Wine).
-        hash.update(&[u8::from(larp_shader::emit::single_return())]);
+        // And whether it runs 16-bit shader operations of its own.
+        hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
@@ -99,15 +99,29 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string()).and_then(bound_as_ours);
     translation(container, "shader.dxil", translate)
+}
+
+/// `s`, unless it binds what this layer does not give: descriptor tables or constants as root
+/// constant buffers, the title's samplers at registers of their own, user data packed
+/// (all off here: `larp_shader::emit` `set_cs_bank0` is never called).
+fn bound_as_ours(s: HostShader) -> Result<HostShader, String> {
+    if !s.flat_tables.is_empty() || !s.promo_cbvs.is_empty() {
+        return Err("the translation reads root constant buffers this layer does not bind".into());
+    }
+    if s.global_sampler_regs || s.user_data.iter().any(|u| u.sparse != u.index) {
+        return Err("the translation names samplers or user data at places this layer does not give".into());
+    }
+    Ok(s)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
 /// is one: an entry of its own, beside the program's translation.
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
+    let translate =
+        |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string()).and_then(bound_as_ours);
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
@@ -353,7 +367,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             slot: u8::try_from(r.word()?).ok()?,
             root: root_type(r.word()?),
             dword: r.word()?,
+            sparse: 0,
         });
+        if let Some(u) = user_data.last_mut() {
+            u.sparse = u.index;
+        }
     }
     let n = r.word()? as usize;
     let mut samplers = Vec::with_capacity(n.min(256));
@@ -420,6 +438,12 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        // The layer works a program's stores out itself, and asks for none of the other bindings
+        // ([`bound_as_ours`]).
+        store_provenance: StoreProvenance::unknown(),
+        global_sampler_regs: false,
+        flat_tables: Vec::new(),
+        promo_cbvs: Vec::new(),
     })
 }
 

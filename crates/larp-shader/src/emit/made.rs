@@ -30,15 +30,17 @@
 //! - at the read, a lane of EXEC ran the instruction that made the value, and the console
 //!   wave has a lane in EXEC: either the read has no guard (a thread that gets there is such
 //!   a lane), or it stands where every lane runs, behind the edge of a wave-wide branch
-//!   that is only taken with some lane of that EXEC. (With EXEC empty the console reads lane
-//!   0's old register; the read is left to the exchange then.)
+//!   that is only taken with some lane of that EXEC, or nothing but vector instructions and
+//!   buffer and image accesses of lanes of that EXEC see what it gives ([`unseen_when_empty`]:
+//!   the step of a march over the lanes still marching). (With EXEC empty the console reads
+//!   lane 0's old register; the read is left to the exchange then, unless nothing sees it.)
 //!
 //! A condition that must still hold later is only compared with one made earlier where the
 //! lane bits it is built from cannot have been written again in between: both instructions
 //! are dominated by the writers of those bits, and for a value carried around a loop by a
 //! join the writers must dominate the join.
 
-use std::collections::{HashMap, HashSet};
+use crate::det::{HashMap, HashSet};
 
 use crate::gfx10::{Fields, Operand};
 use crate::ir::{EXEC, Inst, Program, Reg, Value};
@@ -332,10 +334,10 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
     };
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     // where each value is written (program inputs: nowhere, before everything)
-    let mut def: HashMap<Value, (usize, Option<usize>)> = HashMap::new();
+    let mut def: HashMap<Value, (usize, Option<usize>)> = HashMap::default();
     // the VGPR values made of scalars, and the compares' answers (by the mask's low dword)
-    let mut tags: HashMap<Value, Tag> = HashMap::new();
-    let mut answers: HashMap<Value, Tag> = HashMap::new();
+    let mut tags: HashMap<Value, Tag> = HashMap::default();
+    let mut answers: HashMap<Value, Tag> = HashMap::default();
     for &b in &order {
         let block = &p.blocks[b];
         for phi in &block.phis {
@@ -479,6 +481,20 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             break;
         }
     }
+    // where each value is read: (block, instruction); a join's argument as `usize::MAX`
+    let mut uses: HashMap<Value, Vec<(usize, usize)>> = HashMap::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for phi in &block.phis {
+            for &a in &phi.args {
+                uses.entry(a).or_default().push((b, usize::MAX));
+            }
+        }
+        for (i, inst) in block.insts.iter().enumerate() {
+            for &(_, v) in &inst.reads {
+                uses.entry(v).or_default().push((b, i));
+            }
+        }
+    }
     // The reads.
     let mut made = Made::default();
     let Some(regions) = super::lower::lane_regions(st) else {
@@ -504,7 +520,7 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
             // and there is one
             if let Some(g) = guard {
                 let some_lane = all.get(b).copied().unwrap_or(false)
-                    && st.wide.iter().any(|&q| {
+                    && (0..st.exits.len()).filter(|q| st.wide.contains(q)).any(|q| {
                         let LaneExit::Branch { when, taken, not_taken } = st.exits[q] else {
                             return false;
                         };
@@ -519,7 +535,7 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
                             && dominates(s, b)
                             && implies(&[(when, any), (st.reach[b], true)], b, g)
                     });
-                if !some_lane {
+                if !some_lane && !unseen_when_empty(p, st, &uses, &implies, (b, i), g) {
                     continue;
                 }
             }
@@ -536,6 +552,63 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
         }
     }
     made
+}
+
+/// Whether the result of the first-lane read `at` (block, instruction), under the guard `g`,
+/// is seen only where a lane of that EXEC is: what the console reads with no lane in EXEC
+/// (lane 0's old register) then changes nothing, and the number the scalars make is as good.
+///
+/// Followed through scalar arithmetic (SOP instructions that write no lane mask, EXEC
+/// included, and SCC): every other reader must be a vector instruction that is not a lane
+/// operation (a lane outside EXEC keeps its own result whatever the operands) or a buffer or
+/// image access (masked by EXEC), whose lanes, wherever it stands, are lanes for which `g`
+/// held at the read. Any other reader, a join, a branch or a scalar load, says no.
+fn unseen_when_empty(
+    p: &Program,
+    st: &Structured,
+    uses: &HashMap<Value, Vec<(usize, usize)>>,
+    implies: &dyn Fn(&[(Bool, bool)], usize, Bool) -> bool,
+    at: (usize, usize),
+    g: Bool,
+) -> bool {
+    let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
+    let Some(&(_, w)) = p.blocks[at.0].insts[at.1].writes.first() else { return false };
+    let (mut work, mut seen) = (vec![w], HashSet::default());
+    while let Some(v) = work.pop() {
+        if !seen.insert(v) {
+            continue;
+        }
+        if seen.len() > 64 {
+            return false;
+        }
+        for &(b, i) in uses.get(&v).map_or(&[][..], Vec::as_slice) {
+            let Some(inst) = p.blocks[b].insts.get(i) else { return false };
+            let name = inst.name();
+            match &inst.fields {
+                Fields::Sop { .. } => {
+                    let plain = !name.starts_with("s_cbranch") && !name.contains("saveexec") && !name.starts_with("s_setreg");
+                    let writes = inst.writes.iter().all(|&(r, x)| match r {
+                        Reg::S(c) => c != EXEC && c != EXEC + 1 && !is_mask(x),
+                        Reg::Scc => true,
+                        _ => false,
+                    });
+                    if !plain || !writes {
+                        return false;
+                    }
+                    work.extend(inst.writes.iter().map(|w| w.1));
+                }
+                Fields::Valu(_) | Fields::Buffer { .. } | Fields::Image { .. } if !name.contains("lane") => {
+                    let mut facts = vec![(st.reach[b], true)];
+                    facts.extend(st.guards[b][i].map(|x| (x, true)));
+                    if !implies(&facts, b, g) || !implies(&facts, b, st.reach[at.0]) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 /// The values a first-lane read of `w` (in block `at`) is made of, and the compares among
@@ -570,8 +643,8 @@ fn alike(
             .filter_map(|r| inst.read(r))
             .collect::<Vec<Value>>()
     };
-    let (mut needed, mut compares) = (HashSet::new(), HashSet::new());
-    let mut seen: HashSet<(Value, usize)> = HashSet::new();
+    let (mut needed, mut compares) = (HashSet::default(), HashSet::default());
+    let mut seen: HashSet<(Value, usize)> = HashSet::default();
     let mut work = vec![(w, at)];
     while let Some((v, u)) = work.pop() {
         if !seen.insert((v, u)) {
@@ -606,4 +679,134 @@ fn alike(
         }
     }
     Ok((needed, compares))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::structure;
+
+    // Synthetic GFX10 words. Scalar operand codes: s0-s105, vcc 106, exec 126, the integers
+    // 0-64 from 128; a VGPR as a VALU source from 256.
+    const fn sop1(op: u32, sdst: u32, ssrc0: u32) -> u32 {
+        0xBE80_0000 | sdst << 16 | op << 8 | ssrc0
+    }
+    const fn sopp(op: u32, at: u32, to: u32) -> u32 {
+        0xBF80_0000 | op << 16 | (((to as i32 - at as i32 - 4) / 4) as u32 & 0xFFFF)
+    }
+    const fn vop1(op: u32, vdst: u32, src0: u32) -> u32 {
+        0x7E00_0000 | vdst << 17 | op << 9 | src0
+    }
+    const fn vopc(op: u32, src0: u32, vsrc1: u32) -> u32 {
+        0x7C00_0000 | op << 17 | vsrc1 << 9 | src0
+    }
+    const VCC: u32 = 106;
+    const EXEC: u32 = 126;
+    const fn int(n: u32) -> u32 {
+        128 + n
+    }
+    const fn v(n: u32) -> u32 {
+        256 + n
+    }
+    const S_MOV_B32: u32 = 0x03;
+    const S_MOV_B64: u32 = 0x04;
+    const S_AND_SAVEEXEC_B64: u32 = 0x24;
+    const S_CBRANCH_EXECZ: u32 = 0x08;
+    const V_MOV_B32: u32 = 0x01;
+    const V_READFIRSTLANE_B32: u32 = 0x02;
+    const V_CMP_EQ_U32: u32 = 0xc2;
+    const V_CMPX_EQ_U32: u32 = 0xd2;
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    fn program(words: &[u32], listing: &[&str]) -> (Program, Structured) {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let text: Vec<String> = crate::gfx10::decode(&code).unwrap().iter().map(|i| i.text(true)).collect();
+        assert_eq!(text, listing);
+        let p = crate::ir::build(&code, true, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        (p, st)
+    }
+
+    /// A per-lane skip around code that reloads s27, which the compiler keeps in s60 and moves
+    /// back before the lanes join (as a multi-copy submerged volume pass does):
+    /// every thread holds the same s27 after the join, whether it ran the region or not. Without
+    /// the move back, a thread that ran the region holds 7 where one that skipped it holds 5.
+    #[test]
+    fn a_scalar_moved_back_does_not_escape() {
+        let words = |back: bool| {
+            vec![
+                sop1(S_MOV_B32, 27, int(5)),            // 0x00
+                vopc(V_CMP_EQ_U32, int(0), 0),          // 0x04
+                sop1(S_AND_SAVEEXEC_B64, 0, VCC),       // 0x08
+                sopp(S_CBRANCH_EXECZ, 0x0c, 0x20),      // 0x0c
+                sop1(S_MOV_B32, 60, 27),                // 0x10
+                sop1(S_MOV_B32, 27, int(7)),            // 0x14
+                vop1(V_MOV_B32, 1, 27),                 // 0x18
+                if back { sop1(S_MOV_B32, 27, 60) } else { 0xBF80_0000 }, // 0x1c
+                sop1(S_MOV_B64, EXEC, 0),               // 0x20
+                vop1(V_MOV_B32, 2, 27),                 // 0x24
+                S_ENDPGM,
+            ]
+        };
+        let listing = |back: &'static str| {
+            vec![
+                "s_mov_b32 s27, 5",
+                "v_cmp_eq_u32 vcc, 0, v0",
+                "s_and_saveexec_b64 s[0:1], vcc",
+                "s_cbranch_execz label_0020",
+                "s_mov_b32 s60, s27",
+                "s_mov_b32 s27, 7",
+                "v_mov_b32 v1, s27",
+                back,
+                "s_mov_b64 exec, s[0:1]",
+                "v_mov_b32 v2, s27",
+                "s_endpgm",
+            ]
+        };
+        let (p, st) = program(&words(true), &listing("s_mov_b32 s27, s60"));
+        assert_eq!(super::super::lower::scalar_escapes(&p, &st), Some(vec![]));
+        let (p, st) = program(&words(false), &listing("s_nop 0x0000"));
+        assert!(super::super::lower::scalar_escapes(&p, &st).is_some_and(|e| !e.is_empty()));
+    }
+
+    /// A first-lane read of a value made of scalars under a guard no wave-wide branch shows has
+    /// a lane: given what the scalars make where only the guard's lanes read the result, and
+    /// left to the exchange where a lane outside the guard reads it too (with no lane in EXEC
+    /// the console's read gives lane 0's old register).
+    #[test]
+    fn a_read_seen_only_under_its_guard_is_made() {
+        let words = |outside: bool| {
+            vec![
+                vop1(V_MOV_B32, 1, 2),                  // 0x00 v1 = s2
+                sop1(S_MOV_B64, 0, EXEC),               // 0x04
+                vopc(V_CMPX_EQ_U32, int(0), 0),         // 0x08
+                vop1(V_READFIRSTLANE_B32, 3, v(1)),     // 0x0c
+                vop1(V_MOV_B32, 4, 3),                  // 0x10
+                sop1(S_MOV_B64, EXEC, 0),               // 0x14
+                if outside { vop1(V_MOV_B32, 5, 3) } else { 0xBF80_0000 }, // 0x18
+                S_ENDPGM,
+            ]
+        };
+        let listing = |last: &'static str| {
+            vec![
+                "v_mov_b32 v1, s2",
+                "s_mov_b64 s[0:1], exec",
+                "v_cmpx_eq_u32 exec, 0, v0",
+                "v_readfirstlane_b32 s3, v1",
+                "v_mov_b32 v4, s3",
+                "s_mov_b64 exec, s[0:1]",
+                last,
+                "s_endpgm",
+            ]
+        };
+        let reads = |p: &Program, st: &Structured| {
+            let all = super::super::lower::all_lane_blocks(st).unwrap();
+            let made = find(p, st, &all);
+            made.reads.iter().map(|&(b, i)| p.blocks[b].insts[i].machine.offset).collect::<Vec<usize>>()
+        };
+        let (p, st) = program(&words(false), &listing("s_nop 0x0000"));
+        assert_eq!(reads(&p, &st), [0x0c]);
+        let (p, st) = program(&words(true), &listing("v_mov_b32 v5, s3"));
+        assert_eq!(reads(&p, &st), Vec::<usize>::new());
+    }
 }

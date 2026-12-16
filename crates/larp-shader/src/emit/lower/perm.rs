@@ -325,17 +325,21 @@ mod tests {
                 stage: HwStage::Cs,
                 dxil,
                 user_data: l.user_data,
+                global_sampler_regs: false,
                 static_samplers: Vec::new(),
                 samplers: l.samplers,
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                store_provenance: l.store_provenance,
                 root_indexed_views: res.root_indexed_views.clone(),
                 half_views: l.half_views,
                 half_accesses: l.half_accesses,
                 lds_meetings: l.lds_meetings,
                 constant_reads: l.constant_reads,
                 slot_views: l.slot_views,
+                flat_tables: l.flat_tables,
+                promo_cbvs: l.promo_cbvs,
             }
         }
 
@@ -608,7 +612,6 @@ mod tests {
                         ud[u.index as usize] = match (u.root, u.slot) {
                             (RootType::Constants, 0) => case[u.dword as usize],
                             (RootType::Table, _) => 0,
-                            (RootType::Other(crate::emit::USER_ZERO), 0) => 0,
                             other => return Err(format!("unexpected user data {other:?}")),
                         };
                     }
