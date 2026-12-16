@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 60] = [
+const RUNTIME_ONLY: [&str; 78] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -166,6 +166,31 @@ const RUNTIME_ONLY: [&str; 60] = [
     // weather state and its falling rain's intensity, nothing of a pipeline.
     "LARP_WEATHER_FIX",
     "LARP_RAIN_FIX",
+    // The guards and patches of the title's own code taken from
+    // larp-more-better v0.6.2 (`apps/larp` `vehfree`, `vehlock`, `poolfix`,
+    // `jobpool`, `hair`, `hooks::turn_limit`, `heap_events::view_guard`;
+    // `larp_hle` `recguard`, `crashguard`, `joinwake`): which of its
+    // programs the title draws with may change, no pipeline's description.
+    "LARP_VEH_FREELIST_GUARD",
+    "LARP_VEH_REALLOC_FREE",
+    "LARP_VEH_LOCK",
+    "LARP_RECORD_POOL",
+    "LARP_JOBPOOL_LOG",
+    "LARP_JOBPOOL_SCALE",
+    "LARP_RECSET_GUARD",
+    "LARP_VIEW_FINISH_GUARD",
+    "LARP_CHILD_GUARD",
+    "LARP_JOIN_WAKE",
+    "LARP_JOIN_WAKE_MS",
+    "LARP_JOINWAKE_5DF640",
+    "LARP_MAIN_PRIO",
+    "LARP_HAIR_TILE_SHADOWS",
+    "LARP_TURN_LIMIT",
+    // Where the card-side copies of small title buffers are placed and how
+    // many threads make one at a time (`crate::copyslab`).
+    "LARP_COPY_SLABS",
+    "LARP_COPY_SLABS_MB",
+    "LARP_ONE_MAKER",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
