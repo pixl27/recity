@@ -305,6 +305,7 @@ pub(crate) fn start() {
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(if hitch > 0 { 20 } else { 100 }));
                 COARSE.store(now_ms(), Relaxed);
+                crate::hitch::look();
                 if ticked.elapsed().as_millis() >= 100 {
                     ticked = std::time::Instant::now();
                     crate::host::tick();
@@ -396,6 +397,29 @@ fn name_of(thread: u32) -> String {
         CloseHandle(handle);
         name
     }
+}
+
+/// What our threads wait for now, in a line: each kind of wait, how many
+/// threads are in it, and the longest of them (`crate::hitch`).
+pub(crate) fn waits_now() -> String {
+    let now = now_ms();
+    let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
+    let mut kinds: std::collections::BTreeMap<u32, (u32, u64)> = std::collections::BTreeMap::new();
+    for s in &SLOT[..taken] {
+        let what = s.what.load(Relaxed);
+        if matches!(Doing::from(what), Doing::Nothing | Doing::Idle) {
+            continue;
+        }
+        let kind = kinds.entry(what).or_default();
+        kind.0 += 1;
+        kind.1 = kind.1.max(now.saturating_sub(s.since.load(Relaxed)));
+    }
+    if kinds.is_empty() {
+        return "no wait of ours noted".to_owned();
+    }
+    let said: Vec<String> =
+        kinds.iter().map(|(&what, (n, ms))| format!("{n} in {:?} up to {ms} ms", Doing::from(what))).collect();
+    said.join(", ")
 }
 
 /// Says what every thread with a slot is waiting for, and the locks'

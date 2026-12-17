@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 78] = [
+const RUNTIME_ONLY: [&str; 80] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -59,6 +59,8 @@ const RUNTIME_ONLY: [&str; 78] = [
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
+    "LARP_LATE_GEOMETRY",
+    "LARP_HITCH_LOG_MS",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
@@ -837,6 +839,8 @@ mod tests {
             ("LARP_SUBRENDER_WORKERS", "6"),
             ("LARP_HOST_RAM_FLOOR_MB", "0"),
             ("LARP_MENU_INPUT_HOLD", "1"),
+            ("LARP_LATE_GEOMETRY", "0"),
+            ("LARP_HITCH_LOG_MS", "0"),
             ("LARP_MIP_BIAS", "auto"),
             ("LARP_MIP_BIAS", "0"),
             ("LARP_DLSS_REACTIVE", "0"),

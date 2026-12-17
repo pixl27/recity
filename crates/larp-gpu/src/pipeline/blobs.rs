@@ -568,6 +568,26 @@ pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+thread_local! {
+    /// This thread's microseconds reading blobs and in the driver's creation
+    /// calls since [`take_stages`].
+    static STAGES: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
+}
+
+fn add_stage(which: usize, took: Duration) {
+    STAGES.with(|s| {
+        let mut stages = s.get();
+        stages[which] += took.as_micros() as u64;
+        s.set(stages);
+    });
+}
+
+/// This thread's time reading blobs and in the driver's creation calls, in
+/// ms, since the last call.
+pub(super) fn take_stages() -> [f64; 2] {
+    STAGES.with(std::cell::Cell::take).map(|us| us as f64 / 1e3)
+}
+
 /// Counts a creation towards the in-play split when this thread is in
 /// [`in_play`]: with its blob or compiled without one, and the time in the
 /// driver's creation call.
@@ -747,7 +767,9 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    let on_disk = store.map_or(Found::Absent, |store| read(store, name));
+    add_stage(0, began.elapsed());
+    let (found, replace) = match on_disk {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -757,6 +779,7 @@ fn pipeline_in<T>(
             match made {
                 Ok(pso) => {
                     let driver = created.elapsed();
+                    add_stage(1, driver);
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
                     crate::drivercache::pipeline_made();
@@ -805,6 +828,7 @@ fn pipeline_in<T>(
         create(None)?
     };
     let driver = created.elapsed();
+    add_stage(1, driver);
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     crate::drivercache::pipeline_made();

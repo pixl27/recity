@@ -77,6 +77,9 @@ pub(crate) struct Pending {
     /// `wait_for` / inline `claim()` while a worker is building the PSO, while
     /// preserving strictly-later-frame full-wait protection (#335).
     dropped_frame: AtomicU64,
+    /// When a draw or dispatch first asked for it (`crate::host::now_ms`; 0:
+    /// none has, or it was made by then), for [`say_made_for_draw`].
+    asked_ms: AtomicU64,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -113,6 +116,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            asked_ms: AtomicU64::new(0),
             base: None,
         }
     }
@@ -134,6 +138,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_frame: AtomicU64::new(NO_DROPPED_FRAME),
+            asked_ms: AtomicU64::new(0),
             base: Some(base.clone()),
         }
     }
@@ -390,6 +395,15 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
+    }
+
+    /// Whether a draw with it may be left out of the frames until it is made
+    /// ([`late_budget`]).
+    fn may_be_late(&self) -> bool {
+        let base = || self.base.as_deref().and_then(|b| b.graphics.as_deref());
+        self.graphics.as_deref().or_else(base).is_some_and(GraphicsState::main_view_geometry)
+            && !self.lasting()
+            && !self.shaders.iter().any(|s| s.cull)
     }
 
     /// Its shaders with the title's names for them, from their containers
@@ -1140,10 +1154,22 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     {
         return made.as_ref();
     }
+    let late = if p.made.get().is_none() { late_budget(p) } else { None };
+    if late.is_some()
+        && p.dropped_frame.load(Ordering::Acquire) != NO_DROPPED_FRAME
+        && p.queue_state.load(Ordering::Relaxed) >= REQUESTED
+    {
+        // Left out of an earlier frame and still in the workers' hands: its
+        // draws go on without it, with no lock taken.
+        return p.made.get()?.as_ref();
+    }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
+        if p.made.get().is_none() {
+            p.asked_ms.store(crate::host::now_ms().max(1), Ordering::Relaxed);
+        }
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -1159,6 +1185,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The title's culling chain: never dropped, whatever the wait
             // budget or the quad variant rules below say ([`crate::cullfirst`]).
             wait_for(p, frame);
+            return p.made.get()?.as_ref();
+        }
+        if let Some(budget) = late
+            && p.made.get().is_none()
+        {
+            if p.dropped_frame.load(Ordering::Acquire) == NO_DROPPED_FRAME {
+                wait_budgeted(p, frame, budget);
+                if p.made.get().is_none() {
+                    record_budget_miss(&p.dropped_frame, frame);
+                }
+            }
             return p.made.get()?.as_ref();
         }
         // When worker spawning failed (`!workers()`), `start` already built `p`
@@ -1203,6 +1240,122 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     p.made.get()?.as_ref()
+}
+
+/// What a frame may wait in all for pipelines of the world's geometry that
+/// no worker has made yet, when their draws may be left out of it
+/// (`LARP_LATE_GEOMETRY`, [`late_budget`]): the short loads are still seen in
+/// their first frame.
+const LATE_BUDGET: Duration = Duration::from_millis(8);
+
+/// The time from the render phases' build (the world's load, or the end of
+/// the startup build where they are not hooked) before a draw may be left
+/// out: what the world sets up in its first frames is waited for.
+const LATE_AFTER_MS: u64 = 10_000;
+
+/// The budget of a draw whose pipeline `p` is not made and that may be left
+/// out of the frame, `None` where it is waited for: geometry of the main
+/// views ([`GraphicsState::main_view_geometry`]) in play.
+///
+/// The world's pipelines are some 80,000, of which those drawn in earlier
+/// runs are kept ready; another drawn for the first time is loaded by a
+/// worker, the driver taking a few ms mostly but up to seconds, and every
+/// title thread stood for it: freezes of 0.3 to 1.5 s in play, 19 s once.
+/// Its object now shows that much later and the others go on (the rule is
+/// vodka's `is_async_geometry`, v0.2.1, narrowed to the main views and
+/// after the world's first seconds). Once a draw was left out its later
+/// frames do not wait either: the worker that has it runs at normal priority
+/// ([`boost_on_pop`]). Work whose loss lasts ([`Pending::lasting`]), the
+/// culling chain, shadows and everything else are waited for as before.
+fn late_budget(p: &Pending) -> Option<Duration> {
+    let budget = late_geometry()?;
+    (late_open(
+        startup_active(),
+        PHASES_DONE_MS.load(Ordering::Relaxed),
+        HOLD_ENDED_MS.load(Ordering::Relaxed),
+        crate::host::now_ms(),
+    ) && p.may_be_late())
+    .then_some(budget)
+}
+
+/// Whether the world has run for [`LATE_AFTER_MS`]: since its render phases
+/// were built (`phases`) or, where nothing says so (0), since the startup
+/// build ended (`hold`).
+fn late_open(startup: bool, phases: u64, hold: u64, now: u64) -> bool {
+    let began = if phases != 0 { phases } else { hold };
+    !startup && began != 0 && now.saturating_sub(began) >= LATE_AFTER_MS
+}
+
+/// `LARP_LATE_GEOMETRY`: a frame's budget in ms ([`LATE_BUDGET`] when unset
+/// or not a number); `0` or `off`: every draw waits for its pipeline.
+fn parse_late_geometry(value: Option<&str>) -> Option<Duration> {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => None,
+        Some(v) => Some(v.parse().map_or(LATE_BUDGET, Duration::from_millis)),
+        None => Some(LATE_BUDGET),
+    }
+}
+
+fn late_geometry() -> Option<Duration> {
+    static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = parse_late_geometry(std::env::var("LARP_LATE_GEOMETRY").ok().as_deref());
+        tracing::info!(
+            budget_ms = budget.map(|b| b.as_millis() as u64),
+            "pipelines: world geometry first drawn in play may show late rather than hold the frame \
+             (LARP_LATE_GEOMETRY, 0: waits)"
+        );
+        budget
+    })
+}
+
+/// When the render phases were last built ([`wait_until_all_made`]), by
+/// `crate::host::now_ms`; 0: not yet.
+static PHASES_DONE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Pipelines made after a draw with them was left out, since the start.
+static LATE: AtomicU64 = AtomicU64::new(0);
+
+/// A worker made `p`, from `began_ms` on (`crate::host::now_ms`), `stages`
+/// of it reading its blob and in the driver: says where the time went when a
+/// draw asked for it in play and stood for it or was left out.
+fn say_made_for_draw(p: &Pending, began_ms: u64, stages: [f64; 2]) {
+    const SAID_MOST: u64 = 400;
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let asked = p.asked_ms.load(Ordering::Relaxed);
+    if asked == 0 || startup_active() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    let late = p.dropped_frame.load(Ordering::Relaxed) != NO_DROPPED_FRAME;
+    if late {
+        LATE.fetch_add(1, Ordering::Relaxed);
+    }
+    let whole = now.saturating_sub(asked);
+    if !late && whole < 100 {
+        return;
+    }
+    let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+    if nth > SAID_MOST && !nth.is_power_of_two() {
+        return;
+    }
+    tracing::info!(
+        nth,
+        late,
+        pipelines_late = LATE.load(Ordering::Relaxed),
+        whole_ms = whole,
+        // Negative where the worker had it before a draw asked.
+        queued_ms = began_ms as i64 - asked as i64,
+        made_ms = now.saturating_sub(began_ms),
+        blob_read_ms = format_args!("{:.1}", stages[0]),
+        driver_ms = format_args!("{:.1}", stages[1]),
+        frames = crate::frame::current().saturating_sub(p.asked.load(Ordering::Relaxed)),
+        waiting = waiting(),
+        compute = p.computes(),
+        shaders = ?p.shaders,
+        pso = %p.key(),
+        "pipeline: made by a worker for a draw that asked in play"
+    );
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1430,6 +1583,14 @@ static SHORT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// waits for one draw add up; the scopes do not nest.
 static BLOCKED_US: AtomicU64 = AtomicU64::new(0);
 
+/// Waits counted in [`BLOCKED_US`].
+static BLOCKED_N: AtomicU64 = AtomicU64::new(0);
+
+/// [`BLOCKED_US`] and [`BLOCKED_N`].
+pub(super) fn blocked() -> (u64, u64) {
+    (BLOCKED_US.load(Ordering::Relaxed), BLOCKED_N.load(Ordering::Relaxed))
+}
+
 /// [`BLOCKED_US`] in ms, for the log.
 fn blocked_ms() -> f64 {
     BLOCKED_US.load(Ordering::Relaxed) as f64 / 1e3
@@ -1498,12 +1659,13 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+    BLOCKED_N.fetch_add(1, Ordering::Relaxed);
     if long_in_play(waited, startup_active()) {
-        // Said for the first 16 and then at each power of two: which pipeline
+        // Said for the first 256 and then at each power of two: which pipeline
         // a frame of the world stood for, and whether this thread made it.
         static SAID: AtomicU64 = AtomicU64::new(0);
         let nth = SAID.fetch_add(1, Ordering::Relaxed) + 1;
-        if nth <= 16 || nth.is_power_of_two() {
+        if nth <= 256 || nth.is_power_of_two() {
             let (from_blob, compiled) = super::blobs::in_play_counts();
             tracing::info!(
                 ms = waited.as_millis() as u64,
@@ -2229,6 +2391,7 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
+    PHASES_DONE_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -2456,6 +2619,7 @@ fn run_with_frame_budget(
     f(left);
     let whole = started.elapsed();
     BLOCKED_US.fetch_add(whole.as_micros() as u64, Ordering::Relaxed);
+    BLOCKED_N.fetch_add(1, Ordering::Relaxed);
     let waited = whole.min(left);
     {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3024,7 +3188,10 @@ fn spawn_worker(i: usize, steady: usize) -> std::io::Result<()> {
                 set_own_thread_priority(normal);
             });
             let began = Instant::now();
+            let began_ms = crate::host::now_ms();
+            let _ = super::blobs::take_stages();
             let leave = worker_made(i, &p, Pending::make);
+            say_made_for_draw(&p, began_ms, super::blobs::take_stages());
             // Raised by a waiter: only the worker sets itself
             // back, at its next pipeline ([`after_made`]).
             raised = after_made(lock, mark, raised);
@@ -3501,6 +3668,24 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_geometry_is_on_unless_told() {
+        assert_eq!(parse_late_geometry(None), Some(LATE_BUDGET));
+        assert_eq!(parse_late_geometry(Some(" 0 ")), None);
+        assert_eq!(parse_late_geometry(Some("off")), None);
+        assert_eq!(parse_late_geometry(Some("20")), Some(Duration::from_millis(20)));
+        assert_eq!(parse_late_geometry(Some("soon")), Some(LATE_BUDGET));
+    }
+
+    #[test]
+    fn draws_are_left_out_only_once_the_world_has_run() {
+        assert!(!late_open(true, 1, 1, 1_000_000), "startup build");
+        assert!(!late_open(false, 0, 0, 1_000_000), "no world yet");
+        assert!(!late_open(false, 50_000, 1_000, 59_999), "its first seconds");
+        assert!(late_open(false, 50_000, 1_000, 60_000));
+        assert!(late_open(false, 0, 1_000, 11_000), "phases not hooked");
+    }
 
     #[test]
     fn a_paused_guard_is_sampled_with_every_retention_setting_off() {

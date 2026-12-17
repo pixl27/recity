@@ -29,6 +29,7 @@ mod cullfirst;
 mod pix;
 mod made;
 mod heaps;
+mod hitch;
 mod sparse;
 pub mod cardmem;
 mod hostmem;

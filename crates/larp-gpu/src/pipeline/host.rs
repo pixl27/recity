@@ -171,6 +171,34 @@ impl GraphicsState {
         self.depth.DepthEnable.as_bool() && self.depth_format.0 == 20 && self.topology.0 == 3 && self.samples.Count == 1
     }
 
+    /// Whether it draws the world's geometry into the title's main views:
+    /// tested against a depth buffer of their format (`D32_FLOAT_S8X24`)
+    /// and written to colour targets. What such a draw misses in one frame
+    /// the next one draws. Other depth formats (the reflections' and the
+    /// pictures made once, D16 and D24) are left out, as are passes without
+    /// a colour target (shadows, which a cached map can keep).
+    ///
+    /// Of a list of 89,020 creations it takes 16,209; all 37 waits of 0.25 to
+    /// 19 s logged in five sessions of play were for one of them, and none
+    /// of the pipelines whose loss lasts (`crate::draw::BAKE_PIXEL_SHADERS`)
+    /// is one.
+    pub(crate) fn main_view_geometry(&self) -> bool {
+        self.depth.DepthEnable.as_bool()
+            && self.depth_format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+            && self.targets.NumRenderTargets > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn late_state(&self) -> String {
+        let blend = (0..self.targets.NumRenderTargets as usize).any(|i| self.blend.RenderTarget[i].BlendEnable.as_bool());
+        format!(
+            "depth={} write={} func={} dsv={} rts={} blend={} stencil={} topo={} fmts={:?}",
+            self.depth.DepthEnable.as_bool(), self.depth.DepthWriteMask.0, self.depth.DepthFunc.0, self.depth_format.0,
+            self.targets.NumRenderTargets, blend, self.depth.StencilEnable.as_bool(), self.topology.0,
+            &self.targets.RTFormats[..self.targets.NumRenderTargets as usize].iter().map(|f| f.0).collect::<Vec<_>>()
+        )
+    }
+
     /// Takes in one subobject of a stream: its type, then its data at +4
     /// (+8 for those holding pointers). Whether it took anything from it.
     ///

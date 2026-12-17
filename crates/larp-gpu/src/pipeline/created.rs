@@ -1156,6 +1156,21 @@ mod retry_tests;
 mod tests {
     use super::*;
 
+    /// Writes one line a listed pipeline to `LARP_DUMP_STATES` from the list
+    /// in `LARP_DUMP_LIST`: its key, shaders and the state the late-geometry
+    /// rule looks at (`GraphicsState::depth_tested_geometry`).
+    #[test]
+    #[ignore = "reads a pipeline list: LARP_DUMP_LIST=<created-pipelines.bin> LARP_DUMP_STATES=<out.tsv>"]
+    fn dump_listed_states() {
+        let bytes = std::fs::read(std::env::var("LARP_DUMP_LIST").unwrap()).unwrap();
+        let mut out = std::io::BufWriter::new(std::fs::File::create(std::env::var("LARP_DUMP_STATES").unwrap()).unwrap());
+        visit_listed(&bytes, |l| {
+            let shaders: Vec<String> = l.shaders().iter().map(|(s, h)| format!("{s}:{h:016x}")).collect();
+            let state = l.graphics().map(|g| g.late_state());
+            writeln!(out, "{}\t{}\t{}", l.key(), shaders.join(","), state.unwrap_or_default()).unwrap();
+        });
+    }
+
     #[test]
     fn visiting_recipes_stops_at_the_start_of_a_bad_record() {
         let recipe = [0, 0];
