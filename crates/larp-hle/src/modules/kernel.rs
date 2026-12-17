@@ -264,6 +264,7 @@ pub fn save_pipelines_on_console_close() {
             // a few seconds in all.
             super::xgamesave::drain_on_console_event();
             larp_gpu::pipeline::save_pipeline_cache();
+            larp_core::logging::flush();
         }
         // Not handled: the next handler (Windows' default) ends the process.
         0
@@ -360,6 +361,7 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         super::gameinput::shutdown();
         super::xgamesave::drain_before_exit("TerminateProcess");
+        larp_core::logging::shutdown();
     }
     host::terminate_process(process, code)
 }

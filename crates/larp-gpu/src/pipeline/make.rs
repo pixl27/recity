@@ -2389,6 +2389,7 @@ pub fn wait_until_all_made() {
     while WAITING.load(Ordering::Relaxed) > 0 {
         std::thread::sleep(Duration::from_millis(50));
     }
+    crate::drivercache::wait_until_mapped(Duration::from_secs(40));
     AT_PHASES.store(false, Ordering::Relaxed);
     PHASES_DONE.store(true, Ordering::Relaxed);
     PHASES_DONE_MS.store(crate::host::now_ms().max(1), Ordering::Relaxed);
@@ -3639,6 +3640,7 @@ fn preload_done(made: u64) {
     }
     let not_written = super::blobs::queued_writes();
     tracing::info!(made, blobs_not_written = not_written, "pipelines: preload done, leaving");
+    larp_core::logging::flush();
     std::process::exit(0);
 }
 

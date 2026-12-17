@@ -557,6 +557,7 @@ pub(super) fn restart() -> bool {
         Ok(_) => {
             println!("settings       menu: restarting");
             crate::modules::gameinput::shutdown();
+            larp_core::logging::flush();
             std::process::exit(0);
         }
         Err(e) => {

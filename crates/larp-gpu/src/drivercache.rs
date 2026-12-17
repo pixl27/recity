@@ -34,6 +34,23 @@
 //! measure: some 80 s and 35 % kernel time a look, under 50 ms this way).
 //! `LARP_DRIVER_CACHE_SCAN=0`: the walk region by region ([`find_walk`]) at
 //! normal priority, as before.
+//!
+//! The driver keeps two files a program's name. It maps the first with the
+//! device and the second only at the first pipeline it looks up there, and
+//! reads all it holds of each then: with files grown to 8 and 16 GB that
+//! second one is a freeze of 18 to 20 s, in play when the start-up's
+//! pipelines asked for none of it. So:
+//! - the start-up makes one pipeline no cache can hold ([`probe`]), on a
+//!   thread of its own, and the world's load waits for it
+//!   ([`wait_until_mapped`]; `LARP_DRIVER_CACHE_PROBE=0` for neither);
+//! - `LARP_DRIVER_CACHE_MAX_MB` (0, off, by default): before the device is
+//!   made, the program's own two files are deleted once they hold more than
+//!   this together ([`keep_small`]). The driver makes them again; what it
+//!   kept of our pipelines is in our own blobs, all but the part it adds at
+//!   each one's first load, so the next start-up is slower once.
+//!
+//! (`ID3D12Device9::ShaderCacheControl`, which should turn the driver's
+//! cache off for a device, returns success on 616.92 and changes nothing.)
 
 use std::time::{Duration, Instant};
 
@@ -60,10 +77,173 @@ fn is_driver_cache(path: &str) -> bool {
     path.to_ascii_lowercase().contains("\\nvidia\\dxcache\\")
 }
 
+/// Whether the start-up's [`probe`] is under way, and who waits for its end.
+static PROBING: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// The start-up's [`probe`], on a thread of its own: NVIDIA's cards alone
+/// have these files.
+fn probe_at_startup() {
+    if !crate::enabled_by_default("LARP_DRIVER_CACHE_PROBE") {
+        return;
+    }
+    let Some(host) = crate::host::host_if_initialized().filter(|h| h.is_discrete_nvidia()) else {
+        return;
+    };
+    let set = |on: bool| {
+        *PROBING.0.lock().unwrap_or_else(|e| e.into_inner()) = on;
+        PROBING.1.notify_all();
+    };
+    set(true);
+    let spawned = std::thread::Builder::new()
+        .name("larp driver cache probe".into())
+        .spawn(move || {
+            match probe(&host.device) {
+                Ok(took) => tracing::info!(
+                    ms = took.as_millis() as u64,
+                    "driver shader cache: the driver opened it at the start (LARP_DRIVER_CACHE_PROBE=0 leaves that to \
+                     the first pipeline that needs it)"
+                ),
+                Err(e) => tracing::warn!(error = %e, "driver shader cache: the start-up's pipeline was not made"),
+            }
+            set(false);
+            remember(&find());
+        });
+    if spawned.is_err() {
+        set(false);
+    }
+}
+
+/// Waits for the end of the start-up's [`probe`], `limit` at most: while it
+/// runs the driver holds every other pipeline's creation, so the world would
+/// freeze at its first one.
+pub(crate) fn wait_until_mapped(limit: Duration) {
+    let began = Instant::now();
+    let probing = PROBING.0.lock().unwrap_or_else(|e| e.into_inner());
+    if !*probing {
+        return;
+    }
+    let (_guard, out) = PROBING
+        .1
+        .wait_timeout_while(probing, limit, |p| *p)
+        .unwrap_or_else(|e| e.into_inner());
+    tracing::info!(
+        ms = began.elapsed().as_millis() as u64,
+        timed_out = out.timed_out(),
+        "driver shader cache: the world's load waited for the driver to open it"
+    );
+}
+
+/// The driver's folder of these files.
+fn driver_folder() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
+    Some(std::path::PathBuf::from(local).join("NVIDIA").join("DXCache"))
+}
+
+/// Where the names of this program's files are kept between runs.
+fn names_file() -> Option<std::path::PathBuf> {
+    larp_core::config::env_path("LARP_CACHE_DIR").map(|dir| dir.join("driver-cache-files.txt"))
+}
+
+/// This program's name as the driver knows it.
+fn program() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.file_name()?.to_string_lossy().to_ascii_lowercase())
+}
+
+/// Whether `name` is one of the driver's file names (16 hexadecimal digits
+/// and `.nvph`): nothing else is ever deleted.
+fn is_driver_file(name: &str) -> bool {
+    name.strip_suffix(".nvph")
+        .is_some_and(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// The file names `text` keeps for `program` (a line each: the program, a
+/// tab, the name).
+fn names_of<'a>(text: &'a str, program: &str) -> Vec<&'a str> {
+    text.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(p, name)| *p == program && is_driver_file(name))
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// Keeps the names of the driver's files this process has mapped, for the
+/// next start's [`keep_small`].
+fn remember(views: &[(usize, usize)]) {
+    let (Some(file), Some(program)) = (names_file(), program()) else {
+        return;
+    };
+    let mut text = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut added = false;
+    for path in views.iter().filter_map(|v| mapped_path(v.0)) {
+        let name = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
+        if is_driver_file(&name) && !names_of(&text, &program).contains(&name.as_str()) {
+            text.push_str(&format!("{program}\t{name}\n"));
+            added = true;
+        }
+    }
+    if added && let Err(e) = std::fs::write(&file, text) {
+        tracing::warn!(error = %e, file = %file.display(), "driver shader cache: its files' names were not kept");
+    }
+}
+
+/// Deletes this program's own files of the driver once they hold more than
+/// `LARP_DRIVER_CACHE_MAX_MB` together: called before the device is made,
+/// while nothing of them is mapped.
+pub(crate) fn keep_small() {
+    let max_mb = std::env::var("LARP_DRIVER_CACHE_MAX_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let (Some(folder), Some(file), Some(program)) = (driver_folder(), names_file(), program()) else {
+        return;
+    };
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    keep_small_in(&folder, &names_of(&text, &program), max_mb);
+}
+
+/// [`keep_small`] of `names` in `folder`; the megabytes deleted.
+fn keep_small_in(folder: &std::path::Path, names: &[&str], max_mb: u64) -> u64 {
+    let files: Vec<_> = names
+        .iter()
+        .map(|n| folder.join(n))
+        .filter_map(|f| std::fs::metadata(&f).ok().filter(|m| m.is_file()).map(|m| (f, m.len() >> 20)))
+        .collect();
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    if max_mb == 0 || total <= max_mb {
+        if total > 0 {
+            tracing::info!(
+                mb = total,
+                max_mb,
+                "driver shader cache: this program's files on disk (over LARP_DRIVER_CACHE_MAX_MB they are deleted at \
+                 the start, 0 for never)"
+            );
+        }
+        return 0;
+    }
+    let mut gone = 0;
+    for (file, mb) in &files {
+        match std::fs::remove_file(file) {
+            Ok(()) => gone += mb,
+            Err(e) => tracing::warn!(error = %e, file = %file.display(), "driver shader cache: not deleted, in use?"),
+        }
+    }
+    tracing::info!(
+        mb = total,
+        max_mb,
+        deleted_mb = gone,
+        "driver shader cache: this program's files had grown over LARP_DRIVER_CACHE_MAX_MB and were deleted, the driver \
+         makes them again (this start is slower once)"
+    );
+    gone
+}
+
 /// Starts the thread once (the frame line's second calls this).
 pub(crate) fn second() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     STARTED.call_once(|| {
+        probe_at_startup();
         let every = every();
         if every == 0 {
             tracing::info!(
@@ -100,6 +280,8 @@ fn run(every: u64, fast: bool) {
     let mut taken: Vec<(usize, usize)> = Vec::new();
     for look in 1..=LOOKS {
         std::thread::sleep(Duration::from_secs(every));
+        // Not while the driver reads them in.
+        wait_until_mapped(Duration::from_secs(60));
         let began = Instant::now();
         let found = if fast { find() } else { find_walk() };
         let look_ms = began.elapsed().as_millis() as u64;
@@ -118,6 +300,7 @@ fn run(every: u64, fast: bool) {
         }
         let after = working_set();
         done.extend(views.iter().map(|v| v.0));
+        remember(&views);
         taken.extend(views.iter().copied());
         let mb = |b: u64| b >> 20;
         tracing::info!(
@@ -130,6 +313,41 @@ fn run(every: u64, fast: bool) {
         );
     }
     after_bursts(&taken);
+}
+
+/// Makes a compute pipeline no cache can hold: its one literal changes with
+/// every call and is written out, so it outlives the optimizer (vodka
+/// v0.7.7's startup probe). The driver maps the second of its cache files
+/// only at the first pipeline it looks up there. Returns the time it took.
+pub(crate) fn probe(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+) -> windows::core::Result<Duration> {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_COMPUTE_PIPELINE_STATE_DESC, D3D12_ROOT_PARAMETER_TYPE_UAV, D3D12_SHADER_BYTECODE,
+        ID3D12PipelineState,
+    };
+    let literal = std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_micros() as u32;
+    let source = format!(
+        "RWByteAddressBuffer u : register(u0); [numthreads(1,1,1)] void main() {{ u.Store(0, {literal}u); }}"
+    );
+    let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))?;
+    let params = [crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)];
+    let root = crate::host::root_signature_from_params(device, &params)?;
+    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: ManuallyDrop::new(Some(root)),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: code.as_ptr().cast(),
+            BytecodeLength: code.len(),
+        },
+        ..Default::default()
+    };
+    let began = Instant::now();
+    // SAFETY: the signature and the shader's bytes live through the call.
+    let made = unsafe { device.CreateComputePipelineState::<ID3D12PipelineState>(&desc) };
+    let took = began.elapsed();
+    drop(ManuallyDrop::into_inner(desc.pRootSignature));
+    made.map(|_| took)
 }
 
 /// Whether pipelines were made since the last pass ([`pipeline_made`]).
@@ -432,6 +650,66 @@ fn working_set() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_programs_own_files_are_deleted_and_only_over_the_limit() {
+        let text = "larp.exe\t0002a9db99a368bd.nvph\nother.exe\t0002a9db00000000.nvph\nlarp.exe\t..\\x.nvph\n\
+                    larp.exe\t33cba9db99a368bd.nvph\nlarp.exe\tnotes.txt\n";
+        let names = names_of(text, "larp.exe");
+        assert_eq!(names, ["0002a9db99a368bd.nvph", "33cba9db99a368bd.nvph"]);
+        let dir = std::env::temp_dir().join(format!("larp-drivercache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, mb) in [("0002a9db99a368bd.nvph", 2u64), ("33cba9db99a368bd.nvph", 1), ("0002a9db00000000.nvph", 9)] {
+            std::fs::File::create(dir.join(name)).unwrap().set_len(mb << 20).unwrap();
+        }
+        assert_eq!(keep_small_in(&dir, &names, 0), 0);
+        assert_eq!(keep_small_in(&dir, &names, 3), 0);
+        assert!(dir.join(names[0]).exists());
+        assert_eq!(keep_small_in(&dir, &names, 2), 3);
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["0002a9db00000000.nvph"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nothing_waits_once_the_probe_has_ended() {
+        let began = Instant::now();
+        wait_until_mapped(Duration::from_secs(5));
+        assert!(began.elapsed() < Duration::from_secs(1));
+    }
+
+    /// What the driver maps of its cache, and when: after the device, after
+    /// one pipeline it has never seen, after another. Run by hand from a copy
+    /// of the test program named as the program whose cache is asked about
+    /// (the driver keeps one pair of files a program's name). 17/12, files
+    /// of 8 and 16 GB: the device 8.6 s, the first pipeline 18 s, the working
+    /// set 11 GB; the same program under a new name: 0.2 s, 5 ms, 60 MB.
+    #[test]
+    #[ignore = "needs a card and looks at the driver's own files"]
+    fn when_the_driver_maps_its_cache() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+        let say = |what: &str, began: Instant| {
+            let ms = began.elapsed().as_millis();
+            let views: Vec<_> = find()
+                .iter()
+                .map(|v| (v.1 >> 20, mapped_path(v.0).unwrap_or_default()))
+                .map(|(mb, p)| format!("{mb} MB {}", p.rsplit('\\').next().unwrap_or("")))
+                .collect();
+            println!("{what}: {ms} ms, working set {} MB, views {views:?}", working_set() >> 20);
+        };
+        let began = Instant::now();
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: an out pointer of ours.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        say("device", began);
+        for n in 1..=3 {
+            let began = Instant::now();
+            let took = probe(&device);
+            say(&format!("pipeline {n} ({took:?})"), began);
+        }
+    }
 
     #[test]
     fn a_view_is_taken_out_once() {

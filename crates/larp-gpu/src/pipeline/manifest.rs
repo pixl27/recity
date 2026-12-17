@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 80] = [
+const RUNTIME_ONLY: [&str; 83] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -65,6 +65,7 @@ const RUNTIME_ONLY: [&str; 80] = [
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
+    "LARP_SYNC_LOG",
     "LARP_CARD_TIMES",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
@@ -128,9 +129,11 @@ const RUNTIME_ONLY: [&str; 80] = [
     "LARP_ANISO",
     // Where released heaps are dropped (`crate::heaps`) and the driver
     // cache's passes after bursts (`crate::drivercache`): no pipeline's
-    // description.
+    // description. Nor are its start-up pipeline and its files' limit.
     "LARP_HEAP_REAPER",
     "LARP_DRIVER_CACHE_LATER",
+    "LARP_DRIVER_CACHE_PROBE",
+    "LARP_DRIVER_CACHE_MAX_MB",
     // The card's time of programs asked for by hash (`crate::cardzones`).
     "LARP_CARD_TIMES_FIND",
     // Frame Warp (`crate::framewarp`, vodka v0.7.0 has it): a warp of the
@@ -957,6 +960,9 @@ mod tests {
             "LARP_ANISO",
             "LARP_HEAP_REAPER",
             "LARP_DRIVER_CACHE_LATER",
+            "LARP_DRIVER_CACHE_PROBE",
+            "LARP_SYNC_LOG",
+            "LARP_DRIVER_CACHE_MAX_MB",
             "LARP_CARD_TIMES_FIND",
             "LARP_WEATHER_FIX",
             "LARP_RAIN_FIX",

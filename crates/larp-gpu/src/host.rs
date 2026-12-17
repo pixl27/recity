@@ -3409,6 +3409,7 @@ fn require_shader_caps(device: &ID3D12Device) {
             if cfg!(test) {
                 panic!("host device missing required shader capabilities");
             }
+            larp_core::logging::flush();
             std::process::exit(EXIT_UNSUPPORTED_GPU);
         }
     }
@@ -3624,6 +3625,7 @@ fn require_ray_queries(device: &ID3D12Device) {
             if cfg!(test) {
                 panic!("host device below DXR tier 1.0");
             }
+            larp_core::logging::flush();
             std::process::exit(EXIT_UNSUPPORTED_GPU);
         }
     }
@@ -3879,6 +3881,8 @@ fn create() -> windows::core::Result<Host> {
         if pix || (native && GetModuleHandleW(w!("WinPixTimingCapturer.dll")).is_ok()) {
             crate::pix::mark_attached();
         }
+        // While nothing of the driver's cache is mapped.
+        crate::drivercache::keep_small();
         let device = create_host_device()?;
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);

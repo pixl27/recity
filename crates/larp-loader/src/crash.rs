@@ -39,6 +39,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
     if LOG.set(file).is_ok() {
         let print = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            larp_core::logging::flush();
             print(info);
             append_to_log(&format!(
                 "larp: panic on thread {:?}: {info}\n{}",
@@ -52,6 +53,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// Appends a failure that is not an exception (the host GPU's) to the crash
 /// log, with the title's last debug output, and prints it.
 pub fn log_crash(text: &str) {
+    larp_core::logging::flush();
     let text = format!("{text}
 {}", title_output());
     eprint!("{text}");
@@ -583,6 +585,10 @@ fn access_violation_detail(
 /// # Safety
 /// See [`report_unhandled`].
 unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+    if to_file {
+        // The lines before the fault first, with no lock and no allocation.
+        larp_core::logging::wait_drained_lockfree(150);
+    }
     if info.is_null() {
         let text = format!("larp: {what}: null exception pointers\n");
         eprint!("{text}");

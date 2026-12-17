@@ -240,6 +240,13 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
+    struct FlushLog;
+    impl Drop for FlushLog {
+        fn drop(&mut self) {
+            larp_core::logging::flush();
+        }
+    }
+    let _flush = FlushLog;
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
