@@ -1,0 +1,28 @@
+// ReCity's icon and version for ReCityGame.exe (build.rs compiles this with rc.exe and links it).
+// Resource 1 is also set on the game's window (crates/larp-gpu/src/host.rs, set_icon).
+1 ICON "..\\..\\..\\packaging\\recity.ico"
+
+1 VERSIONINFO
+FILEVERSION 2026,12,18,2
+PRODUCTVERSION 2026,12,18,2
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "CompanyName", "ReCity"
+      VALUE "FileDescription", "ReCity"
+      VALUE "FileVersion", "2026.12.18.2"
+      VALUE "InternalName", "ReCityGame"
+      VALUE "OriginalFilename", "ReCityGame.exe"
+      VALUE "ProductName", "ReCity"
+      VALUE "ProductVersion", "2026.12.18.2"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

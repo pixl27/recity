@@ -17373,14 +17373,14 @@ impl Meter {
             // A swap chain made again for the same window (frame generation
             // turned on or off) reads the caption with an earlier meter's
             // figures on it: they are not kept.
-            let ours: Vec<u16> = " | LarpCity ".encode_utf16().collect();
+            let ours: Vec<u16> = " | ReCity ".encode_utf16().collect();
             if let Some(at) = buffer.windows(ours.len()).position(|w| w == ours.as_slice()) {
                 buffer.truncate(at);
             }
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | LarpCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
+        let text = format!(" | ReCity {} {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame", build_name());
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -17393,11 +17393,17 @@ impl Meter {
             let _ = std::thread::Builder::new()
                 .name("larp-caption".into())
                 .spawn(|| {
+                    // The window that last got the program's icon.
+                    let mut iconed = 0usize;
                     loop {
                         let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
                         match next {
                             // SAFETY: a window handle and a NUL-terminated text.
                             Some((hwnd, text)) => unsafe {
+                                if iconed != hwnd {
+                                    set_icon(HWND(hwnd as *mut _));
+                                    iconed = hwnd;
+                                }
                                 let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
                             },
                             None => std::thread::sleep(std::time::Duration::from_millis(100)),
@@ -17405,6 +17411,37 @@ impl Meter {
                     }
                 });
         });
+    }
+}
+
+/// The program's own icon (resource 1, `apps/larp/res/recity.rc`) on the title's window, which
+/// the title registers without one: the taskbar and Alt+Tab show it. Nothing when the program
+/// carries no icon.
+///
+/// # Safety
+/// `hwnd` is a window handle; the call waits for the window's thread, like `SetWindowTextW`.
+unsafe fn set_icon(hwnd: HWND) {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON,
+        SM_CYICON, SM_CYSMICON, SendMessageW, WM_SETICON,
+    };
+    // SAFETY: the program's own module, a resource id and sizes; the handles stay for the process.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(None) else { return };
+        for (kind, cx, cy) in [(ICON_BIG, SM_CXICON, SM_CYICON), (ICON_SMALL, SM_CXSMICON, SM_CYSMICON)] {
+            let icon = LoadImageW(
+                Some(module.into()),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                GetSystemMetrics(cx),
+                GetSystemMetrics(cy),
+                LR_DEFAULTCOLOR,
+            );
+            if let Ok(icon) = icon {
+                SendMessageW(hwnd, WM_SETICON, Some(WPARAM(kind as usize)), Some(LPARAM(icon.0 as isize)));
+            }
+        }
     }
 }
 

@@ -86,6 +86,41 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
     replacements();
+    icon();
+}
+
+/// ReCity's icon and version (`res/recity.rc`), compiled with the Windows SDK's rc.exe and linked
+/// into the program. Without the SDK the program is built without them, with a warning.
+fn icon() {
+    println!("cargo:rerun-if-changed=res/recity.rc");
+    println!("cargo:rerun-if-changed=../../packaging/recity.ico");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
+        return;
+    }
+    let Some(rc) = rc_exe() else {
+        println!("cargo:warning=rc.exe not found in the Windows Kits: the program is built without its icon");
+        return;
+    };
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let res = out.join("recity.res");
+    let status = Command::new(&rc).arg("/nologo").arg("/fo").arg(&res).arg("res/recity.rc").status();
+    match status {
+        Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", res.display()),
+        other => println!("cargo:warning=rc.exe failed ({other:?}): the program is built without its icon"),
+    }
+}
+
+/// The newest x64 rc.exe of the Windows Kits.
+fn rc_exe() -> Option<PathBuf> {
+    let kits = PathBuf::from(std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into()))
+        .join(r"Windows Kits\10\bin");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(&kits)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path().join(r"x64\rc.exe")))
+        .filter(|p| p.is_file())
+        .collect();
+    found.sort();
+    found.pop()
 }
 
 /// A replacement's stage names and dxc's target profiles.

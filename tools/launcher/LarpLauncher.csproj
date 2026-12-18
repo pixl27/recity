@@ -8,6 +8,7 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <AssemblyName>ReCity</AssemblyName>
     <Product>ReCity</Product>
+    <ApplicationIcon>..\..\packaging\recity.ico</ApplicationIcon>
     <RootNamespace>LarpLauncher</RootNamespace>
     <SatelliteResourceLanguages>fr</SatelliteResourceLanguages>
     <InvariantGlobalization>true</InvariantGlobalization>
