@@ -17,11 +17,13 @@ namespace LarpLauncher;
 public sealed class Config
 {
     /// <summary>The folder of larp.exe, with fsr\, nvngx_dlss.dll, SDL3.dll and shader-replace\.</summary>
-    public string LarpDir { get; set; } = @"E:\larp\jeu\larp";
-    public string GameDir { get; set; } = @"F:\GTA VI\GTA 6";
-    public string DataDir { get; set; } = @"E:\larp\data";
-    public string CacheDir { get; set; } = @"E:\larp\cache";
-    public string LogDir { get; set; } = @"E:\larp\runs\jeu";
+    /// Without launcher.json every folder is beside the launcher (the release's layout) and the game's folder is
+    /// asked for at the first start (MainWindow.AskGameDir).
+    public string LarpDir { get; set; } = Path.Combine(AppContext.BaseDirectory, "larp");
+    public string GameDir { get; set; } = "";
+    public string DataDir { get; set; } = Path.Combine(AppContext.BaseDirectory, "data");
+    public string CacheDir { get; set; } = Path.Combine(AppContext.BaseDirectory, "cache");
+    public string LogDir { get; set; } = Path.Combine(AppContext.BaseDirectory, "logs");
     public string Console { get; set; } = "series-s";
     /// <summary>sdl: every pad SDL3 knows (Xbox, PlayStation, Switch Pro); xinput: Xbox pads only.</summary>
     public string Pads { get; set; } = "sdl";

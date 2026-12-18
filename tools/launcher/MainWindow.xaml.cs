@@ -46,6 +46,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        AskGameDir();
         Log.Dir = config.LogDir;
         Game.Dir = config.LarpDir;
         ini = Ini.Open(config.SettingsFile);
@@ -61,6 +62,32 @@ public partial class MainWindow : Window
         tick.Tick += (_, _) => Refresh();
         tick.Start();
         Closed += (_, _) => { pads?.Dispose(); config.Save(); };
+    }
+
+    /// <summary>
+    /// The game's folder (the one with game_scarlett_master.exe) asked for while it is not found, until the player
+    /// gives it or gives up; kept in launcher.json. The player's own copy of the game is never moved or changed.
+    /// </summary>
+    void AskGameDir()
+    {
+        if (Config.Unreadable != null) return;
+        while (!File.Exists(config.GameExe))
+        {
+            var pick = new Microsoft.Win32.OpenFolderDialog
+            {
+                Title = "Choisis le dossier du jeu (celui qui contient game_scarlett_master.exe)",
+            };
+            if (pick.ShowDialog() != true) return;
+            var dir = pick.FolderName;
+            if (File.Exists(Path.Combine(dir, "game_scarlett_master.exe")))
+            {
+                config.GameDir = dir;
+                config.Save();
+                return;
+            }
+            MessageBox.Show($"game_scarlett_master.exe n'est pas dans {dir}.", "Dossier du jeu",
+                MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
     }
 
     void Read()
