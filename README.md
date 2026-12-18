@@ -1,11 +1,48 @@
 # ReCity
 
 ReCity is a fork of [LarpCity (`larp`)](https://github.com/larpcity/larp) that runs your own copy of the
-Xbox Series build of GTA VI on Windows, with a launcher that sets the game up, keeps track of your sessions and
-screenshots, and updates itself.
+Xbox Series build of GTA VI on Windows. Its focus is **frame generation that feels right on a mid-range PC**:
+even frame pacing, lower latency and fewer artifacts, rather than a bigger number on the fps counter. It comes
+with a launcher that sets the game up, keeps track of your sessions and screenshots, and updates itself.
 
 **No game files are included or downloaded.** You need your own copy of the game (the folder that contains
 `game_scarlett_master.exe`). This project is not affiliated with or endorsed by the game's developer or publisher.
+
+## Built for frame generation
+
+- **DLSS and XeSS frame generation on RTX 20/30 cards**, 2x to 4x, and FSR frame generation on any card.
+  *Auto* picks 4x when the game drops under ~21 fps and 3x above ~23; switching between them caused no hitch
+  that could be measured.
+- **Frame pacing fix.** With VSync off, generated frames used to arrive in bursts. larp now spaces them itself:
+  84-87 % of frame gaps land within 3 ms of the ideal.
+- **Lower frame-generation latency.** Frame generation could leave a whole frame queued on the GPU. ReCity reads
+  the controller later, so the GPU keeps only ~12 ms of work ahead (*Reduced*, the default) or ~8 ms (*Minimal*).
+- **Reflex 2 Frame Warp without edge artifacts.** The game renders a margin outside the screen, so turning shows
+  real pixels at the edge instead of a smeared strip.
+- **Rain fix.** Rain actually falls, and DLSS no longer erases the streaks (preset M).
+
+## Tested on
+
+Every figure here was measured on one PC. Your results depend on your hardware.
+
+| | |
+|---|---|
+| CPU | AMD Ryzen 5 5500 |
+| GPU | NVIDIA RTX 3060 Ti (8 GB) |
+| RAM | 16 GB |
+| Display | 1080p, 100 Hz, VSync off |
+| Settings | DLSS Quality, XeSS frame generation (Auto), Reflex Boost, streaming memory 3000 MB |
+
+| Measure | Result |
+|---|---|
+| Game frame rate, walking around the city | roughly 20-25 fps |
+| Frames shown with frame generation (3x / 4x) | about 60-85 per second |
+| Controller to screen, median, XeSS 3x, walking | ~122 ms *Normal* → ~105 ms *Reduced* → ~97 ms *Minimal* (about 1 ms more per frame) |
+| Generated frame gaps within 3 ms of ideal (VSync off) | 84-87 % |
+| Camera lag when turning, with Frame Warp | about 47 % less, no measurable fps loss |
+
+Frame generation makes the game smooth and responsive for its base frame rate, but that base is still the limit:
+on this hardware the game does not reach a native 30 fps.
 
 ## Download
 
@@ -44,6 +81,15 @@ In game: **F12** screenshot · **F9** performance panel · **F10** larp's settin
 | `mods\` | VarIable Weather (third-party). Empty the folder to turn it off. |
 
 Folders created next to the launcher: `data\` (saves, `settings.ini`), `cache\`, `logs\`, `screenshots\`.
+
+## Caveats
+
+- The first start compiles shaders and takes a while.
+- Tuned and tested on NVIDIA; AMD is untested.
+- Frame Warp's margin assumes a 16:9 screen.
+- The frame-generation proxy (`dlssg_sm86`) and the weather mod are third-party.
+
+Feedback and logs are welcome, especially from other graphics cards.
 
 ## Build from source
 
