@@ -70,6 +70,7 @@ public partial class MainWindow : Window
             ReadHeap();
             LoadBanner();
             ShowHome();
+            _ = Updater.DropOldName();
             if (config.CheckUpdates) CheckUpdate(quiet: true);
             else UpdTitle.Text = "Automatic update checks are off";
             var src = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
@@ -489,7 +490,7 @@ public partial class MainWindow : Window
         else if (!state.Known) { HeapNote.Text = $"The NVIDIA driver does not answer ({state.Detail}): nothing to set on an AMD or Intel card."; color = "Faint"; }
         else if (state.Mb == 0) { HeapNote.Text = "512 MiB, the driver's default: too little for the game." + advice; color = "Warn"; }
         else if (card is not null && state.Mb != card.Advised) { HeapNote.Text = $"{state.Mb} MiB set." + advice + " Takes effect at the next start."; color = "Warn"; }
-        else { HeapNote.Text = $"{state.Mb} MiB set for larp.exe" + (card is null ? "." : $", the advised value for your {card.Name}.") + " Takes effect at the next start."; color = "Good"; }
+        else { HeapNote.Text = $"{state.Mb} MiB set for {Path.GetFileName(config.LarpExe)}" + (card is null ? "." : $", the advised value for your {card.Name}.") + " Takes effect at the next start."; color = "Good"; }
         HeapDot.Fill = (Brush)Application.Current.Resources[color];
         Summary();
     }

@@ -93,7 +93,9 @@ public sealed class Config
     /// </summary>
     public static string? Unreadable { get; private set; }
 
-    public string LarpExe => Path.Combine(LarpDir, "larp.exe");
+    /// <summary>The game executable: ReCityGame.exe, or larp.exe in a folder built before the rename.</summary>
+    public string LarpExe => File.Exists(Path.Combine(LarpDir, Game.ExeName)) || !File.Exists(Path.Combine(LarpDir, "larp.exe"))
+        ? Path.Combine(LarpDir, Game.ExeName) : Path.Combine(LarpDir, "larp.exe");
     public string GameExe => Path.Combine(GameDir, "game_scarlett_master.exe");
     public string SettingsFile => Path.Combine(DataDir, "7952987A", "settings.ini");
 
@@ -655,12 +657,12 @@ public static class NvHeap
     }
 
     /// <summary>The state, from the line of larp.exe in `larp.exe nv-profile` (no administrator needed).</summary>
-    public static State Parse(int code, string output)
+    public static State Parse(int code, string output, string exe = "larp.exe")
     {
         foreach (var raw in output.Split('\n'))
         {
             var line = raw.Trim();
-            if (!line.StartsWith("larp.exe:", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!line.StartsWith(exe + ":", StringComparison.OrdinalIgnoreCase)) continue;
             int at = line.IndexOf("shader heap ", StringComparison.Ordinal);
             if (at < 0) continue;
             var rest = line[(at + "shader heap ".Length)..];
@@ -678,7 +680,7 @@ public static class NvHeap
         try
         {
             if (!File.Exists(c.LarpExe)) s = new(false, 0, "larp.exe not found");
-            else { var (code, output) = Run(c.LarpExe, "nv-profile", 15000); s = Parse(code, output); }
+            else { var (code, output) = Run(c.LarpExe, "nv-profile", 15000); s = Parse(code, output, Path.GetFileName(c.LarpExe)); }
         }
         catch (Exception e) { s = new(false, 0, e.Message); }
         if (!(s.Known == Last.Known && s.Mb == Last.Mb)) Log.Line($"nv-profile: {(s.Known ? (s.Mb == 0 ? "512 MiB (driver default)" : $"{s.Mb} MiB") : "unknown")} - {s.Detail}");
@@ -749,7 +751,7 @@ public static class Checks
         var heap = NvHeap.Last;
         var list = new List<Check>
         {
-            new("larp", File.Exists(c.LarpExe), c.LarpExe, true),
+            new("Game engine", File.Exists(c.LarpExe), c.LarpExe, true),
             new("Game", File.Exists(c.GameExe), c.GameExe, true),
             new("Replacement shaders", Directory.Exists(replace), replace, true),
             new("Runtime D3D12", File.Exists(Path.Combine(c.LarpDir, "D3D12", "D3D12Core.dll")), Path.Combine(c.LarpDir, "D3D12"), true),
@@ -775,7 +777,10 @@ public static class Game
     /// <summary>The play folder, whose larp.exe counts as the game (other larp builds and tools do not).</summary>
     public static string Dir = "";
 
-    public static Process[] Running() => Process.GetProcessesByName("larp").Where(p =>
+    /// <summary>The game executable's name since ReCity's rename (it was larp.exe).</summary>
+    public const string ExeName = "ReCityGame.exe";
+
+    public static Process[] Running() => Process.GetProcessesByName("ReCityGame").Concat(Process.GetProcessesByName("larp")).Where(p =>
     {
         try { return Dir.Length == 0 || (p.MainModule?.FileName ?? "").StartsWith(Dir, StringComparison.OrdinalIgnoreCase); }
         catch { return false; }
@@ -860,7 +865,7 @@ public static class Game
             {
                 var s = new StringBuilder(256);
                 GetWindowTextW(h, s, 256);
-                if (s.ToString().Contains("larp")) found.Add(h);
+                if (IsWindowVisible(h) && s.Length > 0) found.Add(h);
             }
             return true;
         }, IntPtr.Zero);

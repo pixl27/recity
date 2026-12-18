@@ -11,14 +11,14 @@ screenshots, and updates itself.
 
 Get the latest `ReCity-<version>-windows.zip` from [Releases](https://github.com/pixl27/recity/releases)
 (mirror: [git.gtahub.st/pixl27/recity](https://git.gtahub.st/pixl27/recity/releases)). Each release lists the
-SHA-256 of its zip and of `larp\larp.exe`.
+SHA-256 of its zip and of `larp\ReCityGame.exe`.
 
 ## Install
 
 1. Install the [.NET 9 Desktop Runtime (x64)](https://dotnet.microsoft.com/download/dotnet/9.0) if you don't have it.
 2. Extract the zip to a folder of your own, not inside the game folder, on a drive with free space: the shader
    cache is written to `cache\` next to the launcher.
-3. Run `LarpLauncher.exe`. The first time, it asks for your game folder and remembers it.
+3. Run `ReCity.exe`. The first time, it asks for your game folder and remembers it.
 4. Press **Play**. The first start compiles shaders and takes a while; later starts reuse `cache\`.
 
 ## The launcher
@@ -38,8 +38,8 @@ In game: **F12** screenshot · **F9** performance panel · **F10** larp's settin
 
 | Path | Contents |
 |---|---|
-| `LarpLauncher.exe`, `launcher.json` | The launcher and its settings (`Env` holds `LARP_*` switches passed to the game). |
-| `larp\` | `larp.exe`, DLSS, FSR, the D3D12 runtime, SDL3, replacement shaders. |
+| `ReCity.exe`, `launcher.json` | The launcher and its settings (`Env` holds `LARP_*` switches passed to the game). |
+| `larp\` | `ReCityGame.exe` (larp), DLSS, FSR, the D3D12 runtime, SDL3, replacement shaders. |
 | `larp\dlssg_sm86\`, `winmm.dll`, `dlssg_sm86.ini` | DLSS and XeSS frame generation on RTX 20 and 30 cards (third-party). |
 | `mods\` | VarIable Weather (third-party). Empty the folder to turn it off. |
 
@@ -48,7 +48,7 @@ Folders created next to the launcher: `data\` (saves, `settings.ini`), `cache\`,
 ## Build from source
 
 ```powershell
-cargo build --release -p larp                                   # larp.exe
+cargo build --release -p larp                                   # larp.exe, shipped as larp\ReCityGame.exe
 dotnet publish tools/launcher -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true
 ```
 

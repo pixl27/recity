@@ -6,7 +6,8 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
-    <AssemblyName>LarpLauncher</AssemblyName>
+    <AssemblyName>ReCity</AssemblyName>
+    <Product>ReCity</Product>
     <RootNamespace>LarpLauncher</RootNamespace>
     <SatelliteResourceLanguages>fr</SatelliteResourceLanguages>
     <InvariantGlobalization>true</InvariantGlobalization>

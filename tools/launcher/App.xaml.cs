@@ -7,11 +7,12 @@ namespace LarpLauncher;
 public partial class App : Application
 {
     /// <summary>
-    /// `LarpLauncher.exe --start` starts the game with the settings file as it is, without the window, and
+    /// `ReCity.exe --start` starts the game with the settings file as it is, without the window, and
     /// returns (the game does not depend on the launcher). Exit code 1 when something a start needs is missing.
     /// </summary>
     protected override void OnStartup(StartupEventArgs e)
     {
+        if (e.Args.Length == 0 && Updater.Redirect()) { Shutdown(0); return; }
         if (e.Args.Any(a => a == "--start"))
         {
             var config = Config.Load();

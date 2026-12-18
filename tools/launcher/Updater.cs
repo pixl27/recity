@@ -106,6 +106,38 @@ public static class Updater
     }
 
     static string Folder => AppContext.BaseDirectory;
+
+    /// <summary>The launcher's file name; it was LarpLauncher.exe before ReCity's rename.</summary>
+    public const string Exe = "ReCity.exe";
+
+    /// <summary>
+    /// Started under its old name (a LarpLauncher.exe that an older updater restarts) with ReCity.exe beside
+    /// it: ReCity.exe is started instead. Returns whether this process should end.
+    /// </summary>
+    public static bool Redirect()
+    {
+        var self = Path.GetFileName(Environment.ProcessPath ?? "");
+        var main = Path.Combine(Folder, Exe);
+        if (self.Equals(Exe, StringComparison.OrdinalIgnoreCase) || !File.Exists(main)) return false;
+        Process.Start(new ProcessStartInfo(main) { UseShellExecute = true, WorkingDirectory = Folder });
+        return true;
+    }
+
+    /// <summary>The launcher under its old name, removed once it has ended (ReCity.exe started from it).</summary>
+    public static async Task DropOldName()
+    {
+        var self = Path.GetFileName(Environment.ProcessPath ?? "");
+        if (!self.Equals(Exe, StringComparison.OrdinalIgnoreCase)) return;
+        foreach (var name in new[] { "LarpLauncher.exe", "LarpLauncher.pdb" })
+        {
+            var p = Path.Combine(Folder, name);
+            for (int i = 0; i < 20 && File.Exists(p); i++)
+            {
+                try { File.Delete(p); Log.Line($"update: {name} removed (renamed {Exe})"); }
+                catch { await Task.Delay(500); }
+            }
+        }
+    }
     static string Staging => Path.Combine(Folder, "update");
 
     /// <summary>The release's zip downloaded into update\, its SHA-256 checked when the notes give one.</summary>
@@ -199,7 +231,7 @@ public static class Updater
     /// <summary>The new launcher started, this one to close.</summary>
     public static void Restart()
     {
-        var exe = Path.Combine(Folder, "LarpLauncher.exe");
+        var exe = Path.Combine(Folder, Exe);
         Process.Start(new ProcessStartInfo(exe) { UseShellExecute = true, WorkingDirectory = Folder });
     }
 
