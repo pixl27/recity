@@ -62,6 +62,9 @@ public sealed class Config
     /// A value may be written as text, a number or true/false ("0" and 0 are the same switch).
     public Dictionary<string, JsonElement> Env { get; set; } = new();
 
+    /// <summary>Ask GitHub for the latest release when the window opens (Updater).</summary>
+    public bool CheckUpdates { get; set; } = true;
+
     /// <summary>The Env entries as the game gets them: names starting with LARP_, in capitals, with a value.</summary>
     public List<KeyValuePair<string, string>> Switches()
     {
@@ -629,7 +632,7 @@ public static class NvHeap
     }
 
     /// <summary>The last state read, for the checks (no process is started to show them).</summary>
-    public static State Last = new(false, 0, "pas encore lu");
+    public static State Last = new(false, 0, "not read yet");
 
     static (int code, string output) Run(string exe, string arguments, int timeoutMs)
     {
@@ -640,13 +643,13 @@ public static class NvHeap
             RedirectStandardOutput = true,
             RedirectStandardError = true,
         };
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{exe} ne démarre pas");
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{exe} does not start");
         var err = p.StandardError.ReadToEndAsync();
         var text = p.StandardOutput.ReadToEndAsync();
         if (!p.WaitForExit(timeoutMs))
         {
             try { p.Kill(); } catch { }
-            return (-1, "pas de réponse");
+            return (-1, "no answer");
         }
         return (p.ExitCode, (text.Result + err.Result).Trim());
     }
@@ -665,7 +668,7 @@ public static class NvHeap
             if (end > 0 && int.TryParse(rest[..end], out var mb)) return new(true, mb, line);
             return new(true, 0, line);
         }
-        var why = output.Length == 0 ? $"larp.exe nv-profile a fini en {code}" : output.Split('\n')[^1].Trim();
+        var why = output.Length == 0 ? $"larp.exe nv-profile ended with {code}" : output.Split('\n')[^1].Trim();
         return new(false, 0, why);
     }
 
@@ -674,7 +677,7 @@ public static class NvHeap
         State s;
         try
         {
-            if (!File.Exists(c.LarpExe)) s = new(false, 0, "larp.exe absent");
+            if (!File.Exists(c.LarpExe)) s = new(false, 0, "larp.exe not found");
             else { var (code, output) = Run(c.LarpExe, "nv-profile", 15000); s = Parse(code, output); }
         }
         catch (Exception e) { s = new(false, 0, e.Message); }
@@ -700,16 +703,16 @@ public static class NvHeap
                 WindowStyle = ProcessWindowStyle.Hidden,
                 WorkingDirectory = c.LarpDir,
             };
-            using var p = Process.Start(psi) ?? throw new InvalidOperationException("larp.exe ne démarre pas");
-            if (!p.WaitForExit(60000)) error = "larp.exe nv-profile ne répond pas";
-            else if (p.ExitCode != 0) error = $"larp.exe nv-profile a fini en {p.ExitCode}";
+            using var p = Process.Start(psi) ?? throw new InvalidOperationException("larp.exe does not start");
+            if (!p.WaitForExit(60000)) error = "larp.exe nv-profile does not answer";
+            else if (p.ExitCode != 0) error = $"larp.exe nv-profile ended with {p.ExitCode}";
         }
         // 1223: the administrator question was answered no.
-        catch (System.ComponentModel.Win32Exception e) when (e.NativeErrorCode == 1223) { error = "Autorisation refusée : rien n'a changé."; }
+        catch (System.ComponentModel.Win32Exception e) when (e.NativeErrorCode == 1223) { error = "Approval declined: nothing changed."; }
         catch (Exception e) { error = e.Message; }
         var state = Read(c);
         Log.Line($"nv-profile: asked {(mb == 0 ? "remove" : mb + " MiB")}, now {state.Mb} MiB{(error.Length > 0 ? "; " + error : "")}");
-        if (error.Length == 0 && state.Known && state.Mb != mb) error = "Le pilote n'a pas pris la valeur.";
+        if (error.Length == 0 && state.Known && state.Mb != mb) error = "The driver did not take the value.";
         return (state, error);
     }
 
@@ -747,21 +750,21 @@ public static class Checks
         var list = new List<Check>
         {
             new("larp", File.Exists(c.LarpExe), c.LarpExe, true),
-            new("Jeu", File.Exists(c.GameExe), c.GameExe, true),
-            new("Shaders corrigés", Directory.Exists(replace), replace, true),
+            new("Game", File.Exists(c.GameExe), c.GameExe, true),
+            new("Replacement shaders", Directory.Exists(replace), replace, true),
             new("Runtime D3D12", File.Exists(Path.Combine(c.LarpDir, "D3D12", "D3D12Core.dll")), Path.Combine(c.LarpDir, "D3D12"), true),
             new("FSR (frame gen)", File.Exists(fsr), fsr, false),
             new("DLSS", File.Exists(dlss), dlss, false),
             new("DLSS FG (dlssg_sm86)", DlssFg.Ready(c.LarpDir), Path.Combine(c.LarpDir, "dlssg_sm86"), false,
-                "manque " + string.Join(", ", DlssFg.Missing(c.LarpDir))),
+                "missing " + string.Join(", ", DlssFg.Missing(c.LarpDir))),
             new("XeSS FG (dlssg_sm86)", DlssFg.XessReady(c.LarpDir), Path.Combine(c.LarpDir, "dlssg_sm86", "xefg"), false,
-                "manque xefg_kernels.dll ou le proxy"),
-            new("SDL3 (manettes)", File.Exists(sdl), sdl, false),
+                "missing xefg_kernels.dll or the proxy"),
+            new("SDL3 (controllers)", File.Exists(sdl), sdl, false),
         };
         // Shown once read, and only where there is an NVIDIA driver to ask.
         if (heap.Known)
-            list.Add(new("Tas de shaders NVIDIA", heap.Mb >= 1024, heap.Detail, false,
-                "512 Mio, trop peu (réglage dans Carte graphique)"));
+            list.Add(new("NVIDIA shader heap", heap.Mb >= 1024, heap.Detail, false,
+                "512 MiB, too little (set it in Settings › Graphics card)"));
         return list;
     }
 }
@@ -785,7 +788,7 @@ public static class Game
     public static string Start(Config c)
     {
         if (Config.Unreadable != null)
-            throw new InvalidOperationException($"launcher.json est illisible ({Config.Unreadable}) : corrige-le, puis rouvre le lanceur");
+            throw new InvalidOperationException($"launcher.json cannot be read ({Config.Unreadable}): fix it, then open the launcher again");
         Directory.CreateDirectory(c.LogDir);
         Directory.CreateDirectory(c.CacheDir);
         Prune(c.LogDir);
@@ -823,7 +826,7 @@ public static class Game
         foreach (var w in pace) psi.Environment[w.Key] = w.Value;
 
         Log.Line($"start: {c.LarpExe} run \"{c.GameExe}\" --console {c.Console}{budget}; pads {c.Pads}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; frame warp {string.Join(" ", warp.Select(w => $"{w.Key}={w.Value}"))}; card pace {string.Join(" ", pace.Select(w => $"{w.Key}={w.Value}"))}; switches from launcher.json: {(extra.Count == 0 ? "none" : string.Join(", ", extra.Select(e => $"{e.Key}={e.Value}")))}; log {err}");
-        using var p = Process.Start(psi) ?? throw new InvalidOperationException("cmd ne démarre pas");
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException("cmd does not start");
         return err;
     }
 
@@ -879,6 +882,31 @@ public static class Game
             }
         Log.Line($"close: SC_CLOSE to {asked} window(s)");
         return asked;
+    }
+
+    /// <summary>The first visible top-level window whose title holds `title`, or zero.</summary>
+    public static IntPtr FindWindow(string title)
+    {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((h, _) =>
+        {
+            var s = new StringBuilder(256);
+            GetWindowTextW(h, s, 256);
+            if (IsWindowVisible(h) && s.ToString().Contains(title, StringComparison.OrdinalIgnoreCase)) { found = h; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+
+    /// <summary>The game's window, or zero.</summary>
+    public static IntPtr MainWindow()
+    {
+        foreach (var p in Running())
+            foreach (var h in Windows(p.Id))
+                return h;
+        return IntPtr.Zero;
     }
 
     public static void Show()
@@ -942,7 +970,7 @@ public sealed class Pads : IDisposable
     void Run()
     {
         if (mode == "sdl" && File.Exists(sdlPath) && RunSdl()) return;
-        if (mode == "sdl" && !File.Exists(sdlPath)) Publish(new(), "SDL3.dll absent : Xbox seulement");
+        if (mode == "sdl" && !File.Exists(sdlPath)) Publish(new(), "SDL3.dll not found: Xbox controllers only");
         while (!stop)
         {
             var found = new List<string>();
@@ -960,7 +988,7 @@ public sealed class Pads : IDisposable
     {
         IntPtr lib;
         try { lib = NativeLibrary.Load(sdlPath); }
-        catch (Exception e) { Publish(new(), $"SDL3 ne se charge pas ({e.Message})"); return false; }
+        catch (Exception e) { Publish(new(), $"SDL3 does not load ({e.Message})"); return false; }
         try
         {
             var setHint = Fn<SetHintFn>(lib, "SDL_SetHint");
@@ -977,7 +1005,7 @@ public sealed class Pads : IDisposable
             setHint("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", "1");
             if (init(0x2000) == 0)
             {
-                Publish(new(), $"SDL3 ne démarre pas ({Marshal.PtrToStringUTF8(error())})");
+                Publish(new(), $"SDL3 does not start ({Marshal.PtrToStringUTF8(error())})");
                 return false;
             }
             var src = $"SDL {version / 1000000}.{version / 1000 % 1000}.{version % 1000}";

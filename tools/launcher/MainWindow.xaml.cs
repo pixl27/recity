@@ -3,10 +3,15 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 namespace LarpLauncher;
@@ -33,19 +38,19 @@ public partial class MainWindow : Window
     DateTime stamp;
     // Whether dlssg_for_sm86 is beside larp.exe (DlssFg), and its XeSS kernels, read once when the window opens.
     bool dlssFg, xessFg;
-    const string XessFgTip = "Intel XeSS-FG par le même proxy (dlssg_for_sm86). Mesuré le 12/12 : mêmes fps et même délai que DLSS, 0,3 à 0,4 ms de carte en moins par image du jeu ; aux virages un halo doux au lieu des bords en escalier de DLSS";
-    const string AutoTimesTip = "larp choisit pendant la partie : 4x quand le jeu passe sous 21 images par seconde, 3x au-dessus de 23. Mesuré ici (XeSS, 13/12) : changement sans à-coup (écart le plus long 23 à 32 ms, comme en 3x), 81 à 85 images affichées par seconde en 4x au lieu de 60 à 20 fps du jeu, mêmes fps du jeu qu'en 3x";
-    const string DlssFgTip ="DLSS Frame Generation sur la RTX 3060 Ti par dlssg_for_sm86 (proxy winmm.dll à côté de larp.exe)";
     // NVIDIA's shader heap: its choices, the card, and whether a change is being made.
     readonly List<RadioButton> heapButtons = new();
     NvHeap.Card? card;
     bool heapBusy, heapShown;
+    // The game folder's row, written again when the folder changes.
+    TextBlock? gameDirText;
 
     sealed record CheckRow(string Text, Brush Dot, string Detail);
 
     public MainWindow()
     {
         InitializeComponent();
+        Updater.Clean();
         AskGameDir();
         Log.Dir = config.LogDir;
         Game.Dir = config.LarpDir;
@@ -55,28 +60,46 @@ public partial class MainWindow : Window
         Read();
         dlssFg = DlssFg.Ready(config.LarpDir);
         xessFg = DlssFg.XessReady(config.LarpDir);
+        VersionText.Text = "Launcher v" + Updater.Show(Updater.Current);
         Build();
-        Loaded += (_, _) => { Animate(); Refresh(); ReadHeap(); };
+        BuildSectionLinks();
+        BuildKeys();
+        Loaded += (_, _) =>
+        {
+            Refresh();
+            ReadHeap();
+            LoadBanner();
+            ShowHome();
+            if (config.CheckUpdates) CheckUpdate(quiet: true);
+            else UpdTitle.Text = "Automatic update checks are off";
+            var src = HwndSource.FromHwnd(new WindowInteropHelper(this).Handle);
+            src?.AddHook(Hook);
+        };
+        SizeChanged += (_, _) => ClipBanner();
+        Banner.SizeChanged += (_, _) => ClipBanner();
+        StateChanged += (_, _) => MaxIcon.Text = WindowState == WindowState.Maximized ? "\uE923" : "\uE922";
         // Changed outside (larp's own menu, the notepad of the settings.ini button): shown as the files stand.
         Activated += (_, _) => { if (Stamp() != stamp && Game.Running().Length == 0) Reload(); };
         tick.Tick += (_, _) => Refresh();
         tick.Start();
-        Closed += (_, _) => { pads?.Dispose(); config.Save(); };
+        Closed += (_, _) => { pads?.Dispose(); Hotkey(false); config.Save(); };
     }
 
     /// <summary>
     /// The game's folder (the one with game_scarlett_master.exe) asked for while it is not found, until the player
     /// gives it or gives up; kept in launcher.json. The player's own copy of the game is never moved or changed.
     /// </summary>
-    void AskGameDir()
+    void AskGameDir(bool always = false)
     {
         if (Config.Unreadable != null) return;
-        while (!File.Exists(config.GameExe))
+        while (always || !File.Exists(config.GameExe))
         {
+            always = false;
             var pick = new Microsoft.Win32.OpenFolderDialog
             {
-                Title = "Choisis le dossier du jeu (celui qui contient game_scarlett_master.exe)",
+                Title = "Choose the game folder (the one with game_scarlett_master.exe)",
             };
+            if (Directory.Exists(config.GameDir)) pick.InitialDirectory = config.GameDir;
             if (pick.ShowDialog() != true) return;
             var dir = pick.FolderName;
             if (File.Exists(Path.Combine(dir, "game_scarlett_master.exe")))
@@ -85,8 +108,7 @@ public partial class MainWindow : Window
                 config.Save();
                 return;
             }
-            MessageBox.Show($"game_scarlett_master.exe n'est pas dans {dir}.", "Dossier du jeu",
-                MessageBoxButton.OK, MessageBoxImage.Warning);
+            MessageBox.Show($"game_scarlett_master.exe is not in {dir}.", "Game folder", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
     }
 
@@ -140,12 +162,12 @@ public partial class MainWindow : Window
 
     static TextBlock Label(string title, string hint)
     {
-        var t = new TextBlock { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0) };
+        var t = new TextBlock { TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 20, 0) };
         t.Inlines.Add(new System.Windows.Documents.Run(title) { FontSize = 14, FontWeight = FontWeights.SemiBold });
         if (hint.Length > 0)
         {
             t.Inlines.Add(new System.Windows.Documents.LineBreak());
-            t.Inlines.Add(new System.Windows.Documents.Run(hint) { FontSize = 12, Foreground = (Brush)Application.Current.Resources["Muted"] });
+            t.Inlines.Add(new System.Windows.Documents.Run(hint) { FontSize = 12.5, Foreground = (Brush)Application.Current.Resources["Muted"] });
         }
         return t;
     }
@@ -203,132 +225,205 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// A density of larp's (a part of the title's own number): the file's value lights its segment in any form
-    /// larp reads (`50%`, `0.5`; 100% or 1 is its default, "Jeu"). With `noneTip`, 0 % is offered too.
+    /// larp reads (`50%`, `0.5`; 100% or 1 is its default, "Game"). With `noneTip`, 0 % is offered too.
     /// </summary>
     StackPanel Density(string key, string? noneTip)
     {
         var offered = noneTip is null ? new[] { "75%", "50%", "25%" } : new[] { "75%", "50%", "25%", "0%" };
-        var choices = new List<(string, string, bool, string)> { ("default", "Jeu", true, "Le nombre du jeu : larp ne touche pas à son code") };
-        foreach (var o in offered) choices.Add((o, o.Replace("%", " %"), true, o == "0%" ? noneTip! : ""));
+        var choices = new List<(string, string, bool, string)> { ("default", "Game", true, "The game's own amount: larp leaves its code alone") };
+        foreach (var o in offered) choices.Add((o, o, true, o == "0%" ? noneTip! : ""));
         return Seg(() => Choices.DensityShown(c.More(key), offered), v => { c.SetMore(key, v); Keep(); }, null, choices.ToArray());
     }
 
     void Build()
     {
-        Row(RowFps, "Limite d'images", "Ce que le jeu vise. 30 se tient ici (mesuré). À 40, le jeu tombe à 23 fps et casse le rendu.",
+        // Game
+        var dirPanel = new StackPanel { Orientation = Orientation.Horizontal };
+        gameDirText = new TextBlock { Text = config.GameDir, FontSize = 12.5, Foreground = (Brush)Application.Current.Resources["Muted"], VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 12, 0), MaxWidth = 360, TextTrimming = TextTrimming.CharacterEllipsis };
+        var change = new Button { Content = "Change…", Style = (Style)Application.Current.Resources["Ghost"] };
+        change.Click += (_, _) =>
+        {
+            AskGameDir(always: true);
+            gameDirText.Text = config.GameDir;
+            gameDirText.ToolTip = config.GameDir;
+            LoadBanner();
+            Refresh();
+        };
+        gameDirText.ToolTip = config.GameDir;
+        dirPanel.Children.Add(gameDirText);
+        dirPanel.Children.Add(change);
+        Row(RowGameDir, "Game folder", "Your own copy of the game: the folder with game_scarlett_master.exe. It is only read, never changed.", dirPanel);
+        Row(RowFirstPerson, "First-person view", "From the character's eyes, on foot and driving. F7 toggles it in game.",
+            MoreSwitch("first_person", v => v == "on", on => on ? "on" : "default"));
+        Row(RowWeather, "Weather fix (experimental)", "Unfreezes the game's weather; it then changes slowly on its own. Takes effect at the next start.",
+            MoreSwitch("weather_fix", v => v == "on", on => on ? "on" : "default"));
+
+        // Performance
+        Row(RowFps, "Frame rate limit", "What the game aims for. 30 is the stable choice; 40 and 60 break the picture.",
             Seg(() => c.Fps, v => { c.Fps = v; Keep(); }, null, ("30", "30", true, ""),
-                ("40", "40", false, "Mesuré le 06/12 : 23 fps au lieu de 30, ombres en blocs et cheveux de Lucia dorés"),
-                ("60", "60", false, "Même mode que 40 : désactivé"),
-                ("default", "Jeu", true, "La valeur du jeu")));
-        Row(RowFg, "Génération d'images", "Des images créées entre deux du jeu. DLSS et XeSS : mêmes fps et même délai, XeSS coûte un peu moins à la carte (mesuré ici). Compte au prochain lancement.",
+                ("40", "40", false, "Disabled: the game drops to about 23 fps and draws blocky shadows"),
+                ("60", "60", false, "Disabled: same mode as 40"),
+                ("default", "Game", true, "The game's own value")));
+        Row(RowFg, "Frame generation", "Pictures made between two of the game's. DLSS and XeSS give the same frame rate and delay; XeSS costs the card a little less. Takes effect at the next start.",
             Seg(() => c.Fg, v => { c.Fg = v; FgEnabled(); Keep(); }, fgButtons,
                 ("off", "Off", true, ""),
-                ("fsr", "FSR", true, "AMD FSR frame generation, une image entre deux : marche sur la RTX 3060 Ti (mesuré : 60 images/s pour 30 du jeu)"),
-                ("dlss", "DLSS", dlssFg, dlssFg ? DlssFgTip
-                    : "DLSS Frame Generation sur RTX 30 : il faut dlssg_for_sm86 à côté de larp.exe (install-jeu.ps1 le pose) ; manque "
-                      + string.Join(", ", DlssFg.Missing(config.LarpDir))),
-                ("xess", "XeSS", xessFg, xessFg ? XessFgTip
-                    : "Intel XeSS-FG : il faut dlssg_for_sm86 et son dossier dlssg_sm86\\xefg à côté de larp.exe")));
+                ("fsr", "FSR", true, "AMD FSR frame generation: one generated picture per game picture, works on any card"),
+                ("dlss", "DLSS", dlssFg, dlssFg ? "DLSS Frame Generation, also on RTX 20 and 30 cards through dlssg_sm86"
+                    : "Needs dlssg_sm86 beside larp.exe; missing " + string.Join(", ", DlssFg.Missing(config.LarpDir))),
+                ("xess", "XeSS", xessFg, xessFg ? "Intel XeSS frame generation through the same proxy (dlssg_sm86): softer edges in fast turns"
+                    : "Needs dlssg_sm86 and its xefg folder beside larp.exe")));
         // A file's 5x or 6x (DLSS only) is larp's menu's: shown here only when the file has it.
         var times = new List<(string, string, bool, string)>
         {
-            ("2x", "2x", true, "Une image créée par image du jeu. Mesuré ici en marchant : 55 images affichées par seconde, l'image du jeu montrée 17 ms après qu'elle est prête"),
-            ("3x", "3x", true, "Deux images créées : 81 affichées par seconde, pour environ 6 ms de délai et 1 ms par image du jeu en plus"),
-            ("4x", "4x", true, "Trois images créées : 105 par seconde, plus que les 100 Hz de ton écran ; 10 ms de délai de plus qu'en 2x"),
-            ("auto", "Auto", true, AutoTimesTip),
+            ("2x", "2x", true, "One generated picture per game picture"),
+            ("3x", "3x", true, "Two generated pictures: smoother, a few ms more delay"),
+            ("4x", "4x", true, "Three generated pictures: smoothest, about 10 ms more delay than 2x"),
+            ("auto", "Auto", true, "larp picks while you play: 4x when the game falls under 21 fps, 3x above 23"),
         };
-        if (c.Times is "5x" or "6x") times.Add((c.Times, c.Times, true, "Choisi dans le fichier : DLSS seulement"));
-        Row(RowTimes, "Images affichées par image du jeu", "Pour DLSS et XeSS ; FSR en crée toujours une. Plus haut : plus fluide à l'œil, un peu plus de délai à la manette.",
+        if (c.Times is "5x" or "6x") times.Add((c.Times, c.Times, true, "Set in the file: DLSS only"));
+        Row(RowTimes, "Frame generation multiplier", "For DLSS and XeSS; FSR always makes one. Higher looks smoother and adds a little controller delay.",
             Seg(() => c.Times, v => { c.Times = v; Keep(); }, timesButtons, times.ToArray()));
         // The held choices (1 to 4) are larp's menu's: shown here only when the file has one.
         var held = c.More("frame_pacing") is "1" or "2" or "3" or "4" ? c.More("frame_pacing") : "";
         var pacing = new List<(string, string, bool, string)>
         {
-            ("off", "Off", true, "larp espace lui-même les images. VSync coupée (ton cas) : 82 à 84 % des écarts à 3 ms près de l'idéal, mesuré en XeSS 3x le 13/12. Avec VSync : des écarts de 10, 20 ou 30 ms."),
-            ("auto", "Auto", true, "VSync coupée (ton cas) : comme Off, larp espace lui-même les images (corrigé le 13/12 : avant, l'écran les tenait et elles arrivaient par rafales de 10 ms en 3x et 4x). Avec VSync : l'écran tient chaque image générée, sans freiner le jeu."),
+            ("off", "Off", true, "larp spaces the pictures itself"),
+            ("auto", "Auto", true, "Without VSync, same as Off. With VSync, the screen holds each generated picture without slowing the game"),
         };
         if (held.Length > 0)
-            pacing.Add((held, $"Tenu {held}", true, $"Choisi dans le menu F10 : chaque image tenue {held} rafraîchissement(s), le jeu attend l'écran (25 fps au plus à 100 Hz en 2x avec 2)"));
+            pacing.Add((held, $"Hold {held}", true, $"Set in the F10 menu: each picture held {held} refresh(es), the game waits for the screen"));
         // A file without the key is larp's default, off.
-        Row(RowPacing, "Cadence des images générées", "VSync coupée, Off et Auto font la même chose : larp espace lui-même les images (82 à 84 % des écarts à 3 ms près de l'idéal). Auto ne change quelque chose qu'avec VSync.",
+        Row(RowPacing, "Generated frame pacing", "Without VSync, Off and Auto do the same: larp spaces the pictures itself. Auto only matters with VSync.",
             Seg(() => c.More("frame_pacing") == "default" ? "off" : c.More("frame_pacing"), v => { c.SetMore("frame_pacing", v); Keep(); }, pacingButtons, pacing.ToArray()));
-        Row(RowVsync, "VSync", "Ton écran est en 100 Hz : avec VSync, 30 fps deviennent 25 (mesuré). Coupé, l'image peut déchirer.",
+        Row(RowVsync, "VSync", "No tearing, but on a screen whose rate is not a multiple of 30 the game can drop below 30. Off, the picture can tear.",
             Switch(() => c.Vsync, v => { c.Vsync = v; Keep(); }));
-        Row(RowReflex, "NVIDIA Reflex", "Moins de latence à la manette. Boost garde la carte à fond.",
+        Row(RowReflex, "NVIDIA Reflex", "Lower controller latency. Boost keeps the card at full clock.",
             Seg(() => c.Reflex, v => { c.Reflex = v; Keep(); }, null, ("off", "Off", true, ""), ("on", "On", true, ""), ("boost", "Boost", true, "")));
-        Row(RowCardPace, "Latence de la génération d'images", "Avec la génération d'images, le jeu peut laisser une image entière en attente sur la carte. larp retarde la lecture de la manette pour que la carte garde au moins environ 12 ms (Réduite) ou 8 ms (Minimale) de travail d'avance au lieu d'une image entière, et rattrape d'un coup une file qui s'allonge. Mesuré ici en XeSS, multiplicateur auto, en marchant, de la manette à l'écran (médiane des images en 3x) : 122 à 129 ms en Normale, 104 à 108 en Réduite, 95 à 102 en Minimale. Compte au prochain lancement.",
+        Row(RowCardPace, "Frame generation latency", "With frame generation the game can leave a whole picture waiting on the card. larp reads the controller later so the card keeps only about 12 ms (Reduced) or 8 ms (Minimal) of work ahead. Takes effect at the next start.",
             Seg(() => config.CardPace, v => { config.CardPace = v; config.Save(); }, null,
-                ("off", "Normale", true, "Le jeu envoie son travail dès qu'il peut : jusqu'à une image entière attend la carte"),
-                ("12", "Réduite", true, "15 à 25 ms de moins, et autant sur les pires 10 % des images. À scène égale, même temps par image qu'en Normale (à 0,5 ms près en moyenne) ; images générées jusqu'à 5 points moins régulières (mesuré le 14/12)"),
-                ("8", "Minimale", true, "22 à 25 ms de moins (5 à 9 de moins que Réduite, 3 à 10 sur les pires 10 %) ; larp envoie aussi ses gros lots en morceaux, ce qui réduit le coût de cette cible. Mais 0 à 2 ms de plus par image que Réduite selon les mesures (environ 1 ms, 0,5 fps), environ 14 % des images en 4x et des images générées 2 à 4 points moins régulières (mesuré le 14/12)")));
+                ("off", "Normal", true, "The game sends its work as soon as it can: up to a whole picture waits on the card"),
+                ("12", "Reduced", true, "About 15 to 25 ms less delay, same frame time"),
+                ("8", "Minimal", true, "About 22 to 25 ms less delay, but up to 1 ms more per frame")));
         var warp = FrameWarp.Ready(config.LarpDir);
-        Row(RowFrameWarp, "NVIDIA Reflex 2 (Frame Warp)", "Chaque image affichée, les générées aussi, tourne au dernier moment vers où pointe le stick droit. Le jeu calcule 144 px de plus de chaque côté, hors de l'écran : en tournant, ce sont eux qui apparaissent au bord, au lieu d'une bande répétée. Pour garder le même nombre de pixels rendus en tout, l'échelle du DLSS baisse un peu (en Qualité : 0,62 au lieu de 0,67, au-dessus d'Équilibré). Mesuré ici avec la génération d'images, stick à fond : 47 % du retard de la caméra en virage enlevé, pas de perte de fps mesurable à ±1 fps près, coût attendu de l'ordre de 1 % (14/12). Compte au prochain lancement.",
+        Row(RowFrameWarp, "NVIDIA Reflex 2 Frame Warp", "Every picture shown, generated ones too, is turned at the last moment toward where the right stick points. The game draws a margin outside the screen so turning shows real pixels at the edge. Takes effect at the next start.",
             Seg(() => config.FrameWarp, v => { config.FrameWarp = v; config.Save(); }, null,
                 ("off", "Off", true, ""),
                 ("4", "4°", warp, warp
-                    ? "Jusqu'à environ 4° de rotation par image, autour de l'objectif : pas de trous autour du personnage, pas de bande sur les côtés. Les coins haut et bas du côté où l'on tourne sont remplis par un reflet de 64 px de l'image (0,28 ms de carte par image tournée au lieu de 0,16) ; reste quelques pixels pointillés tout au bord près d'un objet proche. Écran 16:9 seulement pour la marge."
-                    : "Il faut nvngx_latewarp.dll à côté de larp.exe")));
+                    ? "Up to about 4° of turn per picture. 16:9 screens only for the margin."
+                    : "Needs nvngx_latewarp.dll beside larp.exe")));
 
-        Row(RowFullscreen, "Plein écran", "La fenêtre couvre l'écran, sans bord, dès le démarrage. Alt+Entrée bascule en jeu.",
+        // Display
+        Row(RowFullscreen, "Full screen", "Borderless over the whole screen from the start. Alt+Enter toggles it in game.",
             Switch(() => config.Fullscreen, v => { config.Fullscreen = v; config.Save(); }));
-        Row(RowHeap, "Tas de shaders NVIDIA", "Le pilote garde le code des pipelines dans 512 Mio par défaut : le jeu en demande plus, et la carte décroche après le chargement. Windows demande l'accord d'un administrateur.",
-            Seg(() => NvHeap.Last.Known ? NvHeap.Last.Mb.ToString() : "", v => SetHeap(int.Parse(v)), heapButtons,
-                ("0", "Pilote", false, "Le défaut du pilote : 512 Mio"),
-                ("1024", "1024 Mio", false, "Pour les cartes de 8 à 10 Go"),
-                ("2048", "2048 Mio", false, "Pour les cartes de 12 Go et plus")));
-        Row(RowStream, "Mémoire de streaming", "Ce que le jeu garde de textures et de modèles chargés, catégorie par catégorie ; son total reste le sien. Plus bas, des détails plus tôt flous ; plus haut, plus de mémoire de carte. Compte au prochain lancement.",
-            Seg(() => config.StreamBudgetMb.ToString(), v => { config.StreamBudgetMb = int.Parse(v); config.Save(); }, null,
-                ("0", "Auto", true, "Le choix de larp : catégories à un tiers de la mémoire de la carte (2 418 Mo sur 8 Go), sans refus en boucle"),
-                ("3000", "3 000 Mo", true, "Catégories à 3 000 Mo : plus de détails gardés, plus de mémoire de carte"),
-                ("4000", "Jeu", true, "Les catégories du jeu (3 977 Mo en tout) : pour une carte de 10 Go ou plus")));
-        Row(RowRes, "Résolution", "Taille de sortie ; prise en compte au prochain démarrage.",
-            Seg(() => c.Res, v => { c.Res = v; Keep(); }, null, ("1280x720", "720p", true, ""), ("1920x1080", "1080p", true, "Celle de ton écran"), ("2560x1440", "1440p", true, ""), ("default", "Jeu", true, "La valeur du jeu (4K)")));
-        Row(RowUpscaler, "Upscaler", "DLSS ou FSR remplace l'upscaler du jeu. La génération d'images en a besoin.",
-            Seg(() => c.Upscaler, v => { c.Upscaler = v; FgEnabled(); Keep(); }, null, ("dlss", "DLSS", true, ""), ("fsr", "FSR", true, ""), ("off", "Jeu", true, "L'upscaler du jeu (2/3 de la taille)")));
-        Row(RowMode, "Qualité de l'upscaler", "Taille de rendu : Performance = la moitié de chaque côté.",
-            Seg(() => c.Mode, v => { c.Mode = v; Keep(); }, null, ("quality", "Qualité", true, ""), ("balanced", "Équilibré", true, ""), ("performance", "Performance", true, ""), ("ultra performance", "Ultra perf", true, "")));
-        Row(RowSharp, "Netteté de l'upscaler", "Accentuation de l'image agrandie : celle de FSR, ou NVIDIA Image Scaling avec DLSS.",
-            More("upscaler_sharpening", null, ("default", "Auto", true, "La valeur de larp"), ("off", "Off", true, ""), ("0.3", "0,3", true, ""), ("0.5", "0,5", true, ""), ("0.8", "0,8", true, "")));
-        Row(RowTextures, "Détail des textures", "Un cran plus bas enlève environ les trois quarts de la mémoire des textures proches : pour une carte dont la mémoire sature (ligne VRAM du panneau F9).",
+        Row(RowRes, "Resolution", "Output size; takes effect at the next start.",
+            Seg(() => c.Res, v => { c.Res = v; Keep(); }, null, ("1280x720", "720p", true, ""), ("1920x1080", "1080p", true, ""), ("2560x1440", "1440p", true, ""), ("default", "Game", true, "The game's own value (4K)")));
+        Row(RowUpscaler, "Upscaler", "DLSS or FSR replaces the game's upscaler. Frame generation needs one of them.",
+            Seg(() => c.Upscaler, v => { c.Upscaler = v; FgEnabled(); Keep(); }, null, ("dlss", "DLSS", true, ""), ("fsr", "FSR", true, ""), ("off", "Game", true, "The game's own upscaler (2/3 size)")));
+        Row(RowMode, "Upscaler quality", "Render size: Performance is half of each side.",
+            Seg(() => c.Mode, v => { c.Mode = v; Keep(); }, null, ("quality", "Quality", true, ""), ("balanced", "Balanced", true, ""), ("performance", "Performance", true, ""), ("ultra performance", "Ultra perf.", true, "")));
+        Row(RowSharp, "Upscaler sharpening", "Sharpening of the upscaled picture: FSR's own, or NVIDIA Image Scaling with DLSS.",
+            More("upscaler_sharpening", null, ("default", "Auto", true, "larp's value"), ("off", "Off", true, ""), ("0.3", "0.3", true, ""), ("0.5", "0.5", true, ""), ("0.8", "0.8", true, "")));
+        Row(RowTextures, "Texture detail", "One step down removes about three quarters of the memory of near textures: for a card whose memory fills up (VRAM line of the F9 panel).",
             Seg(() => c.More("texture_detail") == "default" ? "full" : c.More("texture_detail"), v => { c.SetMore("texture_detail", v); Keep(); }, null,
-                ("full", "Complet", true, "Les textures que le jeu demande"), ("1 level down", "−1 cran", true, ""), ("2 levels down", "−2 crans", true, "")));
-        Row(RowVignette, "Vignette", "Les coins assombris de l'image, aussi en visant ou à grande vitesse.",
+                ("full", "Full", true, "The textures the game asks for"), ("1 level down", "−1 step", true, ""), ("2 levels down", "−2 steps", true, "")));
+        Row(RowVignette, "Vignette", "The darkened corners of the picture, also when aiming or at speed.",
             MoreSwitch("vignette", v => v != "off", on => on ? "default" : "off"));
 
-        // The world: less of it shown, for shorter frames. "Jeu" is larp's default, the title's own number,
-        // for which larp changes none of the title's code; a file's 100% is the same.
-        Row(RowPedestrians, "Densité des piétons", "Moins de passants dans les rues : le jeu montre moins de monde, pour des images plus courtes. 25 % au moins : une scène peut compter sur un passant. Gain non mesuré ici. Compte au prochain lancement.",
+        // World: less of it shown, for shorter frames. "Game" is larp's default, the title's own number.
+        Row(RowPedestrians, "Pedestrian density", "Fewer people in the streets, for shorter frames. At 25 % a scene may miss someone it needs. Takes effect at the next start.",
             Density("pedestrian_density", null));
-        Row(RowTraffic, "Densité de la circulation", "Moins de véhicules, en route et garés : le jeu montre moins de monde, pour des images plus courtes. Gain non mesuré ici. Compte au prochain lancement.",
-            Density("traffic_density", "Plus aucun véhicule : pas essayé en jeu, une scène peut manquer d'une voiture"));
-        Row(RowObjects, "Distance des objets", "Plus bas, les objets passent plus près à un modèle moins détaillé : le jeu montre moins de détails au loin, pour des images plus courtes. Gain non mesuré ici. Compte au prochain lancement.",
-            More("object_detail_distance", null, ("default", "Jeu", true, "La valeur du jeu"), ("0.75", "0,75", true, ""), ("0.5", "0,5", true, ""),
-                ("0.25", "0,25", true, "Le plus court : des objets changent de modèle tout près")));
+        Row(RowTraffic, "Traffic density", "Fewer vehicles, driving and parked, for shorter frames. Takes effect at the next start.",
+            Density("traffic_density", "No vehicles at all: untested, a scene may miss a car"));
+        Row(RowObjects, "Object detail distance", "Lower switches objects to simpler models closer to you, for shorter frames. Takes effect at the next start.",
+            More("object_detail_distance", null, ("default", "Game", true, "The game's own value"), ("0.75", "0.75", true, ""), ("0.5", "0.5", true, ""),
+                ("0.25", "0.25", true, "Shortest: objects change model close to you")));
 
-        Row(RowFirstPerson, "Vue à la première personne", "La vue depuis les yeux du personnage, à pied et au volant. F7 la bascule aussi en jeu.",
-            MoreSwitch("first_person", v => v == "on", on => on ? "on" : "default"));
-        Row(RowWeather, "Correctif météo (expérimental)", "Débloque la météo figée du jeu ; elle change ensuite lentement, à son rythme. Compte au prochain lancement.",
-            MoreSwitch("weather_fix", v => v == "on", on => on ? "on" : "default"));
+        // Graphics card
+        Row(RowHeap, "NVIDIA shader heap", "The driver keeps pipeline code in 512 MiB by default; the game needs more, or the card stalls after loading. Windows asks for administrator approval.",
+            Seg(() => NvHeap.Last.Known ? NvHeap.Last.Mb.ToString() : "", v => SetHeap(int.Parse(v)), heapButtons,
+                ("0", "Driver", false, "The driver's default: 512 MiB"),
+                ("1024", "1024 MiB", false, "For cards with 8 to 10 GB"),
+                ("2048", "2048 MiB", false, "For cards with 12 GB or more")));
+        Row(RowStream, "Streaming memory", "How much of the loaded textures and models the game keeps, per category. Lower: details blur sooner; higher: more card memory. Takes effect at the next start.",
+            Seg(() => config.StreamBudgetMb.ToString(), v => { config.StreamBudgetMb = int.Parse(v); config.Save(); }, null,
+                ("0", "Auto", true, "larp's choice: categories at a third of the card's memory"),
+                ("3000", "3000 MB", true, "More detail kept, more card memory"),
+                ("4000", "Game", true, "The game's own categories (3977 MB in all): for cards with 10 GB or more")));
 
-        Row(RowControls, "Commandes", "Auto : clavier et souris jusqu'à ce qu'une manette serve. Manette : la souris n'est plus capturée. Compte au prochain lancement.",
-            More("controls", null, ("auto", "Auto", true, ""), ("pad", "Manette", true, ""), ("mnk", "Clavier-souris", true, "")));
-        Row(RowPrompts, "Icônes des boutons", "Les symboles affichés en jeu, choisis au lancement.",
-            More("prompts", null, ("auto", "Auto", true, "PlayStation si une DualSense ou une DualShock 4 est branchée, Xbox sinon, touches sans manette"),
-                ("xbox", "Xbox", true, ""), ("playstation", "PlayStation", true, ""), ("keys", "Touches", true, "")));
-
-        Row(RowPads, "Manettes lues", "Toutes passe par SDL3 : Xbox, PlayStation et Switch Pro.",
+        // Controller
+        Row(RowControls, "Controls", "Auto: keyboard and mouse until a controller is used. Controller: the mouse is not captured. Takes effect at the next start.",
+            More("controls", null, ("auto", "Auto", true, ""), ("pad", "Controller", true, ""), ("mnk", "Keyboard & mouse", true, "")));
+        Row(RowPrompts, "Button prompts", "The button icons shown in game, chosen at start.",
+            More("prompts", null, ("auto", "Auto", true, "PlayStation when a DualSense or DualShock 4 is connected, Xbox otherwise, keys without a controller"),
+                ("xbox", "Xbox", true, ""), ("playstation", "PlayStation", true, ""), ("keys", "Keys", true, "")));
+        Row(RowPads, "Controllers read", "All goes through SDL3: Xbox, PlayStation and Switch Pro.",
             Seg(() => config.Pads, v => { config.Pads = v; config.Save(); RestartPads(); }, null,
-                ("sdl", "Toutes", true, "SDL3 : Xbox, DualShock 4, DualSense, Switch Pro, en USB ou Bluetooth"),
-                ("xinput", "Xbox seulement", true, "XInput : manettes Xbox et manettes virtuelles (DS4Windows, BetterJoy…)")));
+                ("sdl", "All", true, "SDL3: Xbox, DualShock 4, DualSense, Switch Pro, USB or Bluetooth"),
+                ("xinput", "Xbox only", true, "XInput: Xbox controllers and virtual ones (DS4Windows, BetterJoy…)")));
 
-        Row(RowPerf, "Panneau de performances au démarrage", "Le même que F9 : images par seconde, temps d'image, mémoire.",
+        // Launcher
+        Row(RowPerf, "Performance panel at start", "The same as F9: frames per second, frame time, memory.",
             Switch(() => config.PerfPanel, v => { config.PerfPanel = v; config.Save(); }));
-        Row(RowClose, "Fermer le lanceur quand le jeu démarre", "Le jeu ne dépend pas du lanceur.",
+        Row(RowClose, "Close the launcher when the game starts", "The game does not need the launcher, but F12 screenshots and session times do.",
             Switch(() => config.CloseOnStart, v => { config.CloseOnStart = v; config.Save(); }));
+        Row(RowUpdates, "Check for updates at start", "Asks GitHub for the latest release. Nothing is installed without your click.",
+            Switch(() => config.CheckUpdates, v => { config.CheckUpdates = v; config.Save(); }));
 
         FgEnabled();
         Summary();
         RestartPads();
+    }
+
+    void BuildSectionLinks()
+    {
+        foreach (FrameworkElement card in Cards.Children)
+        {
+            var name = card.Tag as string ?? "";
+            var b = new Button { Content = name, Style = (Style)Application.Current.Resources["Link"], Foreground = (Brush)Application.Current.Resources["Muted"], Margin = new Thickness(0, 0, 0, 12), FontSize = 13.5 };
+            b.MouseEnter += (_, _) => b.Foreground = (Brush)Application.Current.Resources["Text"];
+            b.MouseLeave += (_, _) => b.Foreground = (Brush)Application.Current.Resources["Muted"];
+            b.Click += (_, _) =>
+            {
+                var at = card.TransformToAncestor(Cards).Transform(new Point(0, 0)).Y;
+                SettingsScroll.ScrollToVerticalOffset(at);
+            };
+            SectionLinks.Children.Add(b);
+        }
+    }
+
+    void BuildKeys()
+    {
+        var keys = new (string key, string what)[]
+        {
+            ("F12", "Screenshot (saved by the launcher, which must stay open)"),
+            ("F9", "Performance panel"),
+            ("F10", "larp's settings menu"),
+            ("F7", "First-person view"),
+            ("Alt+Enter", "Full screen / window"),
+        };
+        KeysGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
+        KeysGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        for (int i = 0; i < keys.Length; i++)
+        {
+            KeysGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var k = new Border
+            {
+                Background = (Brush)Application.Current.Resources["Surface2"],
+                BorderBrush = (Brush)Application.Current.Resources["Stroke"],
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(8, 2, 8, 2),
+                Margin = new Thickness(0, 4, 0, 4),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Child = new TextBlock { Text = keys[i].key, FontSize = 12, FontWeight = FontWeights.SemiBold },
+            };
+            var t = new TextBlock { Text = keys[i].what, FontSize = 13, Foreground = (Brush)Application.Current.Resources["Muted"], VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetRow(k, i);
+            Grid.SetRow(t, i);
+            Grid.SetColumn(t, 1);
+            KeysGrid.Children.Add(k);
+            KeysGrid.Children.Add(t);
+        }
     }
 
     void FgEnabled()
@@ -345,61 +440,35 @@ public partial class MainWindow : Window
         foreach (var b in pacingButtons) b.IsEnabled = c.Fg != "off" && c.Upscaler != "off";
     }
 
+    /// <summary>The setup the game will start with, in one line.</summary>
+    string SetupText()
+    {
+        var parts = new List<string>
+        {
+            c.Fps == "default" ? "Game FPS" : $"{c.Fps} FPS",
+            c.Upscaler == "off" ? "No FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => $"DLSS FG {Times()}", "xess" => $"XeSS FG {Times()}", _ => "No FG" },
+            c.Upscaler == "off" ? "Game upscaler" : $"{c.Upscaler.ToUpperInvariant()} {ModeName()}",
+            c.Res == "default" ? "Game resolution" : c.Res.Replace("x", "×"),
+        };
+        if (config.FrameWarp == "4") parts.Add("Frame Warp");
+        if (!config.Fullscreen) parts.Add("Windowed");
+        return string.Join(" · ", parts);
+
+        string Times() => c.Times == "auto" ? "Auto" : c.Times;
+        string ModeName() => c.Mode switch { "quality" => "Quality", "balanced" => "Balanced", "performance" => "Performance", "ultra performance" => "Ultra perf.", _ => c.Mode };
+    }
+
     void Summary()
     {
-        Chips.Children.Clear();
-        void Chip(string text)
-        {
-            Chips.Children.Add(new Border
-            {
-                CornerRadius = new CornerRadius(8),
-                Background = new SolidColorBrush(Color.FromArgb(0x22, 0xFF, 0xFF, 0xFF)),
-                BorderBrush = new SolidColorBrush(Color.FromArgb(0x30, 0xFF, 0xFF, 0xFF)),
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10, 4, 10, 4),
-                Margin = new Thickness(0, 0, 6, 6),
-                Child = new TextBlock { Text = text, FontSize = 12 },
-            });
-        }
-        Chip(c.Fps == "default" ? "FPS du jeu" : $"{c.Fps} FPS");
-        Chip(c.Upscaler == "off" ? "Sans FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => $"DLSS FG {(c.Times == "auto" ? "Auto" : c.Times)}", "xess" => $"XeSS FG {(c.Times == "auto" ? "Auto" : c.Times)}", _ => "Sans FG" });
-        if (c.Upscaler != "off" && c.Fg != "off" && c.More("frame_pacing") is not ("off" or "default"))
-            Chip(c.More("frame_pacing") == "auto" ? "Cadence auto" : $"Tenu {c.More("frame_pacing")}");
-        if (c.Upscaler != "off" && c.Fg != "off" && config.CardPace is "12" or "8") Chip(config.CardPace == "8" ? "Latence FG minimale" : "Latence FG réduite");
-        if (config.FrameWarp == "4") Chip("Reflex 2 · 4°");
-        Chip(c.Vsync ? "VSync" : "Sans VSync");
-        Chip(config.Fullscreen ? "Plein écran" : "Fenêtré");
-        if (NvHeap.Last.Known) Chip($"Tas {(NvHeap.Last.Mb == 0 ? 512 : NvHeap.Last.Mb)} Mio");
-        if (config.StreamBudgetMb > 0) Chip($"Streaming {config.StreamBudgetMb} Mo");
-        Chip(GameLanguage());
-        Chip((c.Res == "default" ? "Résolution du jeu" : c.Res.Replace("x", "×")) + (c.Upscaler == "off" ? "" : $" · {c.Upscaler.ToUpperInvariant()}"));
+        SetupLine.Text = SetupText();
     }
-
-    /// <summary>The title takes the language of Windows (its crash report here: "System Language: French").</summary>
-    static string GameLanguage()
-    {
-        // Asked of Windows itself: the launcher is built without culture data, so .NET's own culture
-        // is the invariant one whatever the system's language.
-        return (GetUserDefaultUILanguage() & 0x3FF) switch
-        {
-            0x0C => "VF",
-            0x09 => "Anglais",
-            0x0A => "Espagnol",
-            0x07 => "Allemand",
-            0x10 => "Italien",
-            0x16 => "Portugais",
-            _ => "Langue de Windows",
-        };
-    }
-
-    [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern ushort GetUserDefaultUILanguage();
 
     // ---- NVIDIA's shader heap ----
 
     /// <summary>Reads the driver's setting and the card off the window's thread, then shows them.</summary>
     async void ReadHeap()
     {
-        var (state, found) = await System.Threading.Tasks.Task.Run(() => (NvHeap.Read(config), NvHeap.FindCard()));
+        var (state, found) = await Task.Run(() => (NvHeap.Read(config), NvHeap.FindCard()));
         card = found;
         ShowHeap(state, "");
     }
@@ -414,13 +483,13 @@ public partial class MainWindow : Window
             b.IsChecked = state.Known && (string)b.Tag == state.Mb.ToString();
         }
         heapShown = true;
-        string advice = card is null ? "" : $" Conseillé pour ta {card.Name} ({card.MemoryMb / 1024.0:0.#} Go) : {card.Advised} Mio.";
+        string advice = card is null ? "" : $" Advised for your {card.Name} ({card.MemoryMb / 1024.0:0.#} GB): {card.Advised} MiB.";
         string color;
         if (error.Length > 0) { HeapNote.Text = error; color = "Bad"; }
-        else if (!state.Known) { HeapNote.Text = $"Le pilote NVIDIA ne répond pas ({state.Detail}) : rien à régler sur une carte AMD ou Intel."; color = "Faint"; }
-        else if (state.Mb == 0) { HeapNote.Text = "512 Mio, le défaut du pilote : trop peu pour le jeu." + advice; color = "Warn"; }
-        else if (card is not null && state.Mb != card.Advised) { HeapNote.Text = $"{state.Mb} Mio en place." + advice + " Compte au prochain lancement du jeu."; color = "Warn"; }
-        else { HeapNote.Text = $"{state.Mb} Mio en place pour larp.exe" + (card is null ? "." : $", la valeur conseillée pour ta {card.Name}.") + " Compte au prochain lancement du jeu."; color = "Good"; }
+        else if (!state.Known) { HeapNote.Text = $"The NVIDIA driver does not answer ({state.Detail}): nothing to set on an AMD or Intel card."; color = "Faint"; }
+        else if (state.Mb == 0) { HeapNote.Text = "512 MiB, the driver's default: too little for the game." + advice; color = "Warn"; }
+        else if (card is not null && state.Mb != card.Advised) { HeapNote.Text = $"{state.Mb} MiB set." + advice + " Takes effect at the next start."; color = "Warn"; }
+        else { HeapNote.Text = $"{state.Mb} MiB set for larp.exe" + (card is null ? "." : $", the advised value for your {card.Name}.") + " Takes effect at the next start."; color = "Good"; }
         HeapDot.Fill = (Brush)Application.Current.Resources[color];
         Summary();
     }
@@ -433,9 +502,9 @@ public partial class MainWindow : Window
         if (mb == NvHeap.Last.Mb) return;
         heapBusy = true;
         foreach (var b in heapButtons) b.IsEnabled = false;
-        HeapNote.Text = "Windows demande l'accord d'un administrateur…";
+        HeapNote.Text = "Windows is asking for administrator approval…";
         HeapDot.Fill = (Brush)Application.Current.Resources["Warn"];
-        var (state, error) = await System.Threading.Tasks.Task.Run(() => NvHeap.Set(config, mb));
+        var (state, error) = await Task.Run(() => NvHeap.Set(config, mb));
         heapBusy = false;
         ShowHeap(state, error);
     }
@@ -452,13 +521,13 @@ public partial class MainWindow : Window
     {
         if (pads is null)
         {
-            PadsNote.Text = "Le jeu tient les manettes pendant qu'il tourne.";
+            PadsNote.Text = "The game holds the controllers while it runs.";
             PadsList.ItemsSource = null;
             PadsEmpty.Visibility = Visibility.Collapsed;
             return;
         }
         var (names, note) = pads.Now;
-        PadsNote.Text = note.Length > 0 ? $"Vu par {note}" : "Recherche…";
+        PadsNote.Text = note.Length > 0 ? $"Seen by {note}" : "Searching…";
         if (!(PadsList.ItemsSource is List<string> old && old.SequenceEqual(names))) PadsList.ItemsSource = names;
         PadsEmpty.Visibility = names.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -469,73 +538,560 @@ public partial class MainWindow : Window
     {
         var checks = Checks.Run(config);
         ChecksList.ItemsSource = checks.Select(c => new CheckRow(
-            c.Name + (c.Ok ? "" : " : " + (c.Miss ?? (c.Needed ? "manquant" : "absent"))),
+            c.Name + (c.Ok ? "" : ": " + (c.Miss ?? (c.Needed ? "missing" : "not found"))),
             (Brush)Application.Current.Resources[c.Ok ? "Good" : c.Needed ? "Bad" : "Warn"],
             c.Detail)).ToList();
         bool ready = checks.All(c => c.Ok || !c.Needed);
         bool running = Game.Running().Length > 0;
+        var missing = checks.Where(c => c.Needed && !c.Ok).Select(c => c.Name).ToList();
+        var optional = checks.Count(c => !c.Needed && !c.Ok);
+        if (missing.Count > 0)
+        {
+            SetupTitle.Text = "Missing files";
+            SetupDot.Fill = (Brush)Application.Current.Resources["Bad"];
+            SetupLine.Text = string.Join(", ", missing);
+            SetupLink.Content = "See checks";
+        }
+        else
+        {
+            SetupTitle.Text = optional > 0 ? $"Ready · {optional} optional missing" : "All set";
+            SetupDot.Fill = (Brush)Application.Current.Resources[optional > 0 ? "Warn" : "Good"];
+            Summary();
+            SetupLink.Content = "Settings";
+        }
 
         if (running)
         {
             runningSince ??= DateTime.Now;
             starting = false;
             if (pads is not null) { pads.Dispose(); pads = null; }
+            Hotkey(true);
             var t = DateTime.Now - runningSince.Value;
-            SetStatus($"En jeu depuis {(int)t.TotalMinutes:00}:{t.Seconds:00}", "Warn", pulse: true);
-            PlayText.Text = "EN JEU";
+            SetStatus("Playing", $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00} · F12 takes a screenshot", "Warn");
+            PlayText.Text = "Running";
+            PlayIcon.Text = "\uE769";
             PlayButton.IsEnabled = false;
             RunningButtons.Visibility = Visibility.Visible;
         }
         else
         {
+            Hotkey(false);
             if (runningSince is not null)
             {
                 runningSince = null;
                 Log.Line("the game ended");
                 // larp's own menu may have changed the files while it ran.
                 Reload();
-                SetStatus("Partie terminée. Le journal est dans Journaux.", "Good", pulse: false);
+                SetStatus("Session ended", "Your play time is in Sessions.", "Good");
                 RestartPads();
+                ShowHome();
             }
             else if (starting)
             {
-                SetStatus("Démarrage…", "Warn", pulse: true);
+                SetStatus("Starting…", "larp opens its window in a few seconds.", "Warn");
             }
             else if (!ready)
             {
-                SetStatus("Il manque de quoi lancer : voir la liste en bas.", "Bad", pulse: false);
+                SetStatus("Can't start yet", "Missing: " + string.Join(", ", missing), "Bad");
             }
-            else if (StatusText.Text.StartsWith("En jeu") || StatusText.Text.StartsWith("Il manque"))
+            else if (StatusText.Text is "Playing" or "Can't start yet" or "Ready")
             {
-                SetStatus("Prêt", "Good", pulse: false);
+                SetStatus("Ready", LastPlayed(), "Good");
             }
-            PlayText.Text = starting ? "DÉMARRAGE…" : "JOUER";
+            PlayText.Text = starting ? "Starting…" : "Play";
+            PlayIcon.Text = "\uF5B0";
             PlayButton.IsEnabled = ready && !starting;
             RunningButtons.Visibility = Visibility.Collapsed;
         }
+        SideState.Text = running ? "Playing" : ready ? "Ready" : "Files missing";
+        SideDot.Fill = (Brush)Application.Current.Resources[running ? "Warn" : ready ? "Good" : "Bad"];
         ShowPads();
     }
 
-    bool pulsing;
+    string lastPlayed = "";
+    string LastPlayed() => lastPlayed;
 
-    void SetStatus(string text, string color, bool pulse)
+    void SetStatus(string text, string sub, string color)
     {
         StatusText.Text = text;
+        SubStatus.Text = sub;
         StatusDot.Fill = (Brush)Application.Current.Resources[color];
-        if (pulse == pulsing) return;
-        pulsing = pulse;
-        if (pulse)
+    }
+
+    // ---- pages ----
+
+    void OnNav(object sender, RoutedEventArgs e)
+    {
+        if (Pages is null) return;
+        var tag = (string)((FrameworkElement)sender).Tag;
+        FrameworkElement page = tag switch
         {
-            var a = new DoubleAnimation(1, 1.8, TimeSpan.FromSeconds(0.8)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = new SineEase() };
-            DotScale.BeginAnimation(ScaleTransform.ScaleXProperty, a);
-            DotScale.BeginAnimation(ScaleTransform.ScaleYProperty, a);
+            "shots" => PageShots,
+            "sessions" => PageSessions,
+            "settings" => PageSettings,
+            "updates" => PageUpdates,
+            _ => PageHome,
+        };
+        foreach (FrameworkElement p in Pages.Children) p.Visibility = p == page ? Visibility.Visible : Visibility.Collapsed;
+        page.Opacity = 0;
+        page.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(160)));
+        if (tag == "shots") ShowShots();
+        if (tag == "sessions") ShowSessions();
+        if (tag == "home") ShowHome();
+    }
+
+    void Go(RadioButton nav) => nav.IsChecked = true;
+    void OnGoSessions(object sender, RoutedEventArgs e) => Go(NavSessions);
+    void OnGoShots(object sender, RoutedEventArgs e) => Go(NavShots);
+    void OnGoSettings(object sender, RoutedEventArgs e) => Go(NavSettings);
+
+    // ---- home ----
+
+    readonly List<(BitmapSource pic, string label)> bannerPics = new();
+    int bannerAt;
+    bool bannerOnA;
+    readonly DispatcherTimer bannerTick = new() { Interval = TimeSpan.FromSeconds(9) };
+
+    void ClipBanner() => BannerClip.Rect = new Rect(0, 0, Banner.ActualWidth, Banner.ActualHeight);
+
+    /// <summary>The banner's pictures: the game's own splash art, then the player's latest screenshots.</summary>
+    async void LoadBanner()
+    {
+        var shots = Shots.List().Take(6).Select(f => f.FullName).ToList();
+        var cfg = config;
+        var pics = await Task.Run(() =>
+        {
+            var list = new List<(BitmapSource, string)>();
+            var art = Art.Splash(cfg);
+            if (art is not null) list.Add((art, ""));
+            foreach (var s in shots)
+            {
+                var b = Shots.Load(s, 1920);
+                if (b is not null) list.Add((b, "Screenshot · " + L.When(File.GetLastWriteTime(s))));
+            }
+            return list;
+        });
+        bannerPics.Clear();
+        bannerPics.AddRange(pics);
+        bannerAt = 0;
+        BannerEmpty.Visibility = bannerPics.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (bannerPics.Count == 0) { ArtA.Opacity = ArtB.Opacity = 0; return; }
+        ShowBanner(bannerPics[0]);
+        bannerTick.Stop();
+        bannerTick.Tick -= NextBanner;
+        bannerTick.Tick += NextBanner;
+        if (bannerPics.Count > 1) bannerTick.Start();
+    }
+
+    void NextBanner(object? s, EventArgs e)
+    {
+        if (bannerPics.Count < 2 || !IsActive && WindowState == WindowState.Minimized) return;
+        bannerAt = (bannerAt + 1) % bannerPics.Count;
+        ShowBanner(bannerPics[bannerAt]);
+    }
+
+    void ShowBanner((BitmapSource pic, string label) p)
+    {
+        var (show, hide) = bannerOnA ? (ArtB, ArtA) : (ArtA, ArtB);
+        bannerOnA = !bannerOnA;
+        show.Source = p.pic;
+        var d = TimeSpan.FromMilliseconds(700);
+        show.BeginAnimation(OpacityProperty, new DoubleAnimation(1, d));
+        hide.BeginAnimation(OpacityProperty, new DoubleAnimation(0, d));
+        ArtLabel.Visibility = p.label.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        ArtLabelText.Text = p.label;
+    }
+
+    List<Session> sessions = new();
+
+    void ShowHome()
+    {
+        sessions = Sessions.Scan(config.LogDir);
+        var total = TimeSpan.FromTicks(sessions.Sum(s => s.Length.Ticks));
+        HomeTotal.Text = L.Duration(total);
+        if (sessions.Count > 0)
+        {
+            var last = sessions[0];
+            HomeLast.Text = $"{sessions.Count} session{(sessions.Count == 1 ? "" : "s")} · last {L.Ago(last.Start)}";
+            lastPlayed = $"Last played {L.Ago(last.Start)} for {L.Duration(last.Length)}";
         }
         else
         {
-            DotScale.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-            DotScale.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            HomeLast.Text = "No session yet";
+            lastPlayed = "Press Play to start the game.";
+        }
+        if (StatusText.Text == "Ready") SubStatus.Text = lastPlayed;
+
+        HomeShots.Children.Clear();
+        var shots = Shots.List().Take(3).ToList();
+        HomeShotsEmpty.Visibility = shots.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var f in shots) HomeShots.Children.Add(Thumb(f, shots.Select(x => x.FullName).ToList(), 0, 6));
+    }
+
+    /// <summary>A screenshot tile; its picture is decoded off the window's thread.</summary>
+    Button Thumb(FileInfo f, List<string> all, double width, double gap)
+    {
+        var img = new Image { Stretch = Stretch.UniformToFill };
+        var holder = new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            Background = (Brush)Application.Current.Resources["Surface2"],
+            ClipToBounds = true,
+            Child = img,
+        };
+        holder.SizeChanged += (_, _) => holder.Clip = new RectangleGeometry(new Rect(0, 0, holder.ActualWidth, holder.ActualHeight), 8, 8);
+        var b = new Button { Style = (Style)Application.Current.Resources["Tile"], Content = holder, Margin = new Thickness(0, 0, gap, gap), ToolTip = L.When(f.LastWriteTime) };
+        if (width > 0) { holder.Width = width; holder.Height = width * 9 / 16; }
+        var path = f.FullName;
+        b.Click += (_, _) => OpenViewer(all, all.IndexOf(path));
+        _ = Task.Run(() => Shots.Load(path, 480)).ContinueWith(t => { if (t.Result is not null) img.Source = t.Result; }, TaskScheduler.FromCurrentSynchronizationContext());
+        return b;
+    }
+
+    // ---- screenshots ----
+
+    List<string> shotPaths = new();
+
+    void ShowShots()
+    {
+        var files = Shots.List();
+        shotPaths = files.Select(f => f.FullName).ToList();
+        ShotsCount.Text = files.Count == 0 ? "" : $"{files.Count} picture{(files.Count == 1 ? "" : "s")} · F12 in game takes one";
+        ShotsEmpty.Visibility = files.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        var items = new List<UIElement>();
+        foreach (var f in files)
+        {
+            var tile = new StackPanel { Margin = new Thickness(0, 0, 0, 6) };
+            tile.Children.Add(Thumb(f, shotPaths, 300, 14));
+            tile.Children.Add(new TextBlock { Text = L.When(f.LastWriteTime), Style = (Style)Application.Current.Resources["Caption"], Margin = new Thickness(2, -6, 0, 12) });
+            items.Add(tile);
+        }
+        ShotsGrid.ItemsSource = items;
+    }
+
+    void OnOpenShots(object sender, RoutedEventArgs e)
+    {
+        Directory.CreateDirectory(Shots.Dir);
+        Process.Start(new ProcessStartInfo("explorer.exe", $"\"{Shots.Dir}\"") { UseShellExecute = true });
+    }
+
+    List<string> viewerList = new();
+    int viewerAt;
+
+    void OpenViewer(List<string> list, int at)
+    {
+        if (list.Count == 0) return;
+        viewerList = list;
+        viewerAt = Math.Clamp(at, 0, list.Count - 1);
+        Viewer.Visibility = Visibility.Visible;
+        Viewer.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(140)));
+        ShowViewer();
+        Focus();
+    }
+
+    void ShowViewer()
+    {
+        var p = viewerList[viewerAt];
+        ViewerImage.Source = Shots.Load(p, 0);
+        ViewerTitle.Text = Path.GetFileName(p);
+        ViewerSub.Text = File.Exists(p) ? $"{L.When(File.GetLastWriteTime(p))} · {viewerAt + 1} of {viewerList.Count}" : "";
+    }
+
+    void OnViewerPrev(object? sender, RoutedEventArgs? e) { if (viewerList.Count > 1) { viewerAt = (viewerAt - 1 + viewerList.Count) % viewerList.Count; ShowViewer(); } }
+    void OnViewerNext(object? sender, RoutedEventArgs? e) { if (viewerList.Count > 1) { viewerAt = (viewerAt + 1) % viewerList.Count; ShowViewer(); } }
+    void OnViewerClose(object? sender, RoutedEventArgs? e) { Viewer.Visibility = Visibility.Collapsed; ViewerImage.Source = null; }
+
+    void OnViewerCopy(object sender, RoutedEventArgs e)
+    {
+        if (ViewerImage.Source is BitmapSource b) { Clipboard.SetImage(b); ShowToast("Copied to the clipboard"); }
+    }
+
+    void OnViewerReveal(object sender, RoutedEventArgs e)
+    {
+        var p = viewerList[viewerAt];
+        Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{p}\"") { UseShellExecute = true });
+    }
+
+    void OnViewerDelete(object sender, RoutedEventArgs e)
+    {
+        var p = viewerList[viewerAt];
+        if (MessageBox.Show(this, $"Delete {Path.GetFileName(p)}?", "Delete screenshot", MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+        try
+        {
+            ViewerImage.Source = null;
+            File.Delete(p);
+            Log.Line($"screenshot deleted: {p}");
+        }
+        catch (Exception ex) { ShowToast("Not deleted: " + ex.Message); return; }
+        viewerList.RemoveAt(viewerAt);
+        ShowShots();
+        ShowHome();
+        LoadBanner();
+        if (viewerList.Count == 0) { OnViewerClose(null, null); return; }
+        viewerAt = Math.Min(viewerAt, viewerList.Count - 1);
+        ShowViewer();
+    }
+
+    void OnKey(object sender, KeyEventArgs e)
+    {
+        if (Viewer.Visibility != Visibility.Visible) return;
+        if (e.Key == Key.Escape) OnViewerClose(null, null);
+        else if (e.Key == Key.Left) OnViewerPrev(null, null);
+        else if (e.Key == Key.Right) OnViewerNext(null, null);
+        else if (e.Key == Key.Delete) OnViewerDelete(this, new RoutedEventArgs());
+        else return;
+        e.Handled = true;
+    }
+
+    void ShowToast(string text)
+    {
+        ToastText.Text = text;
+        var a = new DoubleAnimationUsingKeyFrames();
+        a.KeyFrames.Add(new LinearDoubleKeyFrame(1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(150))));
+        a.KeyFrames.Add(new LinearDoubleKeyFrame(1, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(2200))));
+        a.KeyFrames.Add(new LinearDoubleKeyFrame(0, KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(2500))));
+        Toast.BeginAnimation(OpacityProperty, a);
+    }
+
+    // ---- F12 screenshots ----
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+    bool hotkeyOn;
+    const int HotkeyId = 0x5243;
+
+    /// <summary>F12 belongs to the launcher while the game runs, and to nobody else's otherwise.</summary>
+    void Hotkey(bool on)
+    {
+        if (on == hotkeyOn) return;
+        var h = new WindowInteropHelper(this).Handle;
+        if (h == IntPtr.Zero) return;
+        if (on)
+        {
+            // MOD_NOREPEAT, VK_F12.
+            hotkeyOn = RegisterHotKey(h, HotkeyId, 0x4000, 0x7B);
+            if (!hotkeyOn) Log.Line("F12 not registered: another program holds it");
+        }
+        else
+        {
+            UnregisterHotKey(h, HotkeyId);
+            hotkeyOn = false;
         }
     }
+
+    IntPtr Hook(IntPtr hwnd, int msg, IntPtr w, IntPtr l, ref bool handled)
+    {
+        // WM_HOTKEY
+        if (msg == 0x0312 && w.ToInt32() == HotkeyId)
+        {
+            handled = true;
+            TakeScreenshot();
+        }
+        return IntPtr.Zero;
+    }
+
+    void TakeScreenshot()
+    {
+        var win = Game.MainWindow();
+        if (win == IntPtr.Zero) return;
+        try
+        {
+            var path = Shots.Capture(win);
+            if (path is null) { Log.Line("screenshot: nothing captured"); return; }
+            System.Media.SystemSounds.Asterisk.Play();
+            ShowToast("Screenshot saved");
+            LoadBanner();
+        }
+        catch (Exception e) { Log.Line($"screenshot failed: {e.Message}"); }
+    }
+
+    // ---- sessions ----
+
+    void ShowSessions()
+    {
+        sessions = Sessions.Scan(config.LogDir);
+        var total = TimeSpan.FromTicks(sessions.Sum(s => s.Length.Ticks));
+        StatTotal.Text = L.Duration(total);
+        StatCount.Text = sessions.Count.ToString();
+        StatLongest.Text = sessions.Count == 0 ? "—" : L.Duration(sessions.Max(s => s.Length));
+        var weekAgo = DateTime.Now.Date.AddDays(-6);
+        StatWeek.Text = L.Duration(TimeSpan.FromTicks(sessions.Where(s => s.Start >= weekAgo).Sum(s => s.Length.Ticks)));
+
+        // The last 14 days, one bar each.
+        Chart.Children.Clear(); Chart.ColumnDefinitions.Clear();
+        ChartDays.Children.Clear(); ChartDays.ColumnDefinitions.Clear();
+        var days = Enumerable.Range(0, 14).Select(i => DateTime.Now.Date.AddDays(i - 13)).ToList();
+        var per = days.Select(d => TimeSpan.FromTicks(sessions.Where(s => s.Start.Date == d).Sum(s => s.Length.Ticks))).ToList();
+        double max = Math.Max(per.Max(t => t.TotalMinutes), 60);
+        for (int i = 0; i < days.Count; i++)
+        {
+            Chart.ColumnDefinitions.Add(new ColumnDefinition());
+            ChartDays.ColumnDefinitions.Add(new ColumnDefinition());
+            var mins = per[i].TotalMinutes;
+            var h = mins <= 0 ? 2 : Math.Max(4, 130 * mins / max);
+            var bar = new Border
+            {
+                Height = h,
+                Margin = new Thickness(5, 0, 5, 0),
+                CornerRadius = new CornerRadius(3, 3, 0, 0),
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Background = (Brush)Application.Current.Resources[mins > 0 ? "Accent" : "Surface2"],
+                ToolTip = $"{L.Day(days[i])} {days[i].Day}: {(mins > 0 ? L.Duration(per[i]) : "no play")}",
+            };
+            var scale = new ScaleTransform(1, 0);
+            bar.RenderTransformOrigin = new Point(0.5, 1);
+            bar.RenderTransform = scale;
+            scale.BeginAnimation(ScaleTransform.ScaleYProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(320)) { BeginTime = TimeSpan.FromMilliseconds(18 * i), EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+            Grid.SetColumn(bar, i);
+            Chart.Children.Add(bar);
+            if (mins > 0)
+            {
+                var v = new TextBlock { Text = L.Duration(per[i]), FontSize = 11, Foreground = (Brush)Application.Current.Resources["Muted"], HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, h + 4) };
+                Grid.SetColumn(v, i);
+                Chart.Children.Add(v);
+            }
+            var label = new TextBlock
+            {
+                Text = i == 13 ? "Today" : $"{L.Day(days[i])} {days[i].Day}",
+                FontSize = 11,
+                Foreground = (Brush)Application.Current.Resources[i == 13 ? "Text" : "Faint"],
+                HorizontalAlignment = HorizontalAlignment.Center,
+            };
+            Grid.SetColumn(label, i);
+            ChartDays.Children.Add(label);
+        }
+
+        // The list.
+        SessionList.Children.Clear();
+        SessionsEmpty.Visibility = sessions.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var s in sessions.Take(60))
+        {
+            var row = new Grid { Margin = new Thickness(0, 0, 0, 0) };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(190) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var when = new TextBlock { Text = L.When(s.Start), FontSize = 13, VerticalAlignment = VerticalAlignment.Center };
+            var len = new TextBlock { Text = L.Duration(s.Length), FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+            var setup = new TextBlock { Text = s.Setup.Length > 0 ? s.Setup : $"until {s.End:HH:mm}", FontSize = 12.5, Foreground = (Brush)Application.Current.Resources["Muted"], VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+            Grid.SetColumn(len, 1);
+            Grid.SetColumn(setup, 2);
+            row.Children.Add(when);
+            row.Children.Add(len);
+            row.Children.Add(setup);
+            if (File.Exists(s.Log))
+            {
+                var log = new Button { Content = "Log", Style = (Style)Application.Current.Resources["Link"], Margin = new Thickness(16, 0, 0, 0) };
+                var file = s.Log;
+                log.Click += (_, _) => Process.Start(new ProcessStartInfo("notepad.exe", $"\"{file}\"") { UseShellExecute = true });
+                Grid.SetColumn(log, 3);
+                row.Children.Add(log);
+            }
+            SessionList.Children.Add(new Border
+            {
+                BorderBrush = (Brush)Application.Current.Resources["Stroke"],
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(0, 11, 0, 11),
+                Child = row,
+            });
+        }
+    }
+
+    // ---- updates ----
+
+    Updater.Release? latest;
+    CancellationTokenSource? download;
+
+    async void CheckUpdate(bool quiet)
+    {
+        UpdTitle.Text = "Checking for updates…";
+        UpdLine.Text = $"Installed: v{Updater.Show(Updater.Current)}";
+        UpdCheck.IsEnabled = false;
+        var (r, error) = await Updater.Latest();
+        UpdCheck.IsEnabled = true;
+        latest = r;
+        if (r is null)
+        {
+            UpdTitle.Text = "Couldn't check for updates";
+            UpdLine.Text = $"{error} Installed: v{Updater.Show(Updater.Current)}";
+            return;
+        }
+        UpdNotesCard.Visibility = Visibility.Visible;
+        UpdNotesTitle.Text = $"{r.Title} · {L.Date(r.Published)}";
+        UpdNotes.Text = Plain(r.Notes);
+        if (r.Version > Updater.Current)
+        {
+            UpdTitle.Text = $"Version {Updater.Show(r.Version)} is available";
+            UpdLine.Text = $"Installed: v{Updater.Show(Updater.Current)} · download {r.ZipSize / 1048576.0:0} MB. Your settings, saves, shader cache and screenshots are kept.";
+            UpdInstall.Visibility = Visibility.Visible;
+            UpdateBadge.Visibility = Visibility.Visible;
+            if (quiet) ShowToast($"Update {Updater.Show(r.Version)} available: see Updates");
+        }
+        else
+        {
+            UpdTitle.Text = "You're up to date";
+            UpdLine.Text = $"Installed: v{Updater.Show(Updater.Current)}, the latest release.";
+            UpdInstall.Visibility = Visibility.Collapsed;
+            UpdateBadge.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    /// <summary>Release notes without their Markdown marks.</summary>
+    static string Plain(string md)
+    {
+        var lines = md.Replace("\r", "").Split('\n').Select(l =>
+        {
+            var t = l.TrimStart('#', ' ');
+            if (l.TrimStart().StartsWith("- ")) t = "•  " + l.TrimStart()[2..];
+            return t.Replace("**", "").Replace("`", "");
+        });
+        return string.Join("\n", lines).Trim();
+    }
+
+    void OnCheckUpdate(object sender, RoutedEventArgs e) => CheckUpdate(quiet: false);
+
+    async void OnInstallUpdate(object sender, RoutedEventArgs e)
+    {
+        if (latest is null) return;
+        if (Game.Running().Length > 0) { UpdLine.Text = "Quit the game first: its files are in use."; return; }
+        UpdInstall.IsEnabled = false;
+        UpdCheck.IsEnabled = false;
+        UpdProgress.Visibility = Visibility.Visible;
+        UpdProgress.Value = 0;
+        download = new CancellationTokenSource();
+        try
+        {
+            var progress = new Progress<double>(p =>
+            {
+                UpdProgress.Value = p;
+                UpdLine.Text = $"Downloading… {p * 100:0} %";
+            });
+            var zip = await Updater.Download(latest, progress, download.Token);
+            UpdLine.Text = "Installing…";
+            pads?.Dispose();
+            pads = null;
+            var n = await Task.Run(() => Updater.Install(zip));
+            UpdLine.Text = $"{n} files updated. Restarting the launcher…";
+            config.Save();
+            await Task.Delay(800);
+            Updater.Restart();
+            Close();
+        }
+        catch (Exception ex)
+        {
+            Log.Line($"update failed: {ex}");
+            UpdLine.Text = "Update failed: " + ex.Message;
+            UpdInstall.IsEnabled = true;
+            UpdCheck.IsEnabled = true;
+            UpdProgress.Visibility = Visibility.Collapsed;
+            RestartPads();
+        }
+    }
+
+    static void Open(string url) => Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+    void OnOpenRelease(object sender, RoutedEventArgs e) => Open(latest?.Page ?? Updater.ReleasesPage);
+    void OnOpenReleases(object sender, RoutedEventArgs e) => Open(Updater.ReleasesPage);
+    void OnOpenSource(object sender, RoutedEventArgs e) => Open(Updater.SourcePage);
 
     // ---- actions ----
 
@@ -550,18 +1106,19 @@ public partial class MainWindow : Window
             pads?.Dispose();
             pads = null;
             lastLog = Game.Start(config);
+            Sessions.Started(lastLog, SetupText());
             if (config.CloseOnStart)
             {
-                await System.Threading.Tasks.Task.Delay(1500);
+                await Task.Delay(1500);
                 Close();
                 return;
             }
             // larp opens its window after a few seconds; the launcher steps aside.
-            for (int i = 0; i < 40 && Game.Running().Length == 0; i++) await System.Threading.Tasks.Task.Delay(250);
+            for (int i = 0; i < 40 && Game.Running().Length == 0; i++) await Task.Delay(250);
             if (Game.Running().Length == 0)
             {
                 starting = false;
-                SetStatus("larp ne s'est pas lancé : ouvre le journal (Journaux).", "Bad", pulse: false);
+                SetStatus("larp did not start", "Open the log in Settings › Launcher.", "Bad");
                 RestartPads();
                 return;
             }
@@ -571,7 +1128,7 @@ public partial class MainWindow : Window
         {
             starting = false;
             Log.Line($"start failed: {ex}");
-            SetStatus($"Échec du lancement : {ex.Message}", "Bad", pulse: false);
+            SetStatus("Start failed", ex.Message, "Bad");
             RestartPads();
         }
     }
@@ -580,7 +1137,7 @@ public partial class MainWindow : Window
 
     void OnCloseGame(object sender, RoutedEventArgs e)
     {
-        if (Game.Close() > 0) SetStatus("Fermeture du jeu (le cache est écrit en sortant)…", "Warn", pulse: true);
+        if (Game.Close() > 0) SetStatus("Closing the game…", "The shader cache is written on the way out.", "Warn");
     }
 
     void OnOpenLogs(object sender, RoutedEventArgs e)
@@ -593,35 +1150,13 @@ public partial class MainWindow : Window
     {
         if (File.Exists(config.SettingsFile))
             Process.Start(new ProcessStartInfo("notepad.exe", $"\"{config.SettingsFile}\"") { UseShellExecute = true });
+        else ShowToast("settings.ini is written at the first start");
     }
+
+    void OnOpenFolder(object sender, RoutedEventArgs e) =>
+        Process.Start(new ProcessStartInfo("explorer.exe", $"\"{AppContext.BaseDirectory.TrimEnd('\\')}\"") { UseShellExecute = true });
 
     void OnMinimize(object sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
+    void OnMaximize(object sender, RoutedEventArgs e) => WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
     void OnQuit(object sender, RoutedEventArgs e) => Close();
-
-    // ---- motion ----
-
-    void Animate()
-    {
-        void Drift(TranslateTransform t, double x, double y, double seconds)
-        {
-            var ease = new SineEase { EasingMode = EasingMode.EaseInOut };
-            t.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(0, x, TimeSpan.FromSeconds(seconds)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = ease });
-            t.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(0, y, TimeSpan.FromSeconds(seconds * 1.3)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, EasingFunction = ease });
-        }
-        Drift(Orb1Move, 60, 40, 9);
-        Drift(Orb2Move, -50, 70, 11);
-
-        // The cards come in one after the other.
-        int i = 0;
-        foreach (FrameworkElement card in Cards.Children)
-        {
-            var move = new TranslateTransform(0, 18);
-            card.RenderTransform = move;
-            card.Opacity = 0;
-            var delay = TimeSpan.FromMilliseconds(80 + 70 * i++);
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-            card.BeginAnimation(OpacityProperty, new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(380)) { BeginTime = delay });
-            move.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(18, 0, TimeSpan.FromMilliseconds(460)) { BeginTime = delay, EasingFunction = ease });
-        }
-    }
 }

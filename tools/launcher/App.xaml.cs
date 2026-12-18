@@ -39,6 +39,19 @@ public partial class App : Application
             catch (Exception ex) { Log.Line($"--start failed: {ex}"); Shutdown(3); }
             return;
         }
+        // `--capture <title>`: the screenshot code run on the first window whose title holds <title> (a check
+        // of Shots.Capture without the game). Exit code 0 and the picture's path in launcher.log, else 1.
+        int at = Array.IndexOf(e.Args, "--capture");
+        if (at >= 0 && at + 1 < e.Args.Length)
+        {
+            var config = Config.Load();
+            Log.Dir = config.LogDir;
+            var h = Game.FindWindow(e.Args[at + 1]);
+            var path = h == IntPtr.Zero ? null : Shots.Capture(h);
+            Log.Line($"--capture {e.Args[at + 1]}: {path ?? "nothing"}");
+            Shutdown(path is null ? 1 : 0);
+            return;
+        }
         base.OnStartup(e);
         new MainWindow().Show();
     }
