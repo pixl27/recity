@@ -302,6 +302,61 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
+/// Pages an asking of `crate::watch` found written, with their last writes,
+/// or the marks of its 2 MiB chunks (`LARP_COLD_SKIP`).
+type Noted = Vec<(usize, u64)>;
+
+thread_local! {
+    /// This thread's reusable lists ([`Scratch`]) for the writes askings find
+    /// and for their chunk marks: a refresh no longer makes and frees a list
+    /// per range it asks about (vodka v0.8.0 b86717595, #4270).
+    static WRITES_SCRATCH: std::cell::Cell<Noted> = const { std::cell::Cell::new(Vec::new()) };
+    static MARKS_SCRATCH: std::cell::Cell<Noted> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// One of this thread's reusable lists, empty when taken. It is moved out of
+/// its place, not borrowed there, so a use inside a use (title memory is read
+/// while a list is held, and a guard's handler may run) finds the place empty
+/// and gets a list of its own instead of a borrow panic. It goes back emptied
+/// when dropped, on an unwind too, and gives its memory up past
+/// `crate::host::KEEP_BYTES` (`crate::host::Reuse`), so one large range does
+/// not keep that much for good.
+struct Scratch {
+    list: Noted,
+    home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>,
+}
+
+impl Scratch {
+    fn take(home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>) -> Self {
+        // (A thread that is ending has no place any more: a list of its own.)
+        let list = home.try_with(std::cell::Cell::take).unwrap_or_default();
+        debug_assert!(list.is_empty());
+        Self { list, home }
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Noted;
+    fn deref(&self) -> &Noted {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut Noted {
+        &mut self.list
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        use crate::host::Reuse;
+        let mut list = std::mem::take(&mut self.list);
+        list.reuse();
+        let _ = self.home.try_with(|home| home.set(list));
+    }
+}
+
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
@@ -3339,18 +3394,21 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e) else {
+            let mut written = Scratch::take(&WRITES_SCRATCH);
+            let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 written
-                    .into_iter()
-                    .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|(page, _)| page)
+                    .iter()
+                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .map(|&(page, _)| page)
                     .collect()
             };
+            // Back before title memory is read below.
+            drop(written);
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
@@ -3554,7 +3612,8 @@ impl Shadow {
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes_marked(first, last, true, None) {
+                let mut written = Scratch::take(&WRITES_SCRATCH);
+                if let Some(now) = crate::watch::writes_marked_into(first, last, true, None, &mut written) {
                     if self.watched.load(Ordering::Relaxed) == 0 {
                         let _ = self.watched.compare_exchange(
                             0,
@@ -3586,6 +3645,7 @@ impl Shadow {
                     bytes += copied;
                     continue;
                 }
+                drop(written);
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             }
             // Not watched (or nothing asked): copied whole.
@@ -3673,14 +3733,15 @@ impl Shadow {
             }
 
             let skip = cold_skip();
-            let mut marks = Vec::new();
+            let mut written = Scratch::take(&WRITES_SCRATCH);
+            let mut marks = Scratch::take(&MARKS_SCRATCH);
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
 
             // Known guarded view spans go straight to guards without touching GetWriteWatch.
             if mode == WATCHED_GUARDED {
-                if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+                if let Some(now) =
+                    crate::watch::writes_guarded_marked_into(from, to, skip.then_some(&mut *marks), &mut written)
                 {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3708,8 +3769,8 @@ impl Shadow {
                 marks.clear();
             }
 
-            if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
+            if let Some(now) =
+                crate::watch::writes_marked_into(from, to, false, skip.then_some(&mut *marks), &mut written)
             {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -3749,8 +3810,8 @@ impl Shadow {
             }
 
             marks.clear();
-            if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+            if let Some(now) =
+                crate::watch::writes_guarded_marked_into(from, to, skip.then_some(&mut *marks), &mut written)
             {
                 self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -7975,5 +8036,58 @@ mod carded_tests {
         }
 
         writer.join().expect("writer completed");
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::{MARKS_SCRATCH, Scratch, WRITES_SCRATCH};
+
+    /// A list given back comes back empty with its memory, and the marks'
+    /// list is another one.
+    #[test]
+    fn a_scratch_list_comes_back_empty_with_its_memory() {
+        let mut list = Scratch::take(&WRITES_SCRATCH);
+        list.extend((0..100).map(|i| (i, 1)));
+        let (at, capacity) = (list.as_ptr(), list.capacity());
+        drop(list);
+        for _ in 0..3 {
+            let mut list = Scratch::take(&WRITES_SCRATCH);
+            assert!(list.is_empty());
+            assert_eq!((list.as_ptr(), list.capacity()), (at, capacity));
+            list.push((7, 7));
+        }
+        assert_eq!(Scratch::take(&MARKS_SCRATCH).capacity(), 0);
+    }
+
+    /// A use inside a use gets a list of its own (no borrow panic), and the
+    /// outer list is untouched by it.
+    #[test]
+    fn a_scratch_list_taken_inside_its_own_use_is_another_list() {
+        let mut outer = Scratch::take(&WRITES_SCRATCH);
+        outer.push((1, 10));
+        {
+            let mut inner = Scratch::take(&WRITES_SCRATCH);
+            assert!(inner.is_empty());
+            inner.push((2, 20));
+        }
+        outer.push((3, 30));
+        assert_eq!(outer[..], [(1, 10), (3, 30)]);
+    }
+
+    /// A list grown past KEEP_BYTES gives its memory up when it goes back,
+    /// on an unwind too.
+    #[test]
+    fn a_large_scratch_list_gives_its_memory_up() {
+        let big = crate::host::KEEP_BYTES / std::mem::size_of::<(usize, u64)>() + 1;
+        let result = std::panic::catch_unwind(|| {
+            let mut list = Scratch::take(&MARKS_SCRATCH);
+            list.resize(big, (0, 0));
+            panic!("unwinds with the list held");
+        });
+        assert!(result.is_err());
+        let list = Scratch::take(&MARKS_SCRATCH);
+        assert!(list.is_empty());
+        assert_eq!(list.capacity(), 0);
     }
 }
