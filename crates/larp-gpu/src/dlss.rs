@@ -2108,6 +2108,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             None => out,
         };
+        // Its host copy resolved before it is moved: resolving records the
+        // copy of a mask placed in another texture's memory in the layout
+        // the title states (as `crate::fsr` `with_dispatch_resources`).
+        let mask_input = match mask {
+            Mask::Pass { .. } => input(list, mask_title),
+            _ => None,
+        };
         // The mask readable for the evaluation where the title states it
         // otherwise, as `crate::fsr` moves it, and back right after: no
         // return between the two.
@@ -2118,10 +2125,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::barriers::title_transition(list, mask_title as usize, u32::MAX, from, to);
                 Some((from, to))
             }
-            _ => None,
-        };
-        let mask_input = match mask {
-            Mask::Pass { .. } => input(list, mask_title),
             _ => None,
         };
         let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
