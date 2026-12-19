@@ -24,6 +24,7 @@ mod pieces;
 mod poolfix;
 mod poolfull;
 mod recommend;
+mod recordfull;
 mod run;
 mod shader;
 mod startup_report;

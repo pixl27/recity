@@ -87,6 +87,12 @@ fn parse_config(value: Option<&str>) -> Result<Option<PoolConfig>, String> {
     }
 }
 
+/// Whether `LARP_RECORD_POOL` (`value`) turns the pools' growth off: also
+/// the full pool's guard (`crate::recordfull`).
+pub(crate) fn switched_off(value: Option<&str>) -> bool {
+    matches!(parse_config(value), Ok(None))
+}
+
 /// Computes a safe grown count strictly bounded by `MAX_RECORD_COUNT` and the
 /// extra slab bytes available for `stride`-byte entries. Never shrinks `stock`
 /// and leaves `stock == 0` untouched.

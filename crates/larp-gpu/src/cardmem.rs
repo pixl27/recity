@@ -298,13 +298,10 @@ pub(crate) fn share_pool() -> bool {
             Ok("0") => Some(false),
             _ => None,
         });
-    // By the first figures there are, and then for the run: the budget
+    // By the first usable figures, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
-        Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
-    })
+    ASKED.unwrap_or_else(|| cached_tight_budget(&BY_BUDGET, figures))
 }
 
 /// Whether the card's budget is under [`SHARE_UNDER`] (e.g. 8 GB GPUs),
@@ -312,9 +309,19 @@ pub(crate) fn share_pool() -> bool {
 /// pool blocks to curb heap slack and WDDM paging near the VRAM budget.
 pub(crate) fn tight_budget() -> bool {
     static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    match TIGHT.get() {
+    cached_tight_budget(&TIGHT, figures)
+}
+
+/// Whether the first usable budget `sample` gives is under
+/// [`SHARE_UNDER`], kept in `cache` for the run. A sample with a budget of
+/// 0 (none known yet) says nothing and is not kept: false until one is
+/// known. From vodka v0.8.0 25f7ef926 (its host-only upstream ports).
+fn cached_tight_budget(cache: &std::sync::OnceLock<bool>, sample: impl FnOnce() -> Option<Figures>) -> bool {
+    match cache.get() {
         Some(&tight) => tight,
-        None => figures().is_some_and(|f| *TIGHT.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => sample()
+            .filter(|f| f.budget != 0)
+            .is_some_and(|f| *cache.get_or_init(|| f.budget < SHARE_UNDER)),
     }
 }
 
@@ -435,7 +442,24 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::packs_on;
+    use super::{Figures, cached_tight_budget, packs_on};
+
+    #[test]
+    fn only_the_first_known_budget_is_kept() {
+        const GIB: u64 = 1 << 30;
+        let roomy = Figures { budget: 14 * GIB, system: 14 * GIB, used: 4 * GIB };
+        let unknown = Figures { budget: 0, system: 0, ..roomy };
+        let tight = Figures { budget: 7 * GIB, system: 7 * GIB, ..roomy };
+        for (first, expected) in [(roomy, false), (tight, true)] {
+            let cache = std::sync::OnceLock::new();
+            assert!(!cached_tight_budget(&cache, || None));
+            // A budget of 0 was kept as tight (0 < 10 GiB) for the run before.
+            assert!(!cached_tight_budget(&cache, || Some(unknown)));
+            assert_eq!(cache.get(), None);
+            assert_eq!(cached_tight_budget(&cache, || Some(first)), expected);
+            assert_eq!(cached_tight_budget(&cache, || panic!("a known budget is kept")), expected);
+        }
+    }
 
     #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {

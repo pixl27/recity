@@ -975,6 +975,39 @@ struct State {
     running: Vec<(u64, ThreadId)>,
     /// Each pad's left stick pushed at the last poll ([`stick_pushed_again`]).
     map_sticks: [bool; PADS],
+    /// The keys held at the last poll ([`key_pressed_again`]).
+    map_keys: Vec<u8>,
+}
+
+/// Whether a key went down this poll that was up at the last one: the
+/// keyboard wants the open map's cursor back (`mapmouse::pad_moved`), as a
+/// pushed stick does. A held key does not, nor a mouse button the host lists
+/// among the keys (virtual keys 1 to 6). From vodka v0.8.1 a2442c890.
+fn key_pressed_again(last: &mut Vec<u8>, keys: &[KeyState]) -> bool {
+    let again = keys
+        .iter()
+        .any(|k| !matches!(k.virtual_key, 1..=6) && !last.contains(&k.virtual_key));
+    last.clear();
+    last.extend(keys.iter().map(|k| k.virtual_key));
+    again
+}
+
+#[cfg(test)]
+#[test]
+fn a_new_key_takes_the_map_cursor_back_a_held_key_or_mouse_button_does_not() {
+    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
+    let mut last = Vec::new();
+    let down = key(0x28);
+    assert!(key_pressed_again(&mut last, &[down]));
+    // Held: not again.
+    assert!(!key_pressed_again(&mut last, &[down]));
+    // Another key while the first is held: again.
+    assert!(key_pressed_again(&mut last, &[down, key(b'W')]));
+    // Mouse buttons alone, newly pressed: never.
+    assert!(!key_pressed_again(&mut last, &[1, 2, 4, 5, 6].map(key)));
+    // Let go of everything, then the same key: again.
+    assert!(!key_pressed_again(&mut last, &[]));
+    assert!(key_pressed_again(&mut last, &[down]));
 }
 
 /// Whether a pad's left stick was pushed this poll after resting at the last
@@ -1072,6 +1105,7 @@ impl Hub {
                 pending: Vec::new(),
                 running: Vec::new(),
                 map_sticks: [true; PADS],
+                map_keys: Vec::new(),
             }),
             returned: Condvar::new(),
         }));
@@ -1229,7 +1263,9 @@ impl State {
         }
         // A stick pushed on the open map gives the map's cursor back to the
         // pad (the mouse had it, which pinned it where the mouse stood).
-        if stick_pushed_again(&mut self.map_sticks, &pads) {
+        // So does a newly pressed key (the keys move the map's cursor too).
+        let key_again = key_pressed_again(&mut self.map_keys, &keys);
+        if stick_pushed_again(&mut self.map_sticks, &pads) || key_again {
             crate::mapmouse::pad_moved();
         }
         if !keys.is_empty() {

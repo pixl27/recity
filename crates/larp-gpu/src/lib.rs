@@ -162,7 +162,7 @@ mod writers;
 
 pub use host::{
     WindowMessageHandler, alt_enter, ask_vsync, dispatch_presenter_message, on_alt_enter, on_every_report,
-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless, vsync_status,
+    on_failure, on_frame_thread, on_presenter_message, on_report, on_title_window_check, set_borderless, vsync_status,
 };
 pub use output_mode::{chosen_size, overscan, rendered_size, set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
