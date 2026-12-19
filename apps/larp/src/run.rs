@@ -288,6 +288,7 @@ pub fn run(
     // vehicle pool's list walks bounded (a freeze to the title's 30 s watchdog without).
     crate::jobpool::install(&hash, image.base());
     crate::poolfix::install(&hash, image.base());
+    crate::recordfull::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
     crate::vehfree::install(&hash, image.base(), image.info().size_of_image as usize);
     crate::pieces::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

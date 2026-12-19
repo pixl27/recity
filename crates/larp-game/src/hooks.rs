@@ -1425,6 +1425,7 @@ pub struct Hooks {
     pub job_pool: Option<JobPool>,
     pub record_pools: Option<RecordPools>,
     pub pool_full: Option<PoolFull>,
+    pub record_full: Option<RecordFull>,
     pub veh_free_list: Option<VehFreeList>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
@@ -2264,6 +2265,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         head_at: 0x20,
         empty: 0x1_FFFE,
     }),
+    record_full: Some(RecordFull {
+        // `mov [rsi],eax; mov rax,rdi` in FUN_144f3fad0, behind its lock.
+        taken: Function { rva: 0x4F3_FC06, entry: &[0x89, 0x06, 0x48, 0x89, 0xF8], rip_relative: &[] },
+        none: 0x6BA_7C30,
+    }),
     job_pool: Some(JobPool {
         // `call sub_1450CEF40` at title+0x5ADA160 in `sub_145ADA140`.
         size_lookup: CallSite { rva: 0x5AD_A160, bytes: [0xE8, 0xDB, 0x4D, 0x5F, 0xFF] },
@@ -2380,6 +2386,19 @@ mod tests {
     }
 
     #[test]
+    fn record_full_lies_in_the_allocator_after_the_rebuild() {
+        let h = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").unwrap();
+        let full = h.record_full.unwrap();
+        let rebuild = h.heap_events.unwrap().record_rebuild;
+        // Two whole instructions (`mov [rsi],eax; mov rax,rdi`), no RIP-relative operand.
+        assert_eq!(full.taken.entry, &[0x89, 0x06, 0x48, 0x89, 0xF8]);
+        assert!(full.taken.rip_relative.is_empty());
+        assert!(rebuild.rva + rebuild.entry.len() <= full.taken.rva);
+        // Before the caller's write at title+0x4F3FC13 that faults without it.
+        assert!(full.taken.rva + full.taken.entry.len() <= 0x4F3_FC13);
+    }
+
+    #[test]
     fn spatial_audio_init_prologue_meets_detour_invariants() {
         for h in HOOKS {
             let Some(s) = h.spatial_audio_init else { continue };
@@ -2427,6 +2446,21 @@ pub struct RecordPools {
     pub gpupool_count_lookup: Function,
     /// Index of the 32-byte GPU record pool in `DAT_146500890[0..24]` (stride 32).
     pub record32_pool_index: u32,
+}
+
+/// The record allocator's end when even the grown pool (`RecordPools`) is
+/// full (`apps/larp` `recordfull.rs`): with no record left it returns null
+/// and its caller writes the record there, `0xC0000005` writing `+0x10` at
+/// title+0x4F3FC13. From vodka v0.8.0 15449c1f3 (vodka #3802).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordFull {
+    /// In the allocator, behind its lock: `mov [rsi],eax` (the record's
+    /// index, to the caller) and `mov rax,rdi` (its address); with no
+    /// record left rdi is null here, and the record is written next.
+    pub taken: Function,
+    /// The index (u32) of the record that stands for none: made first,
+    /// what a set is created with, never given back.
+    pub none: usize,
 }
 
 /// A title pool whose take traps (`int3`) when its free list is empty or
