@@ -653,14 +653,16 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // In place: a range that starts at or before the end of the one kept
+    // before it joins it (vodka v0.8.0 d0456a4f3).
+    ranges.dedup_by(|next, kept| {
+        if next.0 > kept.1 {
+            return false;
         }
-    }
-    out
+        kept.1 = kept.1.max(next.1);
+        true
+    });
+    ranges
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -3496,7 +3498,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
+        let busy: Vec<(usize, usize)> = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3504,50 +3506,49 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        // The gaps around ranges shaders are writing, found once for every
+        // use below (vodka v0.8.0 d0456a4f3); the whole range when none.
+        let has_busy = !busy.is_empty();
+        let whole = [(from, to)];
+        let gaps;
+        let free: &[(usize, usize)] = if has_busy {
+            gaps = outside(from, to, busy);
+            &gaps
+        } else {
+            &whole
+        };
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
-        if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
+        if has_busy && crate::askwhy::on() {
+            let left: usize = free.iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
         // Diagnostics: the write-combined heap's bytes asked about, by
         // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
+            crate::wcheap::refresh(&self.held, free);
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
         if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
+            if let Some(bytes) = self.update_final(free) {
                 return bytes;
             }
         }
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let mut gaps = Vec::new();
-            let mut at = from;
-            for (a, e) in busy {
-                if a > at {
-                    gaps.push((at, a));
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                gaps.push((at, to));
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                GAPS[0].fetch_add(1, Ordering::Relaxed);
-                GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
-            }
-            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
+        if !has_busy {
+            return self.update_free(from, to);
         }
-        self.update_free(from, to)
+        // Around ranges shaders are writing: the gaps, each as below (in
+        // the world most submissions have such ranges; copying the gaps
+        // whole cost ~1 s per frame).
+        #[cfg(feature = "diagnostics")]
+        {
+            GAPS[0].fetch_add(1, Ordering::Relaxed);
+            GAPS[1].fetch_add(free.len() as u64, Ordering::Relaxed);
+        }
+        free.iter().map(|&(a, e)| self.update_free(a, e)).sum()
     }
 
     /// [`Shadow::update`] of `gaps` (in order, apart; where no shader
@@ -3561,7 +3562,7 @@ impl Shadow {
         let mut any = false;
         let mut bytes = 0;
         // The parts outside final ranges, each with its gap.
-        let mut pieces: Vec<(usize, usize, (usize, usize))> = Vec::new();
+        let mut pieces = smallvec::SmallVec::<[(usize, usize, (usize, usize)); 4]>::new();
         for &(from, to) in gaps {
             let once = |a: usize, b: usize| {
                 #[cfg(feature = "diagnostics")]
@@ -3606,7 +3607,7 @@ impl Shadow {
             while k < pieces.len() && pieces[k].2 == span && pieces[k].0 / PAGE <= (pieces[k - 1].1 - 1) / PAGE + 1 {
                 k += 1;
             }
-            let group: Vec<(usize, usize)> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
+            let group: smallvec::SmallVec<[(usize, usize); 4]> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
             i = k;
             let (first, last) = (group[0].0, group[group.len() - 1].1);
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
@@ -3932,14 +3933,30 @@ impl Shadow {
         if self.owned {
             return (0, 0, 0);
         }
-        let ranges = self.cut(ranges);
+        // One range inside the buffer is already cut and joined; with no
+        // shader writes, the ranges are all free (vodka v0.8.0 d0456a4f3).
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let cut;
+        let ranges = match ranges {
+            &[(a, b)] if a < b && a >= start && b <= end => ranges,
+            _ => {
+                cut = self.cut(ranges);
+                cut.as_slice()
+            }
+        };
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
         let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let gaps: Vec<(usize, usize)>;
+        let free: &[(usize, usize)] = if busy.is_empty() {
+            ranges
+        } else {
+            gaps = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+            &gaps
+        };
         let mut copied = 0;
-        for &(lo, hi) in &free {
+        for &(lo, hi) in free {
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
             let once = |a: usize, b: usize| {
@@ -8041,7 +8058,33 @@ mod carded_tests {
 
 #[cfg(test)]
 mod scratch_tests {
-    use super::{MARKS_SCRATCH, Scratch, WRITES_SCRATCH};
+    use super::{MARKS_SCRATCH, Scratch, WRITES_SCRATCH, joined, outside};
+
+    /// Joined in place: sorted, ranges that overlap or touch made one,
+    /// ranges apart kept apart, a range inside another absorbed.
+    #[test]
+    fn joined_in_place_merges_touching_and_overlapping_ranges() {
+        let ranges = vec![(50, 60), (10, 20), (20, 25), (12, 14), (30, 40), (35, 45), (60, 61), (70, 70)];
+        // 10..20 and 20..25 touch, 12..14 is inside: 10..25. 30..40 and
+        // 35..45 overlap: 30..45. 50..60 and 60..61 touch: 50..61. The empty
+        // 70..70 starts past 61 and stays.
+        assert_eq!(joined(ranges), vec![(10, 25), (30, 45), (50, 61), (70, 70)]);
+        assert_eq!(joined(Vec::new()), Vec::<(usize, usize)>::new());
+        assert_eq!(joined(vec![(5, 9)]), vec![(5, 9)]);
+    }
+
+    /// The gaps `Shadow::update` copies around shader writes, now found by
+    /// `outside`, are the ones its own loop found: busy ranges overlap the
+    /// asked range but may stick out of either end.
+    #[test]
+    fn outside_gives_the_gaps_around_busy_ranges() {
+        let (from, to) = (100, 200);
+        // Sticks out below, inside, overlapping another, sticks out above.
+        let busy = vec![(150, 170), (90, 110), (160, 175), (190, 230)];
+        assert_eq!(outside(from, to, busy), vec![(110, 150), (175, 190)]);
+        assert_eq!(outside(from, to, vec![(80, 250)]), Vec::<(usize, usize)>::new());
+        assert_eq!(outside(from, to, vec![(120, 130)]), vec![(100, 120), (130, 200)]);
+    }
 
     /// A list given back comes back empty with its memory, and the marks'
     /// list is another one.
