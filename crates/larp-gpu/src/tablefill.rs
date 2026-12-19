@@ -287,6 +287,29 @@ impl Persistent {
         let i = self.tables.partition_point(|t| t.start < table);
         self.tables.get(i).filter(|t| t.start == table).map(|t| t.index)
     }
+
+    /// Whether `[dst, end)` can meet a table at all.
+    #[inline]
+    fn near(&self, dst: u64, end: u64) -> bool {
+        end > self.low && dst < self.high
+    }
+
+    /// The tables `[dst, end)` meets. They are disjoint: from the last that
+    /// begins at or before `dst`.
+    fn met(&self, dst: u64, end: u64) -> impl Iterator<Item = &Table> {
+        let from = self.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
+        self.tables[from..].iter().take_while(move |t| t.start < end).filter(move |t| t.end > dst)
+    }
+
+    /// Moves the count of writes of each table `[dst, end)` meets (out of
+    /// line: [`written`] is asked for every view the title makes, and the
+    /// search's frame is set up only for a write near the tables).
+    #[inline(never)]
+    fn moved(&self, dst: u64, end: u64) {
+        for t in self.met(dst, end) {
+            self.writes[t.index as usize].fetch_add(1, Relaxed);
+        }
+    }
 }
 
 static PERSISTENT: OnceLock<Persistent> = OnceLock::new();
@@ -343,20 +366,63 @@ pub(crate) fn writes(i: u32) -> u64 {
 
 /// The device wrote the view descriptors `[dst, dst + len)` (bytes): each
 /// persistent table it meets has its count of writes moved.
+///
+/// Asked for every view the title makes: inlined into the caller down to the
+/// range check, the search out of line (vodka v0.8.0 aba9afc43).
+#[inline]
 pub(crate) fn written(dst: u64, len: u64) {
     let Some(p) = PERSISTENT.get() else {
         return;
     };
     let end = dst + len;
-    if end <= p.low || dst >= p.high {
-        return;
+    if p.near(dst, end) {
+        p.moved(dst, end);
     }
-    // Tables are disjoint: from the last that begins at or before `dst`.
-    let from = p.tables.partition_point(|t| t.start <= dst).saturating_sub(1);
-    for t in p.tables[from..].iter().take_while(|t| t.start < end) {
-        if t.end > dst {
-            p.writes[t.index as usize].fetch_add(1, Relaxed);
+}
+
+#[cfg(test)]
+mod persistent_tests {
+    use super::*;
+
+    /// Tables 3 and 1 of the title's array side by side, then 0 after a gap.
+    fn tables() -> Persistent {
+        let table = |start, end, index| Table { start, end, index };
+        Persistent {
+            tables: vec![table(0x1000, 0x1040, 3), table(0x1040, 0x1060, 1), table(0x2000, 0x2080, 0)],
+            layouts: vec![0; 4].into_boxed_slice(),
+            writes: (0..4).map(|_| AtomicU64::new(0)).collect(),
+            low: 0x1000,
+            high: 0x2080,
         }
+    }
+
+    /// The tables a write meets are those it overlaps, by the definition,
+    /// for ranges over, between and around them; none is passed over.
+    #[test]
+    fn a_write_meets_exactly_the_tables_it_overlaps() {
+        let p = tables();
+        for dst in (0xFC0..0x20C0u64).step_by(0x20) {
+            for len in [1, 0x20, 0x40, 0x80, 0x1000] {
+                let end = dst + len;
+                let expected: Vec<u32> =
+                    p.tables.iter().filter(|t| t.start < end && t.end > dst).map(|t| t.index).collect();
+                let met: Vec<u32> = p.met(dst, end).map(|t| t.index).collect();
+                assert_eq!(met, expected, "{dst:#x}+{len:#x}");
+                assert!(p.near(dst, end) || expected.is_empty(), "{dst:#x}+{len:#x} passed over");
+            }
+        }
+    }
+
+    /// Each table a write meets has its own count moved once.
+    #[test]
+    fn each_table_met_has_its_count_moved_once() {
+        let p = tables();
+        p.moved(0x1020, 0x1060); // tables 3 and 1
+        p.moved(0x1040, 0x1041); // table 1
+        p.moved(0x1800, 0x1820); // the gap
+        p.moved(0x207F, 0x2100); // table 0's last byte
+        let counts: Vec<u64> = p.writes.iter().map(|w| w.load(Relaxed)).collect();
+        assert_eq!(counts, [1, 2, 0, 1]);
     }
 }
 
