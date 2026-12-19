@@ -327,6 +327,11 @@ struct Submitting {
     current: Option<Frame>,
     /// The activation of the mode ([`ACTIVATION`]) these frames are of.
     activation: u64,
+    /// With `LARP_REFLEX_PACE_MARKERS=1`: the thread that began `current`,
+    /// and whether its submission has been marked ended before a pacing
+    /// wait ([`Submitting::end_before_pace`]).
+    thread: Option<std::thread::ThreadId>,
+    ended: bool,
 }
 
 impl Submitting {
@@ -339,6 +344,7 @@ impl Submitting {
         if self.activation != activation {
             self.posted.clear();
             self.current = None;
+            self.ended = false;
             self.activation = activation;
         }
     }
@@ -348,7 +354,17 @@ impl Submitting {
     fn submit_begun(&mut self, number: impl FnOnce() -> u64) -> Frame {
         let frame = self.posted.pop_front().unwrap_or_else(|| (number(), false));
         self.current = Some(frame);
+        self.ended = false;
         frame
+    }
+
+    /// `thread` is about to block in a pacing wait (the title's wait for a
+    /// flip, `crate::frame`): the frame whose submission ends there, if the
+    /// thread is the one that began it and it has not ended yet.
+    fn end_before_pace(&mut self, thread: std::thread::ThreadId) -> Option<u64> {
+        let frame = self.current.filter(|_| self.thread == Some(thread) && !self.ended)?;
+        self.ended = true;
+        Some(frame.0)
     }
 
     /// The title presents: the frame, and whether its submission began
@@ -357,8 +373,9 @@ impl Submitting {
     /// on) takes a number of its own and marks only its present: a
     /// submission's end with no start was given before.
     fn present_begun(&mut self, number: impl FnOnce() -> u64) -> (Frame, bool) {
+        let ended = std::mem::take(&mut self.ended);
         match self.current.take() {
-            Some(frame) => (frame, true),
+            Some(frame) => (frame, !ended),
             None => ((number(), false), false),
         }
     }
@@ -1215,13 +1232,50 @@ pub(crate) fn submit_begin() {
     submit_waits_begin();
     let Some(api) = api() else { return };
     let frame = {
-        let frame = submitting().submit_begun(number);
+        let mut s = submitting();
+        let frame = s.submit_begun(number);
+        s.thread = Some(std::thread::current().id());
+        drop(s);
         if frame.1 {
             stamp(frame.0, Leg::Submit);
         }
         frame.0
     };
     mark(api, frame, Kind::SubmitStart);
+}
+
+/// `LARP_REFLEX_PACE_MARKERS=1`: a frame's submission is marked ended
+/// before the title's thread blocks in a pacing wait (its wait for a flip
+/// at the frame cap, [`submit_end_before_pace`]), not at its present, so
+/// the driver does not count the cap's wait as render submission. After
+/// NVIDIA's SDK as vodka v0.8.0 d6d5bbf94 has it (on there, for its
+/// Streamline path); off by default here: it changes what the driver's
+/// sleep is steered by, and our latency work (tick delay, card pace) was
+/// measured with the submission ending at the present.
+fn pace_markers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_REFLEX_PACE_MARKERS")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("Reflex: LARP_REFLEX_PACE_MARKERS=1, a submission ends before the frame cap's wait");
+        }
+        on
+    })
+}
+
+/// The title's thread is about to block in a pacing wait for an event
+/// other than the origin (`crate::frame`): with [`pace_markers`], the
+/// submission it began ends here.
+pub(crate) fn submit_end_before_pace() {
+    if !pace_markers() {
+        return;
+    }
+    let Some(api) = api() else { return };
+    let ended = submitting().end_before_pace(std::thread::current().id());
+    if let Some(frame) = ended {
+        mark(api, frame, Kind::SubmitEnd);
+    }
 }
 
 /// The title presents: the frame its submission ends and its present
@@ -1387,6 +1441,28 @@ mod submitting_tests {
         assert!(s.posted.is_empty() && s.current.is_none());
         assert_eq!(s.present_begun(|| 20), ((20, false), false));
         assert_eq!(s.submit_begun(|| 21), (21, false));
+    }
+
+    #[test]
+    fn a_pacing_wait_ends_the_submission_once_on_its_own_thread() {
+        let me = std::thread::current().id();
+        let other = std::thread::spawn(|| std::thread::current().id()).join().unwrap();
+        let mut s = Submitting { activation: 1, ..Default::default() };
+        s.posted.push_back((3, true));
+        s.submit_begun(|| unreachable!());
+        s.thread = Some(me);
+        // Another thread's wait ends nothing.
+        assert_eq!(s.end_before_pace(other), None);
+        // The first wait ends it, a second wait of the same frame does not.
+        assert_eq!(s.end_before_pace(me), Some(3));
+        assert_eq!(s.end_before_pace(me), None);
+        // Its present: no second end.
+        assert_eq!(s.present_begun(|| unreachable!()), ((3, true), false));
+        // The next frame, presented with no wait: ended at its present.
+        s.submit_begun(|| 4);
+        assert_eq!(s.present_begun(|| unreachable!()), ((4, false), true));
+        // No frame begun: nothing to end.
+        assert_eq!(s.end_before_pace(me), None);
     }
 }
 

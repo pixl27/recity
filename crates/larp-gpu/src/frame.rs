@@ -279,6 +279,11 @@ pub(crate) extern "system" fn wait(
         crate::framewaits::Call::EventWait
     });
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    // A blocking wait for a flip that sleeps: the frame cap's pacing, where
+    // the submission ends for Reflex with LARP_REFLEX_PACE_MARKERS=1.
+    if !origin && limit >= interval && !wait.is_zero() {
+        crate::reflex::submit_end_before_pace();
+    }
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
