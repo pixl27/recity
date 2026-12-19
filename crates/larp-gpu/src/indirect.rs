@@ -506,11 +506,14 @@ pub(crate) enum Bound {
 /// By hash, in order.
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
+    "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 2160p Quality, ~130,000 native
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
+    "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
     "940c2635dc1312f4", // FinalGather_1_1_1_0: 115,200 at 1440p
     "b96880482a17f632", // ProjDecalReduceClassification_Vectorized
     "c4183d3cbee28e8e", // ProjDecalResolve_Vectorized
@@ -1104,6 +1107,21 @@ mod tests {
     fn parts(given: u32) -> [u32; SPLIT as usize] {
         let x = if given <= SPLIT * PART { given } else { given.min(PART) };
         std::array::from_fn(|part| x.saturating_sub(part as u32 * PART).min(PART))
+    }
+
+    #[test]
+    fn oversized_scattering_and_trail_passes_run_in_parts() {
+        // upstream #4224: the trail map asks 65,536 groups in x at any
+        // size, one over the D3D12 limit of 65,535; both in-scattering
+        // passes can pass it at high render sizes.
+        assert!(OVER.windows(2).all(|pair| pair[0] < pair[1]), "OVER is sorted");
+        for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
+            assert!(OVER.binary_search(&hash).is_ok(), "{hash}");
+            assert_eq!(bounded(hash), None, "{hash}");
+        }
+        // The parts run the trail map's 65,536 groups whole: 65,535 + 1.
+        assert_eq!(parts(65_536)[..2], [65_535, 1]);
+        assert_eq!(parts(65_536).iter().sum::<u32>(), 65_536);
     }
 
     #[test]
