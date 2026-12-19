@@ -1498,6 +1498,9 @@ fn filled_read(late: &Late, before: u32) {
         return;
     }
     let slots = slots_showing_batch(&[late.address]);
+    // The staged views kept by range end too, not only the named entries
+    // (vodka v0.8.0 8df4d246b): they showed the levels from the old first.
+    crate::descriptor::stage::texture_changed(late.address);
     crate::descriptor::stage::left(late.address, late.address + 1);
     FILLED[1].fetch_add(slots.len() as u64, Relaxed);
     with_queue(|q| q.remakes.extend(slots));
@@ -1792,7 +1795,7 @@ pub(crate) fn left(view: &View) {
 /// The entry at `address` is another's, or none, from now on: a staged view
 /// of it (`crate::descriptor::stage`) is made again at its next use.
 fn told(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    crate::descriptor::stage::texture_changed(address);
 }
 
 /// Why [`lookup`] found no host texture for a record.

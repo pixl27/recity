@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 84] = [
+const RUNTIME_ONLY: [&str; 85] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -198,6 +198,8 @@ const RUNTIME_ONLY: [&str; 84] = [
     "LARP_ONE_MAKER",
     // The chunk of streamed geometry's reserved buffers (`crate::pieces`).
     "LARP_GEOMETRY_CHUNK_MB",
+    // What the draw states' buffer answers stand on (`descriptor::stage::buffer_seq`).
+    "LARP_BUFFER_SEQ_ISOLATE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -971,6 +973,7 @@ mod tests {
             "LARP_DLSS_COMPOSITION",
             "LARP_DLSS_RAIN_PRESET",
             "LARP_GEOMETRY_CHUNK_MB",
+            "LARP_BUFFER_SEQ_ISOLATE",
         ] {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }

@@ -639,7 +639,7 @@ impl Memo {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
+                let stamp = crate::descriptor::stage::buffer_seq();
                 let fresh = crate::shadow::find(address, len);
                 resolved_check::compare(
                     asker.words(),
@@ -655,7 +655,7 @@ impl Memo {
             return Some(fed.clone());
         }
         // Before the find: a change it does not see moves the count after.
-        let seq = crate::descriptor::stage::seq();
+        let seq = crate::descriptor::stage::buffer_seq();
         let frame = crate::frame::current();
         if seq != self.seq || frame != self.frame {
             self.clear();
@@ -748,7 +748,8 @@ mod resolved_check {
         // kept answer may be one a change on another thread replaced
         // meanwhile. None: a change of the answer was not told (the
         // premise of the kept answers).
-        let now = crate::descriptor::stage::seq();
+        // A memo's stamp is the buffer count, a staged view's the shared one.
+        let now = if range.is_some() { crate::descriptor::stage::seq() } else { crate::descriptor::stage::buffer_seq() };
         let told = match range {
             Some(range) => crate::descriptor::stage::met_since(stamp, range),
             None => now != stamp,
@@ -4122,7 +4123,7 @@ impl State {
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
-        let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+        let at = (list.refresh_key(), crate::descriptor::stage::buffer_seq(), crate::frame::current());
         let vertex_key = (at.0, at.1, at.2, slots);
         let index_key = (at.0, at.1, at.2, 0);
         let vertex_stands = self.input_vertex == Some(vertex_key);
@@ -5355,10 +5356,22 @@ impl State {
             return;
         }
         let asked = [x, y, z];
-        let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
+        let groups = if threads { groups_of(p, asked) } else { asked };
+        let ([x, y, z], clamped) = clamp_direct_dispatch(groups, p.group_base.is_some());
+        if clamped {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    asked = ?groups,
+                    sent = ?[x, y, z],
+                    "a dispatch over 65,535 groups in a dimension its program cannot be cut in is cut to 65,535 \
+                     (said once)"
+                );
+            });
+        }
         #[cfg(feature = "diagnostics")]
         if threads {
-            let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
+            let all = |n: [u32; 3]| n.into_iter().map(u64::from).fold(1, u64::saturating_mul);
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
         }
         #[cfg(feature = "diagnostics")]
@@ -5373,11 +5386,9 @@ impl State {
                 // SAFETY: an open list with everything set; the parameter
                 // and dword are the pipeline's.
                 unsafe {
-                    let mut base = 0;
-                    while base < x {
+                    for (base, count) in direct_dispatch_parts(x) {
                         list.list.SetComputeRoot32BitConstant(param, base, dword);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
+                        list.list.Dispatch(count, y, z);
                     }
                     list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
@@ -9725,5 +9736,63 @@ mod heap_pass_tests {
         assert!(fast_path(u64::MAX - 2));
         assert!(fast_path(u64::MAX - 1));
         assert!(fast_path(u64::MAX));
+    }
+}
+
+/// A direct dispatch's groups as the host may run them: over 65,535 in a
+/// dimension is undefined in D3D12. X is kept where the program reads a
+/// group base (`State::dispatch` runs it in parts of 65,535); any other
+/// dimension over the limit is cut to it, and the second value says so.
+/// After recompdev/tequila 49973e7 and larp-more-better v0.6.1 #100, by way
+/// of vodka v0.8.0 8df4d246b.
+fn clamp_direct_dispatch(groups: [u32; 3], has_group_base: bool) -> ([u32; 3], bool) {
+    let limit = crate::indirect::PART;
+    let [x, y, z] = groups;
+    let out = [if has_group_base { x } else { x.min(limit) }, y.min(limit), z.min(limit)];
+    (out, out != groups)
+}
+
+/// The parts `(first group, groups)` of a dispatch of `x` groups in X, at
+/// most 65,535 each; the running first group never passes `x` (no wrap near
+/// `u32::MAX`).
+fn direct_dispatch_parts(x: u32) -> impl Iterator<Item = (u32, u32)> {
+    let mut base = 0u32;
+    std::iter::from_fn(move || {
+        let count = (x - base).min(crate::indirect::PART);
+        if count == 0 {
+            return None;
+        }
+        let part = (base, count);
+        base += count;
+        Some(part)
+    })
+}
+
+#[cfg(test)]
+mod direct_dispatch_tests {
+    use super::{clamp_direct_dispatch, direct_dispatch_parts};
+
+    #[test]
+    fn dimensions_over_the_limit_are_cut_unless_x_has_a_group_base() {
+        assert_eq!(clamp_direct_dispatch([65_535, 65_535, 65_535], false), ([65_535; 3], false));
+        assert_eq!(clamp_direct_dispatch([70_000, 1, 1], false), ([65_535, 1, 1], true));
+        assert_eq!(clamp_direct_dispatch([70_000, 1, 1], true), ([70_000, 1, 1], false));
+        assert_eq!(clamp_direct_dispatch([1, 65_536, u32::MAX], true), ([1, 65_535, 65_535], true));
+        assert_eq!(clamp_direct_dispatch([0, 0, 0], false), ([0, 0, 0], false));
+    }
+
+    #[test]
+    fn parts_cover_x_once_without_wrapping() {
+        for x in [0, 1, 65_534, 65_535, 65_536, 115_200, 3 * 65_535, u32::MAX - 1, u32::MAX] {
+            let parts: Vec<(u32, u32)> = direct_dispatch_parts(x).collect();
+            let mut next = 0u64;
+            for &(base, count) in &parts {
+                assert_eq!(u64::from(base), next);
+                assert!((1..=65_535).contains(&count));
+                next += u64::from(count);
+            }
+            assert_eq!(next, u64::from(x));
+            assert_eq!(parts.len() as u64, u64::from(x).div_ceil(65_535));
+        }
     }
 }
