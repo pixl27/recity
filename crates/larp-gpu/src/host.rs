@@ -3955,10 +3955,8 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+        let vendor_id = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| d.VendorId);
+        let nvidia = vendor_id == Some(0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
         larp_shader::emit::set_host_nvidia_windows(nvidia && native);
         let mut rt = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
@@ -3966,7 +3964,10 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, (&raw mut rt).cast(), size_of_val(&rt) as u32)
             .is_ok()
             && rt.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
-        larp_shader::emit::sites::set_host_rt(queries, false, false);
+        // Committed-hit getters read only on a committed triangle hit on AMD and Intel cards,
+        // where reading them on a miss hangs or loses the device (vodka v0.8.0 6a180282b, RDNA
+        // 4); NVIDIA's translations stay as they are (`committed_guard_for`).
+        larp_shader::emit::sites::set_host_rt(queries, false, committed_guard_for(vendor_id));
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
@@ -6444,6 +6445,33 @@ mod release_range_tests {
         assert!(matches!(merged, Cow::Owned(_)));
         assert_eq!(&*merged, &[(4, 8), (12, 16), (20, 24)]);
         assert_eq!(duplicates, [(4, 8)]);
+    }
+}
+
+/// Whether ray-query translations read the committed hit's triangle getters only on a committed
+/// triangle hit: on AMD (0x1002, 0x1022) and Intel (0x8086) cards, where a read on a miss hangs
+/// or loses the device; not on NVIDIA (no defect, and its translations keep their keys) nor on
+/// an adapter that could not be named.
+fn committed_guard_for(vendor_id: Option<u32>) -> bool {
+    matches!(vendor_id, Some(0x1002 | 0x1022 | 0x8086))
+}
+
+#[cfg(test)]
+mod committed_guard_tests {
+    use super::committed_guard_for;
+
+    #[test]
+    fn only_amd_and_intel_guard_committed_reads() {
+        for (vendor, guard) in [
+            (Some(0x10de), false),
+            (Some(0x1002), true),
+            (Some(0x1022), true),
+            (Some(0x8086), true),
+            (Some(0x1414), false),
+            (None, false),
+        ] {
+            assert_eq!(committed_guard_for(vendor), guard, "{vendor:x?}");
+        }
     }
 }
 
