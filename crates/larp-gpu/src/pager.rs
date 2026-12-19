@@ -275,19 +275,38 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
         return None;
     }
     let mut categories = [[0u64; 2]; CATEGORIES];
+    let mut protected = 0u64;
     for (i, c) in categories.iter_mut().enumerate() {
-        let at = (t.categories + i * 8) as *mut u64;
         // SAFETY: the title's ten budgets, eight bytes each, in its mapped
         // image; its init thread is in the pager's init and nothing reads
         // them before a hand-out.
-        unsafe {
-            c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
+        let native = unsafe { ((t.categories + i * 8) as *const u64).read_volatile() };
+        *c = [native, native];
+        if native <= CATEGORY_FLOOR {
+            protected += native;
         }
+    }
+    // Small categories keep their native budget; the larger ones share
+    // what the target leaves after them, in the ratio of their native
+    // budgets, and none falls under the floor.
+    let remaining = u128::from(asked.saturating_sub(protected));
+    let base = u128::from(own.saturating_sub(protected).max(1));
+    for (i, [native, scaled]) in categories.iter_mut().enumerate() {
+        if *native <= CATEGORY_FLOOR {
+            continue;
+        }
+        *scaled = ((u128::from(*native) * remaining / base) as u64 & !0xFFFF).max(CATEGORY_FLOOR);
+        // SAFETY: as above; the category is live and writable.
+        unsafe { ((t.categories + i * 8) as *mut u64).write_volatile(*scaled) };
     }
     Some(categories)
 }
+
+/// A streaming category at or under this budget keeps it when the targets
+/// are lowered, and a larger one is not lowered under it (vodka v0.8.0
+/// 82200c576): scaled with the rest, the title's 1-16 MiB categories went
+/// down to a few 64 KiB pages at low targets.
+const CATEGORY_FLOOR: u64 = 16 << 20;
 
 /// The arena `[base, base + len)` was reserved (in place of
 /// `xmem_pager_init`): hand-outs come from it from now on.
@@ -1495,9 +1514,11 @@ mod tests {
             let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
             // SAFETY: isolated live counters and category array, no workers.
             let changed = unsafe { scale_categories(&title, 2500 * MIB) }.unwrap();
+            // The categories at or under 16 MiB (41 MiB in all) keep their
+            // budget; the five larger ones share 2459 of 3936 MiB.
             assert_eq!(categories, [
-                678232064, 63242240, 65863680, 52690944, 65863680,
-                10485760, 5242880, 10485760, 655360, 0,
+                674037760, 62849024, 65470464, 52363264, 65470464,
+                16 * MIB, 8 * MIB, 16 * MIB, MIB, 0,
             ]);
             assert_eq!(changed[0], [1029 * MIB, categories[0]]);
             assert_eq!(t.budget(), 3977 * MIB);
@@ -1505,6 +1526,28 @@ mod tests {
             // reduced category targets. Its required loads must still fit.
             assert!(t.allows(3799 * MIB, 3799 * MIB));
         });
+    }
+
+    #[test]
+    fn small_categories_keep_their_budget_and_large_ones_stay_over_the_floor() {
+        const MIB: u64 = 1 << 20;
+        for (target, expected) in [
+            // The player's 3000 MB target.
+            (3000 * MIB, [811139072, 75628544, 78774272, 63045632, 78774272]),
+            (1000 * MIB, [262864896, 24510464, 25493504, 20381696, 25493504]),
+            // Under the small categories' 41 MiB: the large ones stop at the floor.
+            (40 * MIB, [16 * MIB; 5]),
+        ] {
+            with_map_pool(3977 * MIB, 1, |t, _| {
+                let mut categories = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
+                let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
+                // SAFETY: isolated live counters and category array, no workers.
+                let changed = unsafe { scale_categories(&title, target) }.unwrap();
+                assert_eq!(categories[..5], expected, "target {} MiB", target / MIB);
+                assert_eq!(categories[5..], [16 * MIB, 8 * MIB, 16 * MIB, MIB, 0]);
+                assert!(changed.iter().zip(categories).all(|(c, now)| c[1] == now));
+            });
+        }
     }
 
     #[test]
