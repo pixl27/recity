@@ -61,11 +61,38 @@ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The sun tile classifier's pack (vodka v0.8.0, default on since 599d6c41e; adapted there from
+/// nerofrizzy/Whiskey v0.1.1, GPL-3.0): the program keeps the low nibble of the OR reduction
+/// (s20, read at 0xbe8) before the load at 0x1334 replaces s20, and packs it with s8 into s46,
+/// which feeds the tile store at 0x13e4. Without it lit ground shows black squares in sunlight.
+/// Nothing else reads s9 before the pack; s8 is `s21 & 15` or 2, so the shift and add cannot
+/// carry between the fields. Applied with [`CODE`] by the same (length, FNV-1a) key, so only
+/// the matching program's translation and cache key change.
+const SUN_TILE_PACK: &[Code] = &[
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1330,
+        to: 0x1334,
+        words: &[0x8709_8F14], // s_and_b32 s9, s20, 15
+        every_host: true,
+    },
+    Code {
+        len: 7424,
+        fnv: 0x7c6d_ae8c_1b0c_607b,
+        from: 0x1354,
+        to: 0x1358,
+        words: &[0x98AE_0809], // s_lshl4_add_u32 s46, s9, s8
+        every_host: true,
+    },
+];
+
+/// The rules of [`CODE`] (then [`SUN_TILE_PACK`]) for a program's GFX10 code as stored, on this
+/// host, in the table's order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
     CODE.iter()
+        .chain(SUN_TILE_PACK)
         .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -570,6 +597,19 @@ const SHADOW_ATLAS_LAYOUT: &[u64] = &[
 /// group using shared half-open cell boundaries for non-native render/volume aspect ratios.
 const SUBMERGED_VOLUME_COLUMNS: u64 = 0x926c_46ba_b3b8_6bd6;
 
+/// Programs whose samples of the console's 2D array dimension read a cube array: the code works
+/// out a face (`v_cubeid`) and adds 8 times the slice, and the title binds a cube array view
+/// (`lower::array_kind`). As a 2D array such a read gets nothing, and distant street lamps
+/// light nothing. Container hash and byte offset of the sample: with the entries (vodka v0.8.0
+/// 599d6c41e, PandaChanMan).
+const CUBE_ARRAYS: &[(u64, usize)] = include!("by_hash/cube_arrays.rs");
+
+/// Wave64 programs run as two exchanging Wave32 host waves whose byte range `[from, to)` needs
+/// no exchange between the halves: lane masks, `v_readlane` and first-lane reads there stay in
+/// each host wave (`Lower::in_local_wave_body`), while the reductions after it still meet. On a
+/// Wave32 host only (vodka v0.8.0 599d6c41e, motixo #1850 via recompdev/tequila).
+const LOCAL_WAVE_BODY: &[(u64, usize, usize)] = include!("by_hash/local_wave_body.rs");
+
 /// Decal passes that guard transcendental reciprocals and square roots against non-finite outputs:
 /// `1` guards `v_rsq_f32`/`v_sqrt_f32`; `2` also guards `v_rcp_f32`.
 const DECAL_FINITE_MATH: &[(u64, u8)] = &[
@@ -620,6 +660,10 @@ pub(super) struct Lowering {
     pub submerged_volume_columns: bool,
     /// [`DECAL_FINITE_MATH`]: 0 off, 1 guard `rsq`/`sqrt`, 2 guard `rsq`/`sqrt`/`rcp`.
     pub decal_finite_math: u8,
+    /// [`CUBE_ARRAYS`]: the byte offset of the sample that reads a cube array.
+    pub cube_array_sample: Option<usize>,
+    /// [`LOCAL_WAVE_BODY`]: the byte range `[from, to)` where each host wave works alone.
+    pub local_wave_body: Option<(usize, usize)>,
 }
 
 /// The lowering details of the program in `c`.
@@ -649,6 +693,11 @@ fn lowering_of(h: u64) -> Lowering {
         shadow_atlas: SHADOW_ATLAS_LAYOUT.contains(&h),
         submerged_volume_columns: h == SUBMERGED_VOLUME_COLUMNS,
         decal_finite_math: DECAL_FINITE_MATH.iter().find(|e| e.0 == h).map_or(0, |e| e.1),
+        cube_array_sample: CUBE_ARRAYS.iter().find(|e| e.0 == h).map(|e| e.1),
+        local_wave_body: LOCAL_WAVE_BODY
+            .iter()
+            .find(|e| e.0 == h && super::lower::host_uses_wave32())
+            .map(|e| (e.1, e.2)),
     }
 }
 
@@ -671,6 +720,8 @@ thread_local! {
             shadow_atlas: false,
             submerged_volume_columns: false,
             decal_finite_math: 0,
+            cube_array_sample: None,
+            local_wave_body: None,
         }) };
 }
 
@@ -951,7 +1002,7 @@ const SCOPED_DOMAIN: &[u8] = b"larp-scoped-v1";
 const OVERRIDE_DOMAIN: &[u8] = b"override-v1";
 /// Sub-tags used inside the tag-4 [`Lowering`] record in [`rules_for_in`].
 #[cfg(test)]
-const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21];
+const LOWERING_SUB_TAGS: &[u64] = &[8, 9, 10, 18, 19, 20, 21, 22, 23];
 
 #[cfg(test)]
 const TOP_LEVEL_TAGS: &[u64] = &[
@@ -1111,6 +1162,8 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             shadow_atlas,
             submerged_volume_columns,
             decal_finite_math,
+            cube_array_sample,
+            local_wave_body,
         } = l;
         f.u64(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -1152,6 +1205,15 @@ fn rules_for_in(container: &[u8], sound_legacy_muls: &[u64]) -> [u8; 32] {
             f.u64(21);
             f.u32(1);
             f.u8(decal_finite_math);
+        }
+        if let Some(offset) = cube_array_sample {
+            f.u64(22);
+            f.usize(offset);
+        }
+        if let Some((from, to)) = local_wave_body {
+            f.u64(23);
+            f.usize(from);
+            f.usize(to);
         }
         any = true;
     }
@@ -1613,8 +1675,52 @@ mod tests {
     }
 
     #[test]
+    fn sun_tile_pack_is_two_single_words_of_one_program() {
+        assert_eq!(SUN_TILE_PACK.len(), 2);
+        for r in SUN_TILE_PACK {
+            assert_eq!((r.len, r.fnv), (7424, 0x7c6d_ae8c_1b0c_607b));
+            assert_eq!(r.to - r.from, 4 * r.words.len());
+            assert!(r.from % 4 == 0 && r.to <= r.len && r.every_host);
+            // (no rule of [`CODE`] for the same program covers the same words)
+            assert!(!CODE.iter().any(|c| c.len == r.len && c.fnv == r.fnv && c.from < r.to && r.from < c.to));
+        }
+        assert!(SUN_TILE_PACK[0].to <= SUN_TILE_PACK[1].from);
+    }
+
+    #[test]
+    fn cube_array_programs_reach_the_lowering() {
+        assert_eq!(CUBE_ARRAYS.len(), 6);
+        for &(h, offset) in CUBE_ARRAYS {
+            assert_eq!(lowering_of(h).cube_array_sample, Some(offset), "{h:016x}");
+            // (the key of each changes with the offset it samples at)
+            assert_ne!(lowering_of(h), Lowering::default());
+        }
+        assert_eq!(lowering_of(0).cube_array_sample, None);
+    }
+
+    #[test]
+    fn local_wave_bodies_apply_only_on_wave32_hosts() {
+        assert_eq!(LOCAL_WAVE_BODY.len(), 3);
+        for &(h, from, to) in LOCAL_WAVE_BODY {
+            assert!(from < to, "{h:016x}");
+            // (the three are console wave64 programs split over two host waves)
+            assert_eq!(rule_of(h), Some(Rule::WaveWide), "{h:016x}");
+            for (wave32, expect) in [(true, Some((from, to))), (false, None)] {
+                let was = super::super::lower::TEST_HOST_WAVE32.replace(Some(wave32));
+                let got = lowering_of(h).local_wave_body;
+                super::super::lower::TEST_HOST_WAVE32.set(was);
+                assert_eq!(got, expect, "{h:016x} wave32={wave32}");
+            }
+            super::super::lower::with_lane_pairs(|| assert_eq!(lowering_of(h).local_wave_body, None));
+        }
+        assert_eq!(lowering_of(0).local_wave_body, None);
+    }
+
+    #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 15] = [
+        let tables: [(&str, Vec<u64>); 17] = [
+            ("CUBE_ARRAYS", CUBE_ARRAYS.iter().map(|e| e.0).collect()),
+            ("LOCAL_WAVE_BODY", LOCAL_WAVE_BODY.iter().map(|e| e.0).collect()),
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
