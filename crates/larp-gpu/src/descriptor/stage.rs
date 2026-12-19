@@ -749,6 +749,13 @@ pub(crate) fn texture_changed(address: u64) {
 /// `met_since` take [`seq`]).
 static BUFFER_SEQ: Apart<AtomicU64> = Apart(AtomicU64::new(0));
 
+#[cfg(test)]
+thread_local! {
+    /// The moves of [`BUFFER_SEQ`] this thread made: what the tests compare,
+    /// as tests on other threads tell changes meanwhile.
+    static BUFFER_MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// [`buffer_seq`] counts only buffer changes unless `LARP_BUFFER_SEQ_ISOLATE`
 /// is `0`, `off`, `false` or `no` (then it is [`seq`], every change).
 fn isolate_from(raw: Option<&str>) -> bool {
@@ -779,6 +786,8 @@ fn invalidate(start: u64, end: u64, buffer: bool) {
         // after this change reads the buffer count after it too.
         if buffer {
             BUFFER_SEQ.fetch_add(1, SeqCst);
+            #[cfg(test)]
+            BUFFER_MOVES.with(|m| m.set(m.get() + 1));
         }
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
@@ -2899,21 +2908,25 @@ mod tests {
 
     /// A texture's change moves the shared count and is in the change log
     /// as `changed` writes it; only a buffer's change moves the buffer
-    /// count. Other tests tell buffer changes meanwhile, so the counts are
-    /// compared over many calls (which they cannot match).
+    /// count (this thread's moves: other tests tell changes meanwhile).
     #[test]
     fn a_texture_change_leaves_the_buffer_count_and_a_buffer_change_moves_it() {
         const N: u64 = 256;
         let address = 0x7f00_0000_0000;
-        let (shared, buffers) = (seq(), BUFFER_SEQ.load(SeqCst));
+        let moves = || BUFFER_MOVES.with(std::cell::Cell::get);
+        let (shared, buffers) = (seq(), moves());
         for i in 0..N {
             texture_changed(address + i * 0x10000);
         }
         assert!(seq() - shared >= N);
-        assert!(BUFFER_SEQ.load(SeqCst) - buffers < N);
+        assert_eq!(moves(), buffers);
         let at = BUFFER_SEQ.load(SeqCst);
         changed(address, address + 0x100);
+        assert_eq!(moves(), buffers + 1);
         assert!(BUFFER_SEQ.load(SeqCst) > at);
+        // An empty range tells nothing.
+        changed(address, address);
+        assert_eq!(moves(), buffers + 1);
         let last = seq();
         texture_changed(address);
         assert!(met_since(last, (address, address + 1)));
