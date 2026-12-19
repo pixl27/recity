@@ -105,19 +105,8 @@ pub(crate) extern "system" fn set_interval(
         interval,
         first: 0,
     });
-    restart_if_changed(c, interval);
-    S_OK
-}
-
-/// [`restart`] unless `c` paces by `interval` already: the title asking
-/// again for the interval it has (or one the cap overrides) leaves the
-/// ticks where they stand, not moved to now. From vodka v0.8.0 25f7ef926.
-fn restart_if_changed(c: &mut Clock, interval: Duration) -> bool {
-    if c.interval == interval {
-        return false;
-    }
     restart(c, interval);
-    true
+    S_OK
 }
 
 /// Device method: events are scheduled at every tick.
@@ -269,17 +258,6 @@ mod tests {
         assert_eq!(paced(sixtieth, 40), Duration::from_millis(25));
         // No cap seen: the title's own.
         assert_eq!(paced(sixtieth, 0), sixtieth);
-    }
-
-    #[test]
-    fn asking_again_for_the_same_interval_keeps_the_ticks_anchored() {
-        let start = Instant::now() - Duration::from_secs(1);
-        let mut c = Clock { start, interval: Duration::from_millis(25), first: 12 };
-        assert!(!restart_if_changed(&mut c, Duration::from_millis(25)));
-        assert_eq!((c.start, c.first, c.interval), (start, 12, Duration::from_millis(25)));
-        assert!(restart_if_changed(&mut c, Duration::from_micros(33_333)));
-        assert!(c.start > start);
-        assert_eq!(c.interval, Duration::from_micros(33_333));
     }
 
     #[test]
