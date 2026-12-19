@@ -3094,11 +3094,20 @@ mod boxed_state_tests {
         // What made the copies worth avoiding: the state is kilobytes.
         assert!(size_of::<crate::draw::State>() > 1024, "{}", size_of::<crate::draw::State>());
         let state = std::sync::Mutex::new(Box::new(crate::draw::State::default()));
-        let before = &raw const **state.lock().unwrap();
+        // Each guard in a block of its own: a `let` of a borrow through a
+        // temporary guard would keep the guard to the end of the test.
+        let address = |s: &std::sync::Mutex<Box<crate::draw::State>>| {
+            let guard = s.lock().unwrap();
+            &raw const **guard
+        };
+        let before = address(&state);
         // As `detach` takes it: the list goes on with a spare one.
-        let taken = std::mem::replace(&mut *state.lock().unwrap(), Box::default());
+        let taken = {
+            let mut guard = state.lock().unwrap();
+            std::mem::replace(&mut *guard, Box::default())
+        };
         assert!(std::ptr::eq(before, &raw const *taken));
-        assert!(!std::ptr::eq(before, &raw const **state.lock().unwrap()));
+        assert!(!std::ptr::eq(before, address(&state)));
         assert_eq!(size_of_val(&taken), size_of::<usize>());
         // Kept as a spare, up to the most.
         let mut spare = Vec::new();
