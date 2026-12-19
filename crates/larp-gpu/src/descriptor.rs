@@ -115,10 +115,13 @@ impl Heap {
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        // Every step is a power of two: a shift, not a 64-bit division
+        // (vodka v0.8.0 f50e8b768).
+        let shift = increment_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -346,6 +349,12 @@ impl Drop for Heap {
 /// depth).
 fn increment(kind: u32) -> Option<u32> {
     [32, 16, 128, 128].get(kind as usize).copied()
+}
+
+/// log2 of [`increment`].
+#[inline]
+fn increment_shift(kind: u32) -> Option<u32> {
+    [5, 4, 7, 7].get(kind as usize).copied()
 }
 
 /// Device method.
@@ -2034,7 +2043,21 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{ENDED_LOG, SHAPES, due, ended_from, fill_text, log_ended, normalize_placed_desc, shape_of, stripe};
+    use super::{ENDED_LOG, SHAPES, due, ended_from, fill_text, increment, increment_shift, log_ended, normalize_placed_desc, shape_of, stripe};
+
+    /// The shift of each heap type is its step's log2, so a handle's index
+    /// by shift is its index by division, for every type and an unknown one.
+    #[test]
+    fn index_shift_is_the_step_division() {
+        for kind in 0..6u32 {
+            assert_eq!(increment_shift(kind).map(|s| 1u32 << s), increment(kind), "kind {kind}");
+            if let Some(step) = increment(kind) {
+                for at in [0u64, 1, 15, 16, 31, 32, 127, 128, 0x7fff_ffff, 0x1_0000_0003] {
+                    assert_eq!(at >> increment_shift(kind).unwrap(), at / u64::from(step), "kind {kind} at {at}");
+                }
+            }
+        }
+    }
 
     /// Slots 2 KiB (and a heap's page) apart no longer share a stripe;
     /// the two halves of one 32-byte slot still do (vodka v0.6.2).
