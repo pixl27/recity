@@ -49,7 +49,8 @@
 //! picture stays as DLSS made it.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -62,10 +63,44 @@ use crate::host::HostList;
 /// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
+/// Set when sharpening is turned off: our texture is let go at the next
+/// present ([`trim_disabled`]), not on the settings' thread.
+static TRIM: AtomicBool = AtomicBool::new(false);
+
+/// The bits [`ask`] keeps for `strength`: 0 (off, never -0.0) for anything
+/// that is not a positive finite number, else at most 1.
+fn asked_bits(strength: f64) -> u32 {
+    let s = if strength.is_finite() && strength > 0.0 { strength.min(1.0) as f32 } else { 0.0 };
+    s.to_bits()
+}
+
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.
 pub fn ask(strength: f64) {
-    let s = if strength.is_finite() { strength.clamp(0.0, 1.0) as f32 } else { 0.0 };
-    ASKED.store(s.to_bits(), Relaxed);
+    let bits = asked_bits(strength);
+    if ASKED.swap(bits, AcqRel) != 0 && bits == 0 {
+        TRIM.store(true, Release);
+    }
+}
+
+/// Sharpening was turned off: our texture (a picture's size, kept for the
+/// next pass) is let go. Lists that recorded a pass keep their own
+/// reference until they have run (`HostList::keep`). At the title's present
+/// (`crate::queue`), so the release is a driver call on no settings thread
+/// (vodka v0.8.0 15449c1f3, @NebulaeTUT's PR #3741).
+pub(crate) fn trim_disabled() {
+    if TRIM.load(Relaxed)
+        && TRIM.swap(false, AcqRel)
+        && let Some(Some(pass)) = PASS.get()
+    {
+        drop(take_if_off(&ASKED, &pass.target));
+    }
+}
+
+/// What `slot` holds if the strength asked for is still 0: sharpening may
+/// have been turned on again since it was turned off.
+fn take_if_off<T>(asked: &AtomicU32, slot: &Mutex<Option<T>>) -> Option<T> {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if asked.load(Acquire) == 0 { slot.take() } else { None }
 }
 
 /// The strength asked for, 0 (off) to 1.
@@ -214,8 +249,9 @@ unsafe impl Send for Pass {}
 // SAFETY: as above.
 unsafe impl Sync for Pass {}
 
+static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+
 fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
-    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
     PASS.get_or_init(|| Pass::new(device).map_err(|e| give_up(format!("its heap or root signature ({e})"))).ok())
         .as_ref()
 }
@@ -322,6 +358,12 @@ impl Pass {
     /// that layout (where DLSS writes it).
     fn target(&self, device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, hdr: bool) -> Option<ID3D12Resource> {
         let mut target = self.target.lock().unwrap_or_else(|e| e.into_inner());
+        // Turned off since `prepare` read the strength, and maybe already
+        // let go ([`trim_disabled`]): no new texture. Nothing is redirected
+        // yet, so DLSS writes the output itself.
+        if ASKED.load(Acquire) == 0 {
+            return None;
+        }
         if let Some(c) = target.as_ref() {
             // SAFETY: a live resource.
             let d = unsafe { c.GetDesc() };
@@ -531,4 +573,37 @@ pub(crate) fn report(frames: f64) {
         MADE.load(Relaxed),
         GIVEN_UP.get().map_or(String::new(), |why| format!("; given up: {why}")),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn off_is_zero_bits_whatever_way_it_is_asked() {
+        // 0.0f32 is the all-zero bit pattern; -0.0 is not (sign bit).
+        for off in [0.0, -0.0, -1.0, f64::NAN, f64::NEG_INFINITY, f64::INFINITY] {
+            assert_eq!(asked_bits(off), 0, "{off}");
+        }
+        assert_eq!(asked_bits(0.35), 0.35f32.to_bits());
+        assert_eq!(asked_bits(2.0), 1.0f32.to_bits());
+        // Too small for an f32: 0, which is off.
+        assert_eq!(asked_bits(1e-300), 0);
+    }
+
+    #[test]
+    fn off_lets_the_texture_go_and_on_again_keeps_it() {
+        let asked = AtomicU32::new(0);
+        let slot = Mutex::new(Some(7));
+        assert_eq!(take_if_off(&asked, &slot), Some(7));
+        assert!(slot.lock().unwrap().is_none());
+        // Turned on again before the present took it: kept.
+        let slot = Mutex::new(Some(8));
+        asked.store(0.5f32.to_bits(), Relaxed);
+        assert_eq!(take_if_off(&asked, &slot), None);
+        assert_eq!(*slot.lock().unwrap(), Some(8));
+        // Nothing made yet: nothing to take.
+        asked.store(0, Relaxed);
+        assert_eq!(take_if_off(&asked, &Mutex::new(None::<u8>)), None);
+    }
 }

@@ -30,6 +30,10 @@ struct Clock {
     interval: Duration,
     /// The tick number at `start` (ticks go on across interval changes).
     first: u64,
+    /// Per event kind, with `LARP_FLIP_REBASE=1` ([`Pacing::rebase`]): the
+    /// phase (`start`, `first`) a late blocking wait for that kind moved its
+    /// own ticks to. None: the shared one. A restart drops them.
+    rebased: [Option<(Instant, u64)>; 3],
 }
 
 static CLOCK: Mutex<Option<Clock>> = Mutex::new(None);
@@ -80,6 +84,7 @@ fn restart(c: &mut Clock, interval: Duration) {
     c.first = LAST.iter().map(|t| t.load(Ordering::Relaxed)).max().unwrap_or(0);
     c.start = Instant::now();
     c.interval = interval;
+    c.rebased = [None; 3];
 }
 
 /// Device method: a frame every `length` microseconds. The period is how
@@ -99,14 +104,30 @@ pub(crate) extern "system" fn set_interval(
     tracing::info!(?interval, "frame interval: asked by the title");
     let mut clock = clock();
     ASKED_NS.store(interval.as_nanos() as u64, Ordering::Relaxed);
-    let interval = current_interval();
-    let c = clock.get_or_insert_with(|| Clock {
-        start: Instant::now(),
-        interval,
-        first: 0,
-    });
-    restart(c, interval);
+    restart_if_changed(&mut clock, current_interval());
     S_OK
+}
+
+/// The clock paced by `interval`: made if there is none, restarted only if
+/// its interval changes. The title asks again for the interval it has (at
+/// display commits, a cap kept over its own asking): a restart then moved
+/// the ticks' phase to now, and the frame due before it waited up to a
+/// whole interval more (vodka v0.8.0 25f7ef926, from upstream #3584/#3685's
+/// `apply_title_interval`). Whether it restarted.
+fn restart_if_changed(clock: &mut Option<Clock>, interval: Duration) -> bool {
+    match clock {
+        Some(c) if c.interval == interval => false,
+        Some(c) => {
+            restart(c, interval);
+            true
+        }
+        None => {
+            let mut c = Clock { start: Instant::now(), interval, first: 0, rebased: [None; 3] };
+            restart(&mut c, interval);
+            *clock = Some(c);
+            true
+        }
+    }
 }
 
 /// Device method: events are scheduled at every tick.
@@ -133,27 +154,106 @@ fn last(kind: u32) -> &'static AtomicU64 {
     &LAST[(kind as usize).min(LAST.len() - 1)]
 }
 
-/// The next tick after now and after the last one a wait for `kind` ended
-/// on (an event happens once per tick: a wait woken a little early must not
-/// let the next one end on the same tick), and how long until it.
-fn next_tick(kind: u32) -> (u64, Duration, Duration) {
+/// The pacing switches, read once (both off by default; vodka v0.8.0).
+#[derive(Clone, Copy, Default)]
+struct Pacing {
+    /// `LARP_FRAME_CATCH_UP=1` (vodka 218c35430, its #4108 by HombaGay420):
+    /// a wait whose time is too short to reach the next tick (the title's
+    /// polls) still ends at once on a tick that has passed since the last
+    /// wait for its kind ended, the latest one, so a backlog is skipped and
+    /// never replayed. Off: such a wait times out, as before.
+    catch_up: bool,
+    /// `LARP_FLIP_REBASE=1` (vodka d6d5bbf94, after recompdev/tequila
+    /// cbae3edd): a blocking wait that ends at once on a passed tick (a late
+    /// frame) moves its kind's ticks to start from now, so the next frame
+    /// is a whole interval away instead of the shorter time left to the
+    /// clock's next tick. Vodka has it on (`=0` turns it off); here it is
+    /// off by default: it changes the pacing of every late frame, and a cap
+    /// hovered at loses the slack the fixed grid gives back.
+    rebase: bool,
+}
+
+fn parse_on(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn pacing() -> Pacing {
+    static PACING: std::sync::OnceLock<Pacing> = std::sync::OnceLock::new();
+    *PACING.get_or_init(|| {
+        let p = Pacing {
+            catch_up: parse_on(std::env::var("LARP_FRAME_CATCH_UP").ok().as_deref()),
+            rebase: parse_on(std::env::var("LARP_FLIP_REBASE").ok().as_deref()),
+        };
+        if p.catch_up || p.rebase {
+            tracing::info!(
+                catch_up = p.catch_up,
+                flip_rebase = p.rebase,
+                "frame pacing: LARP_FRAME_CATCH_UP / LARP_FLIP_REBASE"
+            );
+        }
+        p
+    })
+}
+
+/// A wait's plan: the tick it ends on, how long until it (more than the
+/// time-out: it times out), and whether it ends at once on a tick that has
+/// already passed.
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    tick: u64,
+    wait: Duration,
+    passed: bool,
+}
+
+/// The next tick of a clock started `elapsed` ago at tick `first`, after
+/// the last one a wait for the kind ended on (an event happens once per
+/// tick: a wait woken a little early must not let the next one end on the
+/// same tick), and how long until it. A wait for an event that has happened
+/// since the last wait for it ended (a frame took longer than a tick) ends
+/// at once, on the tick that passed, if its time-out reaches the next tick
+/// (sleeping on to the next one cost 17 ms of every 730 ms frame; one run:
+/// "2.0 frame waits sleeping 16.8 ms"), or with `catch_up` whatever its
+/// time-out; else a poll times out as before.
+fn plan(elapsed: Duration, interval: Duration, first: u64, last: u64, limit: Duration, catch_up: bool) -> Plan {
+    let interval_ns = interval.as_nanos().max(1);
+    let elapsed_ns = elapsed.as_nanos();
+    let after = last.saturating_add(1);
+    let tick = first.saturating_add((elapsed_ns / interval_ns) as u64).saturating_add(1).max(after);
+    let at = u128::from(tick - first) * interval_ns;
+    let wait = Duration::from_nanos(at.saturating_sub(elapsed_ns) as u64);
+    if tick > after && (catch_up || limit >= wait) {
+        Plan { tick: tick - 1, wait: Duration::ZERO, passed: true }
+    } else {
+        Plan { tick, wait, passed: false }
+    }
+}
+
+/// The plan of a wait for `kind` from now, by the clock; with
+/// [`Pacing::rebase`], a blocking one that ends at once on a passed tick
+/// moves the kind's ticks. And the clock's interval.
+fn next_tick(kind: u32, limit: Duration, pacing: Pacing) -> (Plan, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
         interval: current_interval(),
         first: 0,
+        rebased: [None; 3],
     });
-    let elapsed = c.start.elapsed().as_nanos();
-    let interval = c.interval;
-    let interval_ns = interval.as_nanos().max(1);
-    let tick =
-        (c.first + (elapsed / interval_ns + 1) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
-    let at = u128::from(tick - c.first) * interval_ns;
-    (
-        tick,
-        Duration::from_nanos(at.saturating_sub(elapsed) as u64),
-        interval,
-    )
+    let index = (kind as usize).min(LAST.len() - 1);
+    let (start, first) = c.rebased[index].unwrap_or((c.start, c.first));
+    let now = Instant::now();
+    let last = LAST[index].load(Ordering::Relaxed);
+    let p = plan(now.saturating_duration_since(start), c.interval, first, last, limit, pacing.catch_up);
+    if rebases(pacing, &p, limit, c.interval) {
+        c.rebased[index] = Some((now, p.tick));
+    }
+    (p, c.interval)
+}
+
+/// Whether a wait planned as `p` moves its kind's ticks: with the switch, a
+/// blocking wait (not a poll) that ends at once on a passed tick.
+fn rebases(pacing: Pacing, p: &Plan, limit: Duration, interval: Duration) -> bool {
+    pacing.rebase && p.passed && limit >= interval
 }
 /// Device method: blocks until the next tick (or the time-out); an origin
 /// wait then hands out the new frame's token. Other events keep the token
@@ -170,24 +270,20 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
-    let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    let (Plan { tick, wait, .. }, interval) = next_tick(kind, limit, pacing());
     // A poll: its time is up before the clock's next tick can come.
     let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
     });
-    // A blocking wait for an event that has happened since the last wait
-    // for it ended (a frame took longer than a tick) ends at once, on the
-    // tick that passed: sleeping on to the next one cost 17 ms of every
-    // 730 ms frame (one run: "2.0 frame waits sleeping 16.8 ms"). Polls (a
-    // time-out shorter than a tick) answer as before.
-    if limit >= wait && tick > last(kind).load(Ordering::Relaxed) + 1 {
-        tick -= 1;
-        wait = Duration::ZERO;
-    }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    // A blocking wait for a flip that sleeps: the frame cap's pacing, where
+    // the submission ends for Reflex with LARP_REFLEX_PACE_MARKERS=1.
+    if !origin && limit >= interval && !wait.is_zero() {
+        crate::reflex::submit_end_before_pace();
+    }
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -260,12 +356,95 @@ mod tests {
         assert_eq!(paced(sixtieth, 0), sixtieth);
     }
 
+    const fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn a_passed_tick_ends_a_blocking_wait_at_once_and_a_poll_times_out() {
+        // 10 ms ticks from 0, none taken yet, 19 ms in: tick 1 has passed,
+        // tick 2 is 1 ms away.
+        let blocking = plan(ms(19), ms(10), 0, 0, ms(10), false);
+        assert_eq!(blocking, Plan { tick: 1, wait: ms(0), passed: true });
+        let poll = plan(ms(19), ms(10), 0, 0, ms(0), false);
+        assert_eq!(poll, Plan { tick: 2, wait: ms(1), passed: false });
+        // Tick 1 taken: the next is 2, 1 ms away, whatever the switch.
+        for catch_up in [false, true] {
+            assert_eq!(plan(ms(19), ms(10), 0, 1, ms(10), catch_up), Plan { tick: 2, wait: ms(1), passed: false });
+        }
+        // Early: nothing has passed.
+        assert_eq!(plan(ms(5), ms(10), 0, 0, ms(10), false), Plan { tick: 1, wait: ms(5), passed: false });
+    }
+
+    #[test]
+    fn catch_up_lets_a_poll_take_the_latest_passed_tick_once() {
+        let poll = plan(ms(19), ms(10), 0, 0, ms(0), true);
+        assert_eq!(poll, Plan { tick: 1, wait: ms(0), passed: true });
+        // A backlog (ticks 16 to 20 passed, 22 due at 100 ms): only the
+        // latest one, then the next on its time.
+        let late = plan(ms(97), ms(10), 12, 15, ms(0), true);
+        assert_eq!(late, Plan { tick: 21, wait: ms(0), passed: true });
+        assert_eq!(plan(ms(97), ms(10), 12, 21, ms(0), true), Plan { tick: 22, wait: ms(3), passed: false });
+        // Without the switch the same poll times out on tick 22.
+        assert_eq!(plan(ms(97), ms(10), 12, 15, ms(0), false), Plan { tick: 22, wait: ms(3), passed: false });
+    }
+
+    #[test]
+    fn rebase_moves_only_a_late_blocking_wait_and_then_waits_a_whole_interval() {
+        let interval = Duration::from_micros(33_333);
+        let on = Pacing { rebase: true, catch_up: false };
+        // 77 ms in, nothing taken: tick 2 (66.7 ms) passed, 3 due at 100.
+        let late = plan(ms(77), interval, 0, 0, interval, false);
+        assert_eq!(late, Plan { tick: 2, wait: ms(0), passed: true });
+        assert!(rebases(on, &late, interval, interval));
+        // Off, a poll, or a wait on time: no move.
+        assert!(!rebases(Pacing::default(), &late, interval, interval));
+        assert!(!rebases(on, &late, ms(0), interval));
+        assert!(!rebases(on, &plan(ms(5), interval, 0, 0, interval, false), interval, interval));
+        // 10 ms later: rebased (from 77 ms at tick 2), tick 3 is a whole
+        // interval after the late frame; on the fixed grid it is at 100 ms.
+        let rebased = plan(ms(10), interval, 2, 2, interval, false);
+        assert_eq!(rebased, Plan { tick: 3, wait: interval - ms(10), passed: false });
+        let fixed = plan(ms(87), interval, 0, 2, interval, false);
+        assert_eq!(fixed, Plan { tick: 3, wait: interval * 3 - ms(87), passed: false });
+    }
+
+    #[test]
+    fn the_switches_are_on_only_when_asked() {
+        for off in [None, Some(""), Some("0"), Some("off"), Some("no"), Some("2")] {
+            assert!(!parse_on(off), "{off:?}");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "yes"] {
+            assert!(parse_on(Some(on)), "{on}");
+        }
+    }
+
+    #[test]
+    fn asking_again_for_the_same_interval_keeps_the_phase() {
+        let anchored = Instant::now() - Duration::from_secs(1);
+        let mut clock = Some(Clock { start: anchored, interval: Duration::from_millis(25), first: 12, rebased: [None; 3] });
+        // The same interval again (a display commit, or the cap kept over a
+        // 60 Hz request): nothing moves.
+        assert!(!restart_if_changed(&mut clock, Duration::from_millis(25)));
+        let c = clock.as_ref().unwrap();
+        assert_eq!((c.start, c.first, c.interval), (anchored, 12, Duration::from_millis(25)));
+        // Another interval: from now.
+        assert!(restart_if_changed(&mut clock, Duration::from_micros(33_333)));
+        let c = clock.as_ref().unwrap();
+        assert!(c.start > anchored);
+        assert_eq!(c.interval, Duration::from_micros(33_333));
+        // None yet: made.
+        let mut none = None;
+        assert!(restart_if_changed(&mut none, SIXTIETH));
+        assert_eq!(none.map(|c| c.interval), Some(SIXTIETH));
+    }
+
     #[test]
     fn the_clock_keeps_to_the_cap_and_to_the_title_without_one() {
         let interval = || clock().as_ref().map(|c| c.interval);
         // A cap seen before the clock is made by a wait.
         set_cap(40);
-        next_tick(ORIGIN);
+        next_tick(ORIGIN, Duration::ZERO, Pacing::default());
         assert_eq!(interval(), Some(Duration::from_millis(25)));
         // The title asking for another interval does not undo it.
         set_interval(std::ptr::null_mut(), std::ptr::null_mut(), 33_333, 0, 0);

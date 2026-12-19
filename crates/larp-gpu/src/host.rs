@@ -16698,6 +16698,75 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     }
 }
 
+/// `LARP_PRESENT_MAX_INFLIGHT` (1 to 8; 0 or unset: no limit): the most
+/// present copies sent ahead ([`late`]) and not yet finished on the card.
+/// At the limit the present waits for the oldest of them. Opt-in, as vodka
+/// v0.8.0 d6d5bbf94 ships it (a diagnostic of how far presents may queue).
+fn parse_present_max_inflight(value: &str) -> usize {
+    match value.trim().parse::<usize>() {
+        Ok(limit @ 0..=8) => limit,
+        _ => {
+            tracing::warn!(value, "LARP_PRESENT_MAX_INFLIGHT takes 0 (no limit) or 1 to 8: no limit");
+            0
+        }
+    }
+}
+
+fn present_max_inflight() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var_os("LARP_PRESENT_MAX_INFLIGHT").map_or(0, |value| parse_present_max_inflight(&value.to_string_lossy()))
+    })
+}
+
+/// The flight to wait for before one more present copy goes ahead: the
+/// oldest of those not finished (`flown` above `finished`) when `limit` of
+/// them are; none without a limit. Slots are reused out of order.
+fn oldest_excess_flight<T>(ahead: &[(T, u64)], finished: u64, limit: usize) -> Option<u64> {
+    if limit == 0 {
+        return None;
+    }
+    let mut count = 0;
+    let mut oldest = u64::MAX;
+    for &(_, flown) in ahead {
+        if flown > finished {
+            count += 1;
+            oldest = oldest.min(flown);
+        }
+    }
+    (count >= limit).then_some(oldest)
+}
+
+#[cfg(test)]
+mod present_inflight_tests {
+    use super::{oldest_excess_flight, parse_present_max_inflight};
+
+    #[test]
+    fn the_limit_is_none_or_one_to_eight() {
+        for limit in 0..=8 {
+            assert_eq!(parse_present_max_inflight(&format!(" {limit} ")), limit);
+        }
+        for value in ["", "-1", "9", "1.5", "yes", "18446744073709551616"] {
+            assert_eq!(parse_present_max_inflight(value), 0, "{value}");
+        }
+    }
+
+    #[test]
+    fn at_the_limit_the_oldest_unfinished_flight_is_waited_for() {
+        // Flights 14, 9, 12 and 7 (slot 1 never flew), in reused slots.
+        let ahead = [((), 14), ((), 0), ((), 9), ((), 12), ((), 7)];
+        assert_eq!(oldest_excess_flight(&ahead, 0, 0), None);
+        // 7 finished: 9, 12, 14 in the air.
+        assert_eq!(oldest_excess_flight(&ahead, 7, 4), None);
+        assert_eq!(oldest_excess_flight(&ahead, 7, 3), Some(9));
+        assert_eq!(oldest_excess_flight(&ahead, 7, 2), Some(9));
+        assert_eq!(oldest_excess_flight(&ahead, 9, 2), Some(12));
+        assert_eq!(oldest_excess_flight(&ahead, 12, 2), None);
+        assert_eq!(oldest_excess_flight(&ahead, 12, 1), Some(14));
+        assert_eq!(oldest_excess_flight(&ahead, 14, 1), None);
+    }
+}
+
 /// What goes to the present queue ([`Host::present_queue`]): `fence` is
 /// signalled there behind each present (`value` the last).
 pub(crate) struct PresentLine {
@@ -19687,7 +19756,13 @@ impl Host {
             // its own, one whose last flight has finished or a new one.
             let mut air = 0;
             let slot = if late() && !read_now {
-                let finished = FINISHED.load(Ordering::Acquire);
+                let mut finished = FINISHED.load(Ordering::Acquire);
+                let limit = present_max_inflight();
+                while let Some(oldest) = oldest_excess_flight(&p.ahead, finished, limit) {
+                    // The relay publishes FINISHED before it wakes us.
+                    relay_wait(WHY_MOST, |_| FINISHED.load(Ordering::Acquire) >= oldest);
+                    finished = FINISHED.load(Ordering::Acquire);
+                }
                 air = p.ahead.iter().filter(|(_, flown)| *flown > finished).count() as u64;
                 p.ahead.iter().position(|(_, flown)| *flown <= finished).or_else(|| {
                     let list = self.new_list().ok()?;

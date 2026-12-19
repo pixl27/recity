@@ -116,7 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: std::sync::Mutex<Box<crate::draw::State>>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -307,7 +307,7 @@ pub(crate) struct Detached {
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
     /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -354,9 +354,9 @@ const SPARE_STATES_MOST: usize = 128;
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
 /// recording. At most [`SPARE_STATES_MOST`] of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
 
-fn keep_spare_state(spare: &mut Vec<crate::draw::State>, state: crate::draw::State) -> bool {
+fn keep_spare_state(spare: &mut Vec<Box<crate::draw::State>>, state: Box<crate::draw::State>) -> bool {
     if spare.len() >= SPARE_STATES_MOST {
         return false;
     }
@@ -365,7 +365,7 @@ fn keep_spare_state(spare: &mut Vec<crate::draw::State>, state: crate::draw::Sta
 }
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
+fn spare_state() -> Box<crate::draw::State> {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
@@ -982,7 +982,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            std::sync::Mutex::new(Box::new(state))
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -3084,6 +3084,37 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod boxed_state_tests {
+    use super::*;
+
+    #[test]
+    fn a_detached_draw_state_moves_by_pointer() {
+        // What made the copies worth avoiding: the state is kilobytes.
+        assert!(size_of::<crate::draw::State>() > 1024, "{}", size_of::<crate::draw::State>());
+        let state = std::sync::Mutex::new(Box::new(crate::draw::State::default()));
+        // Each guard in a block of its own: a `let` of a borrow through a
+        // temporary guard would keep the guard to the end of the test.
+        let address = |s: &std::sync::Mutex<Box<crate::draw::State>>| {
+            let guard = s.lock().unwrap();
+            &raw const **guard
+        };
+        let before = address(&state);
+        // As `detach` takes it: the list goes on with a spare one.
+        let taken = {
+            let mut guard = state.lock().unwrap();
+            std::mem::replace(&mut *guard, Box::default())
+        };
+        assert!(std::ptr::eq(before, &raw const *taken));
+        assert!(!std::ptr::eq(before, address(&state)));
+        assert_eq!(size_of_val(&taken), size_of::<usize>());
+        // Kept as a spare, up to the most.
+        let mut spare = Vec::new();
+        assert!(keep_spare_state(&mut spare, taken));
+        assert!(std::ptr::eq(before, &raw const *spare[0]));
+    }
+}
 
 #[cfg(test)]
 mod pix_table_tests {
