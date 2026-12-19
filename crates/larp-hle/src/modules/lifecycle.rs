@@ -240,11 +240,19 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// Whether `hwnd` is a window the title made and [`hook`] subclassed (not
+/// yet destroyed): what the swap chain prefers over another window of the
+/// process, a native mod's (`larp_gpu` `host.rs` `title_window`).
+fn is_title_window(hwnd: usize) -> bool {
+    TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&hwnd)
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     #[cfg(windows)]
     {
         larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
+        larp_gpu::on_title_window_check(is_title_window);
     }
     if hwnd.is_null() {
         return;
