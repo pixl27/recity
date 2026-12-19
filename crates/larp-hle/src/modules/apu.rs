@@ -336,8 +336,8 @@ pub(crate) fn threads_for(cpus: usize, per: usize, most: usize) -> usize {
     (cpus / per).clamp(1, most)
 }
 
-fn workers() -> &'static [Mutex<Sender<Job>>] {
-    static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
+fn workers() -> &'static [Sender<Job>] {
+    static WORKERS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
         (0..threads())
             .map(|i| {
@@ -351,7 +351,7 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                         }
                     })
                     .expect("audio decoder thread");
-                Mutex::new(tx)
+                tx
             })
             .collect()
     })
@@ -629,7 +629,7 @@ pub extern "system" fn XApuEnqueueCommand(
     // unbounded, and `run` never takes this lock.
     if connection.asynchronous {
         let workers = workers();
-        let sent = workers[stream % workers.len()].lock().unwrap_or_else(|e| e.into_inner()).send(job);
+        let sent = workers[stream % workers.len()].send(job);
         if let Err(std::sync::mpsc::SendError(job)) = sent {
             run(job);
         }

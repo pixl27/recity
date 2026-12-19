@@ -115,10 +115,13 @@ impl Heap {
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        // Every step is a power of two: a shift, not a 64-bit division
+        // (vodka v0.8.0 f50e8b768).
+        let shift = increment_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -197,24 +200,70 @@ fn with_host_or_pending(handle: u64, f: impl FnOnce(&host::HostHeap, u32)) {
     let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
+    with_host_range(heap, index, 1, |host| f(host, index));
+}
+
+/// [`with_host_or_pending`] for slots `first..first + count` of `heap`:
+/// `f` once on its host heap if it is made, else the slots wait in
+/// `pending`, in order (vodka v0.8.0 ed4d78beb).
+fn with_host_range(heap: &Heap, first: u32, count: u32, f: impl FnOnce(&host::HostHeap)) {
     // The host heap is there (it is published once, after the writes that
     // waited were replayed, [`Heap::host`]): nothing waits, and the lock
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
-            f(host, index);
+            f(host);
         }
         return;
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.push(index),
+        None => pending.extend(first..first + count),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
-                f(host, index);
+                f(host);
             }
         }
+    }
+}
+
+/// Where a run of `count` descriptors of `kind` at `dst..end` lies
+/// (vodka v0.8.0 ed4d78beb): in no shader-visible heap, in one that holds
+/// all of it from slot `first` on, or anything else (each slot looked up
+/// alone, as before).
+enum CopyRange<'a> {
+    Cpu,
+    Shader(&'a Heap, u32),
+    Individual,
+}
+
+fn copy_range<'a>(dst: u64, end: u64, kind: u32, count: u32) -> CopyRange<'a> {
+    // SAFETY: null, or a list published for the run.
+    match unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() } {
+        Some(heaps) => copy_range_in(heaps, dst, end, kind, count),
+        None => CopyRange::Cpu,
+    }
+}
+
+/// [`copy_range`] over the heaps `heaps` (start, end, heap).
+fn copy_range_in<'a>(heaps: &[(u64, u64, usize)], dst: u64, end: u64, kind: u32, count: u32) -> CopyRange<'a> {
+    // The first heap that meets the run must hold all of it: each slot's
+    // own lookup ([`shader_slot`]) finds the first heap holding it, and no
+    // heap before this one meets the run.
+    let Some(&(start, limit, at)) = heaps.iter().find(|&&(a, b, _)| a < end && dst < b) else {
+        return CopyRange::Cpu;
+    };
+    if start > dst || limit < end {
+        return CopyRange::Individual;
+    }
+    // SAFETY: as in [`shader_slot`].
+    let heap = unsafe { &*(at as *const Heap) };
+    match heap.index(dst) {
+        Some(first) if heap.desc.kind == kind && heap.handle(first) == Some(dst) && count <= heap.desc.count - first => {
+            CopyRange::Shader(heap, first)
+        }
+        _ => CopyRange::Individual,
     }
 }
 
@@ -346,6 +395,12 @@ impl Drop for Heap {
 /// depth).
 fn increment(kind: u32) -> Option<u32> {
     [32, 16, 128, 128].get(kind as usize).copied()
+}
+
+/// log2 of [`increment`].
+#[inline]
+fn increment_shift(kind: u32) -> Option<u32> {
+    [5, 4, 7, 7].get(kind as usize).copied()
 }
 
 /// Device method.
@@ -1873,8 +1928,25 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
+        // One heap lookup for the run where one heap holds all of it, not
+        // one per slot (vodka v0.8.0 ed4d78beb).
+        let range = if count != 0 && matches!(kind, VIEWS_KIND | SAMPLERS) {
+            copy_range(dst, dst + len, kind, count)
+        } else {
+            CopyRange::Individual
+        };
+        match range {
+            CopyRange::Cpu => {}
+            CopyRange::Individual => {
+                for i in 0..u64::from(count) {
+                    mirror(dst + i * step, host::By::Write);
+                }
+            }
+            CopyRange::Shader(heap, first) => with_host_range(heap, first, count, |host| {
+                for i in 0..count {
+                    let _ = host.mirror_by(first + i, dst + u64::from(i) * step, host::By::Write);
+                }
+            }),
         }
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
@@ -2034,7 +2106,65 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{ENDED_LOG, SHAPES, due, ended_from, fill_text, log_ended, normalize_placed_desc, shape_of, stripe};
+    use super::{ENDED_LOG, SHAPES, due, ended_from, fill_text, increment, increment_shift, log_ended, normalize_placed_desc, shape_of, stripe};
+
+    /// A run is one heap's from its first slot only when the first heap
+    /// that meets it holds all of it, of the run's kind, from a slot's
+    /// start; a run in no heap needs no mirror; anything else goes slot by
+    /// slot as before.
+    #[test]
+    fn a_copy_run_takes_one_heap_only_when_it_holds_all_of_it() {
+        use super::{CopyRange, SAMPLERS, VIEWS_KIND, copy_range_in, test_view_heap};
+        // 32 views of 32 bytes: 0x1000..0x1400, and 0x1200..0x1600.
+        let mut a = test_view_heap();
+        a.start = 0x1000;
+        let mut b = test_view_heap();
+        b.start = 0x1200;
+        let (pa, pb) = (std::ptr::from_ref(&*a) as usize, std::ptr::from_ref(&*b) as usize);
+        let heaps = [(0x1000, 0x1400, pa), (0x1200, 0x1600, pb)];
+        let shader = |r: CopyRange| match r {
+            CopyRange::Shader(h, first) => Some((std::ptr::from_ref(h) as usize, first)),
+            _ => None,
+        };
+        // Slots 2..6 of the first heap.
+        assert_eq!(shader(copy_range_in(&heaps, 0x1040, 0x10C0, VIEWS_KIND, 4)), Some((pa, 2)));
+        // 0x1240.. lies in both: the first in the list holds it, at slot 18.
+        assert_eq!(shader(copy_range_in(&heaps, 0x1240, 0x1280, VIEWS_KIND, 2)), Some((pa, 18)));
+        // Another kind, not at a slot's start, past the heap's end, from
+        // before its start: slot by slot.
+        for (dst, end, kind) in [(0x1040, 0x1060, SAMPLERS), (0x1050, 0x1070, VIEWS_KIND), (0x13E0, 0x1420, VIEWS_KIND), (0xFE0, 0x1020, VIEWS_KIND)] {
+            assert!(matches!(copy_range_in(&heaps, dst, end, kind, 1), CopyRange::Individual), "{dst:#x}..{end:#x}");
+        }
+        // In no heap.
+        assert!(matches!(copy_range_in(&heaps, 0x3000, 0x3040, VIEWS_KIND, 2), CopyRange::Cpu));
+        // The second heap alone past the first's end: slot 16 of it.
+        assert_eq!(shader(copy_range_in(&heaps, 0x1400, 0x1440, VIEWS_KIND, 2)), Some((pb, 16)));
+    }
+
+    /// With the host heap not made, a run's slots wait in order and the
+    /// host side is not called.
+    #[test]
+    fn a_run_before_its_host_heap_waits_slot_by_slot() {
+        use super::{test_view_heap, with_host_range};
+        let heap = test_view_heap();
+        with_host_range(&heap, 2, 4, |_| panic!("no host heap yet"));
+        with_host_range(&heap, 9, 1, |_| panic!("no host heap yet"));
+        assert_eq!(*heap.pending.lock().unwrap(), vec![2, 3, 4, 5, 9]);
+    }
+
+    /// The shift of each heap type is its step's log2, so a handle's index
+    /// by shift is its index by division, for every type and an unknown one.
+    #[test]
+    fn index_shift_is_the_step_division() {
+        for kind in 0..6u32 {
+            assert_eq!(increment_shift(kind).map(|s| 1u32 << s), increment(kind), "kind {kind}");
+            if let Some(step) = increment(kind) {
+                for at in [0u64, 1, 15, 16, 31, 32, 127, 128, 0x7fff_ffff, 0x1_0000_0003] {
+                    assert_eq!(at >> increment_shift(kind).unwrap(), at / u64::from(step), "kind {kind} at {at}");
+                }
+            }
+        }
+    }
 
     /// Slots 2 KiB (and a heap's page) apart no longer share a stripe;
     /// the two halves of one 32-byte slot still do (vodka v0.6.2).

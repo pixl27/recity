@@ -233,10 +233,17 @@ struct Prefix {
 }
 
 impl Prefix {
-    fn take(&mut self, summaries: &[Summary]) {
+    /// Joins `summaries` into the prefix. `need_reads`: a list after them
+    /// writes title bytes, the one check ([`rest_reason`]) the prefix's reads
+    /// serve; with none, they are not joined (a list of refreshes can have
+    /// thousands; vodka v0.8.0 d0456a4f3).
+    fn take(&mut self, summaries: &[Summary], need_reads: bool) {
         let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
         super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
         super::join_copy_ranges(&mut self.by_copy, writes());
+        if !need_reads {
+            return;
+        }
         super::join_ranges(
             &mut self.read,
             summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
@@ -328,6 +335,8 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
     let mut prefix = Prefix::default();
     let mut covered = 0;
     let mut tries = 0;
+    // Past the last list that writes title bytes, no cut needs the reads.
+    let last_title_write = sums.iter().rposition(|s| !s.title_writes.is_empty());
     for j in 1..n {
         weight += sums[j - 1].weight;
         if t >= targets.len() {
@@ -336,7 +345,7 @@ fn cut_bounds(sums: &[Summary], groups: usize) -> Vec<usize> {
         if weight < targets[t] {
             continue;
         }
-        prefix.take(&sums[covered..j]);
+        prefix.take(&sums[covered..j], last_title_write.is_some_and(|i| i >= j));
         covered = j;
         match rest_reason(&prefix, &sums[j..]) {
             None => {
@@ -578,7 +587,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         // Check against this group's actual write ranges, including
         // the card copies that preparation added.
         let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
+        p.take(&call.summaries[call.bounds[g]..end], true);
         let more: Vec<(usize, usize, usize)> = back
             .iter()
             .flat_map(|(s, r)| {
@@ -673,6 +682,27 @@ mod tests {
         assert_eq!(cut_bounds(&lists, 2), [0, 2, 3]);
     }
 
+    /// The prefix's reads still keep a cut from a later title write, and
+    /// past the last title write they are no longer joined: a later read of
+    /// a prefix list (`[10, 15)` here) no longer matters to any cut.
+    #[test]
+    fn prefix_reads_are_joined_only_while_a_title_write_follows() {
+        let mut lists = [64, 64, 64, 64].map(|weight| Summary { weight, ..Summary::default() });
+        lists[0].reads.push((0, 10, 15, K_FILL));
+        // List 2 writes title bytes list 0 read: no cut before it.
+        lists[2].title_writes.push((14, 20));
+        assert_eq!(cut_bounds(&lists, 3), [0, 3, 4]);
+        // Without it, the cuts are where the weight puts them.
+        lists[2].title_writes.clear();
+        // (targets 64 and 128 of 256: after lists 0 and 1)
+        assert_eq!(cut_bounds(&lists, 3), [0, 1, 2, 4]);
+        let mut prefix = Prefix::default();
+        prefix.take(&lists[..2], false);
+        assert!(prefix.read.is_empty());
+        prefix.take(&lists[..2], true);
+        assert_eq!(prefix.read, [(10, 15)]);
+    }
+
     #[test]
     fn duplicate_title_lists_keep_their_single_submission() {
         // The duplicate guard returns before the title lists are inspected.
@@ -687,7 +717,7 @@ mod tests {
             reads: vec![(1, 10, 20, K_REFRESH)],
             writes: vec![(1, 30, 40)],
             ..Summary::default()
-        }]);
+        }], true);
         assert_eq!(rest_reason(&prefix, &[Summary { run: true, ..Summary::default() }]), Some(CUT_RUN));
         let write = Summary { title_writes: vec![(19, 22)], ..Summary::default() };
         assert_eq!(rest_reason(&prefix, &[write]), Some(CUT_TITLE_WRITE));

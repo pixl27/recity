@@ -1373,17 +1373,29 @@ impl Seen {
     /// `list`, with nothing left to do now, and how long that stands;
     /// `texture`: it views a texture.
     fn ready(&mut self, list: &HostList, n: usize, kind: ResourceType, texture: bool) -> Option<Lasts> {
+        self.ready_with(n, kind, texture, |seen| if texture { seen.textures_now(list) } else { seen.refreshes_now(list) })
+    }
+
+    /// [`Seen::ready`], with `sync` bringing the bits of the use asked
+    /// about up to the list's counts. The bit first (vodka v0.8.0
+    /// 0089284e7): `sync` only clears bits, so a bit not set is a miss with
+    /// no load of the list's counts. A bind brings them up to date itself
+    /// before it takes its counts ([`Counts`]).
+    fn ready_with(&mut self, n: usize, kind: ResourceType, texture: bool, sync: impl FnOnce(&mut Self)) -> Option<Lasts> {
         if texture {
-            (kind == ResourceType::Srv && {
-                self.textures_now(list);
-                self.texture.test(n)
-            })
-            .then_some(Lasts::Textures)
+            if kind != ResourceType::Srv || !self.texture.test(n) {
+                return None;
+            }
+            sync(self);
+            self.texture.test(n).then_some(Lasts::Textures)
         } else if kind == ResourceType::Uav {
             if self.owned_write.test(n) {
                 return Some(Lasts::List);
             }
-            self.refreshes_now(list);
+            if !self.write.test(n) {
+                return None;
+            }
+            sync(self);
             self.write.test(n).then_some(Lasts::Buffers)
         } else {
             if self.owned_read.test(n) {
@@ -1392,7 +1404,10 @@ impl Seen {
             if self.object_read.test(n) {
                 return Some(Lasts::Opening);
             }
-            self.refreshes_now(list);
+            if !self.read.test(n) {
+                return None;
+            }
+            sync(self);
             self.read.test(n).then_some(Lasts::Buffers)
         }
     }
@@ -1452,6 +1467,45 @@ impl Seen {
             self.object_read.clear();
             self.objects_emptied += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod seen_ready_tests {
+    use super::{Lasts, ResourceType, Seen};
+
+    /// A bit not set is a miss with no sync; a set bit is answered after
+    /// the sync, which may clear it; held and object views need no sync.
+    #[test]
+    fn a_bit_not_set_misses_without_syncing() {
+        let mut seen = Seen::default();
+        let mut synced = 0;
+        // Nothing set: every use misses and nothing is synced.
+        for (kind, texture) in [(ResourceType::Srv, true), (ResourceType::Uav, false), (ResourceType::Srv, false)] {
+            assert_eq!(seen.ready_with(3, kind, texture, |_| synced += 1), None);
+        }
+        assert_eq!(synced, 0);
+        // A texture view asked for unordered access is never ready.
+        seen.texture.set(3);
+        assert_eq!(seen.ready_with(3, ResourceType::Uav, true, |_| synced += 1), None);
+        assert_eq!(synced, 0);
+        // Set and still standing after the sync: ready, once synced.
+        assert_eq!(seen.ready_with(3, ResourceType::Srv, true, |_| synced += 1), Some(Lasts::Textures));
+        seen.write.set(3);
+        assert_eq!(seen.ready_with(3, ResourceType::Uav, false, |_| synced += 1), Some(Lasts::Buffers));
+        seen.read.set(3);
+        assert_eq!(seen.ready_with(3, ResourceType::Srv, false, |_| synced += 1), Some(Lasts::Buffers));
+        assert_eq!(synced, 3);
+        // Set, but the list's counts moved: the sync clears it, a miss.
+        assert_eq!(seen.ready_with(3, ResourceType::Srv, false, |s| s.read.clear()), None);
+        // Held by the list, or a buffer object's copy: no sync.
+        seen.owned_write.set(5);
+        seen.owned_read.set(6);
+        seen.object_read.set(7);
+        let never = |_: &mut Seen| panic!("no sync for a held or object view");
+        assert_eq!(seen.ready_with(5, ResourceType::Uav, false, never), Some(Lasts::List));
+        assert_eq!(seen.ready_with(6, ResourceType::Srv, false, never), Some(Lasts::List));
+        assert_eq!(seen.ready_with(7, ResourceType::Cbv, false, never), Some(Lasts::Opening));
     }
 }
 

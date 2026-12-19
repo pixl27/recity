@@ -320,6 +320,35 @@ pub(crate) fn holds(layout: u32, access: u32) -> bool {
     }
 }
 
+/// Two barrier ranges of mips, slices and planes (`sub[1] != 0`) on the
+/// same planes that make one rectangle: equal in one of mips and slices,
+/// and `b` starting where `a` ends in the other. The joined range, else
+/// `None` (also for a range of one index or of all subresources, and for
+/// equal ranges).
+fn adjacent_range(a: [u32; 6], b: [u32; 6]) -> Option<[u32; 6]> {
+    if a[4..] != b[4..] || a[5] == 0 {
+        return None;
+    }
+    let mut joined = a;
+    let mut extended = false;
+    for i in [0, 2] {
+        let (x, n, y, m) = (a[i], a[i + 1], b[i], b[i + 1]);
+        if n == 0 || m == 0 {
+            return None;
+        }
+        if (x, n) == (y, m) {
+            continue;
+        }
+        if extended || x.checked_add(n)? != y {
+            return None;
+        }
+        y.checked_add(m)?;
+        joined[i + 1] = n.checked_add(m)?;
+        extended = true;
+    }
+    extended.then_some(joined)
+}
+
 /// Whether barrier range `sub` (`D3D12_BARRIER_SUBRESOURCE_RANGE`: one
 /// index, all of them, or mips, slices and planes) covers flattened
 /// subresource `subresource` of a texture of `shape` (mips, slices, planes).
@@ -537,7 +566,7 @@ impl Global {
 
     /// Whether `self` enforces every synchronization and cache-visibility edge
     /// that `other` enforces when both appear in the same `Barrier` call (after
-    /// [`Read::host_access`] has normalized access pairs).
+    /// [`Read::widen`] has normalized access pairs).
     fn subsumes(self, other: Global) -> bool {
         let sync_covers = |a: u32, b: u32| (a & SYNC_ALL != 0) || (b & !a) == 0;
         let access_covers = |a: u32, b: u32| a == ACCESS_COMMON || (b != ACCESS_COMMON && (b & !a) == 0);
@@ -656,9 +685,11 @@ pub(crate) struct Read {
     /// Whether a kept entry orders execute-indirect after it
     /// ([`Global::orders_indirect`]).
     pub(crate) orders_indirect: bool,
-    /// Kept entries given the clamp's read ([`Read::widen`]).
+    /// Diagnostics: kept entries given the clamp's read ([`Read::widen`]).
+    #[cfg(feature = "diagnostics")]
     widened: u32,
-    /// Kept entries given any access ([`Read::host_access`]).
+    /// Diagnostics: kept entries given any access ([`Read::widen`]).
+    #[cfg(feature = "diagnostics")]
     any_access: u32,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), and the host textures they
@@ -710,8 +741,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
-    read.widened = 0;
-    read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
@@ -720,6 +749,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.zeroed.clear();
     #[cfg(feature = "diagnostics")]
     {
+        read.widened = 0;
+        read.any_access = 0;
         read.told.clear();
         read.ranged_named.clear();
         read.entries.clear();
@@ -839,8 +870,14 @@ impl Read {
     /// COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
     /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
     /// promise it.)
+    ///
+    /// In the same pass (vodka v0.8.0 a093b0d44), the widened entries whose
+    /// access pair D3D12 refuses in a global barrier ([`Global::global_takes`]:
+    /// the title states them of one buffer) keep their syncs, which order,
+    /// and name any access before and after.
     fn widen(&mut self) {
         for g in &mut self.kept {
+            #[cfg(feature = "diagnostics")]
             let before = *g;
             if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
                 g.sync[1] |= SYNC_COMPUTE_SHADING;
@@ -848,23 +885,49 @@ impl Read {
             if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
             }
-            self.widened += u32::from(*g != before);
-        }
-    }
-
-    /// The kept entries whose access pair D3D12 refuses in a global barrier
-    /// ([`Global::global_takes`]: the title states them of one buffer)
-    /// keep their syncs, which order, and name any access before and
-    /// after.
-    fn host_access(&mut self) {
-        for g in &mut self.kept {
+            #[cfg(feature = "diagnostics")]
+            {
+                self.widened += u32::from(*g != before);
+            }
             if !g.global_takes() {
                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
-                self.any_access += 1;
+                #[cfg(feature = "diagnostics")]
+                {
+                    self.any_access += 1;
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
+    }
+
+    /// What the call's texture entries say to the list (`publish(place in
+    /// copies, range, layout after, written)`), in the title's order, with
+    /// a run of entries of one texture to one layout over the same range or
+    /// ranges that join into one rectangle ([`adjacent_range`]: a texture's
+    /// mips one by one) said once, written if any of them is: the list then
+    /// takes one lock, one Arc and one kept entry for the run instead of one
+    /// per mip (vodka v0.8.0 a093b0d44). Layouts the list resolves from them
+    /// are the same: the joined entries are consecutive and go to one layout.
+    fn publish_layouts(&self, mut publish: impl FnMut(usize, [u32; 6], u32, bool)) {
+        let mut entries = self.textures.iter().zip(&self.says);
+        let Some((first, &(mut at, mut written))) = entries.next() else {
+            return;
+        };
+        let (mut sub, mut layout) = (first.sub, first.layout[1]);
+        for (next, &(next_at, next_written)) in entries {
+            if at == next_at && layout == next.layout[1] {
+                let joined = if sub == next.sub { Some(sub) } else { adjacent_range(sub, next.sub) };
+                if let Some(joined) = joined {
+                    sub = joined;
+                    written |= next_written;
+                    continue;
+                }
+            }
+            publish(at, sub, layout, written);
+            (at, sub, layout, written) = (next_at, next.sub, next.layout[1], next_written);
+        }
+        publish(at, sub, layout, written);
     }
 
     /// Removes duplicate and strictly subsumed global barriers within a single
@@ -872,7 +935,7 @@ impl Read {
     ///
     /// Title `GROUP_BUFFER` batches commonly carry many per-buffer barriers with
     /// identical `(sync, access)` masks, all of which map to global barriers on
-    /// the host. Coalescing them after [`Self::widen`] and [`Self::host_access`]
+    /// the host. Coalescing them after [`Self::widen`] (which also normalizes access pairs)
     /// sends only the minimal incomparable set to `ID3D12GraphicsCommandList7::Barrier`.
     fn coalesce_globals(&mut self) {
         if self.kept.len() <= 1 {
@@ -921,13 +984,14 @@ impl Read {
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         // (Read before `copy` moves into `copies`: no Arc clone per entry.)
         let resource = copy.texture.as_raw();
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy);
-                self.copies.len() - 1
-            }
-        };
+        // A place in `copies` only keeps the host texture alive for the call
+        // and names it to the list: the last one is reused for a run of one
+        // texture's entries (its mips), not searched for among all of them
+        // (quadratic in a call naming many textures; vodka v0.8.0 a093b0d44).
+        if !self.copies.last().is_some_and(|last| std::sync::Arc::ptr_eq(last, &copy)) {
+            self.copies.push(copy);
+        }
+        let at = self.copies.len() - 1;
         if let Some(twin) = twin {
             let [from, to] = r.layout;
             let (global, copy) = twin_barrier_actions(from, to, r.flags);
@@ -1220,7 +1284,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.direct = unsafe { list.list7.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_DIRECT;
         self::read(count, groups, read);
         read.widen();
-        read.host_access();
         read.coalesce_globals();
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -1239,9 +1302,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
-        }
+        read.publish_layouts(|at, sub, layout, written| list.stated(&read.copies[at], sub, layout, written));
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }
@@ -1859,7 +1920,6 @@ mod coalesce_tests {
         };
         let mut read = Read { kept: vec![raw_indirect, pre_widened], ..Default::default() };
         read.widen();
-        read.host_access();
         read.coalesce_globals();
         assert_eq!(read.kept, vec![pre_widened]);
     }
@@ -2108,6 +2168,103 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mip and slice ranges join only into one rectangle on the same planes.
+    #[test]
+    fn adjacent_ranges_join_into_one_rectangle() {
+        // mips 2..3 then 3..5 of slices 0..4, plane 0
+        assert_eq!(adjacent_range([2, 1, 0, 4, 0, 1], [3, 2, 0, 4, 0, 1]), Some([2, 3, 0, 4, 0, 1]));
+        // slices 0..2 then 2..3 of mips 0..6
+        assert_eq!(adjacent_range([0, 6, 0, 2, 0, 1], [0, 6, 2, 1, 0, 1]), Some([0, 6, 0, 3, 0, 1]));
+        // a gap, an overlap, backwards, both dimensions, other planes, equal
+        assert_eq!(adjacent_range([2, 1, 0, 4, 0, 1], [4, 1, 0, 4, 0, 1]), None);
+        assert_eq!(adjacent_range([2, 2, 0, 4, 0, 1], [3, 1, 0, 4, 0, 1]), None);
+        assert_eq!(adjacent_range([3, 1, 0, 4, 0, 1], [2, 1, 0, 4, 0, 1]), None);
+        assert_eq!(adjacent_range([0, 1, 0, 1, 0, 1], [1, 1, 1, 1, 0, 1]), None);
+        assert_eq!(adjacent_range([0, 1, 0, 1, 0, 1], [1, 1, 0, 1, 1, 1]), None);
+        assert_eq!(adjacent_range([0, 1, 0, 1, 0, 1], [0, 1, 0, 1, 0, 1]), None);
+        // one subresource by index, all of them
+        assert_eq!(adjacent_range([0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]), None);
+        assert_eq!(adjacent_range([ALL_SUBRESOURCES, 0, 0, 0, 0, 0], [0, 1, 0, 1, 0, 1]), None);
+        // ends past u32
+        assert_eq!(adjacent_range([u32::MAX, 1, 0, 1, 0, 1], [0, 1, 0, 1, 0, 1]), None);
+    }
+
+    /// A run of one texture's mips to one layout is said once, its range the
+    /// mips joined, written if any entry is; another texture, another layout
+    /// or a range that does not join the run's (a part of it again, a gap)
+    /// starts a new statement; the order stays.
+    #[test]
+    fn a_run_of_mips_to_one_layout_is_said_once() {
+        let entry = |sub: [u32; 6], to: u32| Texture {
+            sync: [SYNC_ALL; 2],
+            access: [ACCESS_COMMON; 2],
+            layout: [LAYOUT_COMMON, to],
+            resource: std::ptr::null_mut(),
+            sub,
+            flags: 0,
+        };
+        let (rt, sr) = (LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE);
+        let mut read = Read::default();
+        for (at, sub, to, written) in [
+            (0, [0, 1, 0, 1, 0, 1], sr, false),
+            (0, [0, 1, 0, 1, 0, 1], sr, false), // the same range again
+            (0, [1, 1, 0, 1, 0, 1], sr, true),
+            (0, [2, 1, 0, 1, 0, 1], sr, false),
+            (0, [2, 1, 0, 1, 0, 1], sr, false), // a part of the run again
+            (0, [3, 1, 0, 1, 0, 1], rt, false), // another layout
+            (1, [4, 1, 0, 1, 0, 1], rt, false), // another texture
+            (1, [6, 1, 0, 1, 0, 1], rt, true),  // a gap
+        ] {
+            read.textures.push(entry(sub, to));
+            read.says.push((at, written));
+        }
+        let mut said = Vec::new();
+        read.publish_layouts(|at, sub, layout, written| said.push((at, sub, layout, written)));
+        assert_eq!(
+            said,
+            [
+                (0, [0, 3, 0, 1, 0, 1], sr, true),
+                (0, [2, 1, 0, 1, 0, 1], sr, false),
+                (0, [3, 1, 0, 1, 0, 1], rt, false),
+                (1, [4, 1, 0, 1, 0, 1], rt, false),
+                (1, [6, 1, 0, 1, 0, 1], rt, true),
+            ]
+        );
+        let mut none = Vec::new();
+        Read::default().publish_layouts(|at, sub, layout, written| none.push((at, sub, layout, written)));
+        assert!(none.is_empty());
+    }
+
+    /// What the list resolves from the joined statements is what it resolves
+    /// from the entries one by one, for every subresource.
+    #[test]
+    fn joined_statements_resolve_to_the_same_layouts() {
+        let shape = [6, 3, 1];
+        let entries = [([0, 2, 0, 3, 0, 1], 7), ([2, 1, 0, 3, 0, 1], 7), ([3, 3, 1, 1, 0, 1], 9), ([3, 3, 2, 1, 0, 1], 9)];
+        let mut read = Read::default();
+        for (i, &(sub, to)) in entries.iter().enumerate() {
+            read.textures.push(Texture {
+                sync: [SYNC_ALL; 2],
+                access: [ACCESS_COMMON; 2],
+                layout: [LAYOUT_COMMON, to],
+                resource: std::ptr::null_mut(),
+                sub,
+                flags: 0,
+            });
+            read.says.push((0, i == 0));
+        }
+        let mut joined = Vec::new();
+        read.publish_layouts(|_, sub, layout, _| joined.push((sub, layout)));
+        assert_eq!(joined.len(), 2);
+        for subresource in 0..18 {
+            assert_eq!(
+                resolve_subresource_layout(shape, 1, joined.iter().copied(), subresource),
+                resolve_subresource_layout(shape, 1, entries.iter().copied(), subresource),
+                "subresource {subresource}"
+            );
+        }
+    }
 
     /// Only an entry that discards a texture straight
     /// into a layout it is read in is cleared; one into a layout it is then

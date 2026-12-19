@@ -459,31 +459,41 @@ impl Bits<'_> {
     }
 }
 
-/// First-level VLC lookup width in bits (2048 entries x 4 bytes = 8 KiB/table).
+/// First-level VLC lookup width in bits (2048 entries x 2 bytes = 4 KiB/table:
+/// the seven tables' primaries take 28 KiB, inside a 32 KiB L1 data cache).
 const VLC_PRIMARY_BITS: usize = 11;
-const VLC_SUBTABLE_FLAG: u32 = 0x8000_0000;
-const VLC_SYM_BIAS: i32 = 128;
+/// A primary entry with this bit names a subtable (its index in `sub_meta`).
+const VLC_SUBTABLE_FLAG: u16 = 0x8000;
+/// Added to a symbol so a leaf stores it unsigned (the scale table's go down to -60).
+const VLC_SYM_BIAS: i32 = 60;
 
 /// A two-level O(1) prefix code table built like FFmpeg's `ff_vlc_init_from_lengths`:
 /// codes are handed out in table order, each the next free one of its length.
-struct Vlc {
-    /// Packed primary entries: leaf `(len << 24) | ((sym + VLC_SYM_BIAS) & 0x00ff_ffff)`,
-    /// or subtable `VLC_SUBTABLE_FLAG | (sub_bits << 24) | (base & 0x00ff_ffff)`.
-    primary: [u32; 1 << VLC_PRIMARY_BITS],
+/// `VEC4`: the table's symbols are indexes into `VEC4_SYMS` (a packed vector of
+/// four values does not fit a leaf's ten symbol bits).
+struct Vlc<const VEC4: bool = false> {
+    /// Primary entries: leaf `(len << 10) | (sym + VLC_SYM_BIAS)` (five length bits,
+    /// ten symbol bits), or subtable `VLC_SUBTABLE_FLAG | index into sub_meta`.
+    primary: [u16; 1 << VLC_PRIMARY_BITS],
+    /// A subtable's start in `sub` and its width in bits (read only for codes
+    /// longer than [`VLC_PRIMARY_BITS`]).
+    sub_meta: Vec<(u32, u8)>,
+    /// Subtable leaves: `(len << 24) | ((sym + VLC_SYM_BIAS) & 0x00ff_ffff)`.
     sub: Vec<u32>,
     #[cfg(test)]
     codes: Vec<(u32, u8, i32)>,
 }
 
-impl Vlc {
-    fn new(entries: impl Iterator<Item = (i32, u8)>) -> Vlc {
+impl<const VEC4: bool> Vlc<VEC4> {
+    fn new(entries: impl Iterator<Item = (i32, u8)>) -> Self {
         let mut code = 0u64;
         let mut codes = Vec::new();
         for (symbol, len) in entries {
             codes.push((code as u32, len, symbol));
             code += 1 << (32 - len);
         }
-        let mut primary = [0u32; 1 << VLC_PRIMARY_BITS];
+        let mut primary = [0u16; 1 << VLC_PRIMARY_BITS];
+        let mut sub_meta = Vec::new();
         let mut sub = Vec::new();
         let pack_leaf = |sym: i32, len: u8| -> u32 {
             debug_assert!(len > 0 && len < 64);
@@ -506,7 +516,12 @@ impl Vlc {
                 1u64 << 32
             };
             if next_start >= hi {
-                *slot = pack_leaf(codes[idx].2, codes[idx].1);
+                // A code that fills a whole bucket is at most VLC_PRIMARY_BITS long.
+                let (_, len, symbol) = codes[idx];
+                let biased = symbol + VLC_SYM_BIAS;
+                assert!((1..=VLC_PRIMARY_BITS).contains(&usize::from(len)));
+                assert!((0..1024).contains(&biased), "VLC symbol {symbol} does not fit a leaf");
+                *slot = (u16::from(len) << 10) | biased as u16;
                 continue;
             }
             let mut j = idx;
@@ -535,29 +550,60 @@ impl Vlc {
                 sub[base + a..base + b].fill(entry);
                 k += 1;
             }
-            *slot = VLC_SUBTABLE_FLAG | ((sub_bits as u32) << 24) | (base as u32);
+            assert!(sub_meta.len() < usize::from(VLC_SUBTABLE_FLAG));
+            *slot = VLC_SUBTABLE_FLAG | sub_meta.len() as u16;
+            sub_meta.push((u32::try_from(base).unwrap(), sub_bits as u8));
         }
-        Vlc {
+        Self {
             primary,
+            sub_meta,
             sub,
             #[cfg(test)]
             codes,
         }
     }
 
+    /// A code longer than the primary's bits: its subtable's leaf.
+    #[cold]
+    fn lookup_sub(&self, v: u32, index: usize) -> (u32, i32) {
+        let (base, width) = self.sub_meta[index];
+        let suffix = (v << VLC_PRIMARY_BITS) >> (32 - u32::from(width));
+        let e = self.sub[base as usize + suffix as usize];
+        (e >> 24, (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS)
+    }
+
+    /// The length and (biased-back) symbol of the code at the top of `v`.
+    #[inline(always)]
+    fn lookup(&self, v: u32) -> (u32, i32) {
+        // The top eleven bits always index the 2048-entry primary.
+        let e = self.primary[(v >> (32 - VLC_PRIMARY_BITS)) as usize];
+        if e & VLC_SUBTABLE_FLAG == 0 {
+            (u32::from(e >> 10), i32::from(e & 1023) - VLC_SYM_BIAS)
+        } else {
+            self.lookup_sub(v, usize::from(e & !VLC_SUBTABLE_FLAG))
+        }
+    }
+
     #[inline(always)]
     fn read(&self, bits: &mut Bits) -> i32 {
-        let v = bits.peek32();
-        let p = (v >> (32 - VLC_PRIMARY_BITS)) as usize;
-        let mut e = self.primary[p];
-        if e & VLC_SUBTABLE_FLAG != 0 {
-            let sub_bits = (e >> 24) & 0x7f;
-            let base = (e & 0x00ff_ffff) as usize;
-            let idx = ((v << VLC_PRIMARY_BITS) >> (32 - sub_bits)) as usize;
-            e = self.sub[base + idx];
-        }
-        bits.pos += (e >> 24) as usize;
-        (e & 0x00ff_ffff) as i32 - VLC_SYM_BIAS
+        let (len, sym) = self.lookup(bits.peek32());
+        bits.pos += len as usize;
+        if VEC4 { i32::from(VEC4_SYMS[sym as usize]) - 1 } else { sym }
+    }
+}
+
+impl Vlc {
+    /// A run-level code and the sign bit after it, read with one peek: both
+    /// run-level alphabets' codes leave room in the 32 bits for the sign
+    /// (`(code, negative)`). Escape (0) and end of block (1) have no sign
+    /// of their own here, so only their code is taken.
+    #[inline(always)]
+    fn read_run(&self, bits: &mut Bits) -> (usize, bool) {
+        let word = bits.peek32();
+        let (len, code) = self.lookup(word);
+        debug_assert!(len < 32);
+        bits.pos += (len + u32::from(code > 1)) as usize;
+        (code as usize, (word << len) >> 31 == 0)
     }
 }
 
@@ -565,7 +611,7 @@ struct Codes {
     scale: Vlc,
     scale_rl: Vlc,
     coef: [Vlc; 2],
-    vec4: Vlc,
+    vec4: Vlc<true>,
     vec2: Vlc,
     vec1: Vlc,
 }
@@ -583,7 +629,7 @@ fn codes() -> &'static Codes {
                 Vlc::new(COEF0_SYMS.iter().zip(COEF0_LENS).map(|(&s, l)| (s as i32, l))),
                 pairs(&COEF1, 0),
             ],
-            vec4: Vlc::new(VEC4_SYMS.iter().zip(VEC4_LENS).map(|(&s, l)| (s as i32 - 1, l))),
+            vec4: Vlc::new(VEC4_LENS.into_iter().enumerate().map(|(i, l)| (i as i32, l))),
             vec2: pairs(&VEC2, -1),
             vec1: pairs(&VEC1, 0),
         }
@@ -1357,11 +1403,10 @@ impl Decoder {
             let mask = subframe_len - 1;
             let mut offset = cur;
             while offset < subframe_len {
-                let code = codes.coef[table].read(b);
+                let (code, negative) = codes.coef[table].read_run(b);
                 if code > 1 {
-                    offset += run[code as usize] as usize;
-                    let negative = !b.bit();
-                    let v = level[code as usize];
+                    offset += run[code] as usize;
+                    let v = level[code];
                     ch.coeffs[offset & mask] = if negative { -v } else { v };
                 } else if code == 1 {
                     break;
@@ -1927,22 +1972,64 @@ mod tests {
         }
     }
 
+    /// `read_run` takes a run-level code and its sign in one peek: for every
+    /// code of both coefficient tables, both signs and several bit offsets,
+    /// it gives what `read` then `bit` give (a level's sign is the bit after
+    /// its code, 0 = negative), and takes no sign after escape or end of block.
+    #[test]
+    fn run_lookup_takes_the_sign_with_the_code() {
+        let c = codes();
+        for t in &c.coef {
+            for &(code, len, symbol) in &t.codes {
+                for sign in [0u64, 1] {
+                    for offset in [0u32, 3, 7, 29, 31] {
+                        // offset zero bits, the code, the sign, then ones.
+                        let word = (u64::from(code >> (32 - len)) << (64 - offset - u32::from(len)))
+                            | (sign << (63 - offset - u32::from(len)))
+                            | (u64::MAX >> (offset + u32::from(len) + 1));
+                        let data = word.to_be_bytes();
+                        let mut slow = Bits { data: &data, pos: offset as usize, end: 64 };
+                        let mut fast = Bits { data: &data, pos: offset as usize, end: 64 };
+                        let read = slow.read_code_then_sign(t);
+                        let (got, negative) = t.read_run(&mut fast);
+                        assert_eq!(got as i32, symbol, "code {code:#x}/{len} at {offset}");
+                        assert_eq!(read.0, symbol);
+                        if symbol > 1 {
+                            assert_eq!(negative, sign == 0, "code {code:#x}/{len} sign {sign}");
+                            assert_eq!(read.1, Some(negative));
+                        }
+                        assert_eq!(fast.pos, slow.pos, "code {code:#x}/{len} at {offset}");
+                        assert_eq!(fast.pos, offset as usize + usize::from(len) + usize::from(symbol > 1));
+                    }
+                }
+            }
+        }
+    }
+
+    impl Bits<'_> {
+        /// The run-level decode's old two steps: the code, then a level's sign bit.
+        fn read_code_then_sign(&mut self, t: &Vlc) -> (i32, Option<bool>) {
+            let code = t.read(self);
+            (code, (code > 1).then(|| !self.bit()))
+        }
+    }
+
     /// Every 2-level O(1) VLC table gives the exact same symbol and bit length
     /// as prefix binary search on every code boundary and across random inputs.
     #[test]
     fn vlc_tables_match_prefix_binary_search() {
         let c = codes();
-        let tables = [
-            &c.scale,
-            &c.scale_rl,
-            &c.coef[0],
-            &c.coef[1],
-            &c.vec4,
-            &c.vec2,
-            &c.vec1,
-        ];
+        let tables = [&c.scale, &c.scale_rl, &c.coef[0], &c.coef[1], &c.vec2, &c.vec1];
         let mut noise = Noise(0x9e37_79b9_7f4a_7c15);
         for t in tables {
+            probe_table(t, &mut noise, |sym| sym);
+        }
+        // vec4 codes stand for indexes into VEC4_SYMS; reading one gives the packed vector.
+        probe_table(&c.vec4, &mut noise, |index| i32::from(VEC4_SYMS[index as usize]) - 1);
+    }
+
+    fn probe_table<const VEC4: bool>(t: &Vlc<VEC4>, noise: &mut Noise, symbol: impl Fn(i32) -> i32) {
+        {
             let mut probes = Vec::with_capacity(t.codes.len() * 3 + 4096);
             for &(code, _, _) in &t.codes {
                 probes.push(code.wrapping_sub(1));
@@ -1962,7 +2049,7 @@ mod tests {
                     end: 32,
                 };
                 let got_sym = t.read(&mut bits);
-                assert_eq!((got_sym, bits.pos), (exp_sym, exp_len as usize), "v={v:#010x}");
+                assert_eq!((got_sym, bits.pos), (symbol(exp_sym), exp_len as usize), "v={v:#010x}");
             }
         }
     }
@@ -2012,7 +2099,9 @@ mod tests {
         put_at(&mut frame, &mut bw, 0xffff_ffff, bands as u32);
         let &(c0_end, c0_end_len, _) = c.coef[0].codes.iter().find(|c| c.2 == 1).unwrap();
         let &(c0_nz, c0_nz_len, _) = c.coef[0].codes.iter().find(|c| c.2 > 1).unwrap();
-        let &(v4_nz, v4_nz_len, v4_sym) = c.vec4.codes.iter().find(|c| c.2 > 0).unwrap();
+        let &(v4_nz, v4_nz_len, _) =
+            c.vec4.codes.iter().find(|c| VEC4_SYMS[c.2 as usize] > 1).unwrap();
+        let v4_sym = i32::from(VEC4_SYMS[c.vec4.codes.iter().position(|e| e.0 == v4_nz).unwrap()]) - 1;
         let nz_v4: u32 = [0, 4, 8, 12].into_iter().filter(|sh| (v4_sym >> sh) & 0xf != 0).count() as u32;
         for _ in 0..2 {
             put_at(&mut frame, &mut bw, 0, 1); // table=0
@@ -2208,7 +2297,7 @@ mod tests {
 
         // VLC hot loop benchmark over pseudo-random 32-bit prefixes across all 7 tables.
         let c = codes();
-        let tables = [&c.scale, &c.scale_rl, &c.coef[0], &c.coef[1], &c.vec4, &c.vec2, &c.vec1];
+        let tables = [&c.scale, &c.scale_rl, &c.coef[0], &c.coef[1], &c.vec2, &c.vec1];
         let vlc_buf = noise.bytes(4096, 0);
         let vlc_iters = 50_000;
         let mut best_vlc = f64::MAX;
@@ -2224,9 +2313,10 @@ mod tests {
                 for t in tables {
                     sum = sum.wrapping_add(i64::from(t.read(&mut b)));
                 }
+                sum = sum.wrapping_add(i64::from(c.vec4.read(&mut b)));
             }
             std::hint::black_box(sum);
-            best_vlc = best_vlc.min(started.elapsed().as_secs_f64() * 1e9 / (vlc_iters * tables.len()) as f64);
+            best_vlc = best_vlc.min(started.elapsed().as_secs_f64() * 1e9 / (vlc_iters * (tables.len() + 1)) as f64);
         }
 
         let (mut decoder, frame, total_bits) = stereo_frame();

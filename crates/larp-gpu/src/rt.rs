@@ -2327,7 +2327,8 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let scratches: smallvec::SmallVec<[u64; 16]> =
+        (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     // (in address order once for the call: each build finds the next range by a binary search)
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let mut jobs = Vec::new();
@@ -2755,7 +2756,9 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
         COPIES.with(|c| c.borrow_mut().push((copy, at, len)));
         return Some(job);
     }
-    let mut copies = Vec::new();
+    // Two input buffers per indexed geometry: short batches stay on the
+    // stack until every geometry passes (vodka v0.8.0 5be1e92bb).
+    let mut copies = GeometryCopies::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
         match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
@@ -2788,18 +2791,27 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 /// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
-    let mut geometries = job.geometries.clone();
-    for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
-    }
-    for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
-    }
-    for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
-    }
+    // The driver reads the descriptions during the call. Geometry with
+    // nothing to stand in for is sized from the job's own; only one a
+    // later pass completes is patched, in a copy (vodka v0.8.0 5be1e92bb).
+    let mut adjusted = smallvec::SmallVec::<[D3D12_RAYTRACING_GEOMETRY_DESC; 4]>::new();
+    let geometries = if job.transforms.is_empty() && job.decodes.is_empty() && job.positions.is_empty() {
+        job.geometries.as_slice()
+    } else {
+        adjusted.extend_from_slice(&job.geometries);
+        for g in job.transforms.iter().map(|t| t.0) {
+            adjusted[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        }
+        for g in job.decodes.iter().map(|d| d.0) {
+            adjusted[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        }
+        for g in job.positions.iter().map(|p| p.0) {
+            adjusted[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        }
+        adjusted.as_slice()
+    };
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
+    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, geometries, instances);
     // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
     unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
@@ -2855,11 +2867,10 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
-        return Err(Refusal::Unreadable);
-    };
+    // Every field is needed: one guarded read of the 24 bytes, not five
+    // (vodka v0.8.0 5be1e92bb).
+    let [kind, flags, count, layout, lo, hi] = read::<[u32; 6]>(at).ok_or(Refusal::Unreadable)?;
+    let descs = u64::from(lo) | (u64::from(hi) << 32);
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
@@ -2895,17 +2906,17 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+    // A procedural description need only show its type; a triangle one
+    // needs its other 52 bytes, read at once (vodka v0.8.0 5be1e92bb).
+    if read::<u32>(g).ok_or(Refusal::Unreadable)? != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
+    let [flags, transform_lo, transform_hi, index_format, vertex_format, indices, vertices, ib_lo, ib_hi, vb_lo, vb_hi, stride_lo, stride_hi] =
+        read::<[u32; 13]>(g + 4).ok_or(Refusal::Unreadable)?;
+    let pair = |lo: u32, hi: u32| u64::from(lo) | (u64::from(hi) << 32);
+    let transform = pair(transform_lo, transform_hi);
+    let (ib, vb) = (pair(ib_lo, ib_hi), pair(vb_lo, vb_hi));
+    let stride_word = pair(stride_lo, stride_hi);
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -3188,6 +3199,9 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
 }
 
+/// The host copies a job's geometries read: two input buffers per indexed one.
+type GeometryCopies = smallvec::SmallVec<[(Arc<crate::shadow::Shadow>, u64, u64); 4]>;
+
 /// A geometry description (56 bytes) at `g` in host form ([`describe`], with the build's
 /// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
@@ -3196,7 +3210,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
 #[allow(clippy::type_complexity)]
 fn geometry(
     g: u64,
-    copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
+    copies: &mut GeometryCopies,
 ) -> Result<
     (
         D3D12_RAYTRACING_GEOMETRY_DESC,
@@ -4414,6 +4428,47 @@ fn changed_position_views(previous: &mut Option<[u64; 4]>, current: [u64; 4]) ->
 #[cfg(test)]
 mod scratch_and_view_tests {
     use super::{changed_position_views, ordered_scratch_addresses, scratch_range};
+
+    /// A header and a geometry description read whole, from an address
+    /// not 4-aligned, give each field at its offset, and the refusals the
+    /// field-by-field reads gave (vodka v0.8.0 5be1e92bb).
+    #[test]
+    fn grouped_rt_input_reads_keep_unaligned_fields_and_refusals() {
+        use super::{Refusal, describe, header};
+        let mut bytes = [0u8; 57];
+        let at = bytes[1..].as_ptr() as u64;
+        let mut store = |words: &[u32]| {
+            for (dst, word) in bytes[1..].chunks_exact_mut(4).zip(words) {
+                dst.copy_from_slice(&word.to_le_bytes());
+            }
+        };
+        // kind 1 (bottom), flags masked to their low 6 bits, count, layout 0,
+        // then the descriptions' address as two dwords, low first.
+        store(&[1, 0xffff_ffe5, 13, 0, 0xdead_beef, 0x1234]);
+        let h = header(at).unwrap();
+        assert!(!h.top);
+        assert_eq!((h.flags, h.count, h.descs), (0x25, 13, 0x1234_dead_beef));
+        store(&[0, 0, 1, 1]);
+        assert!(matches!(header(at), Err(Refusal::Layout)));
+        store(&[1]);
+        assert!(matches!(describe(at, 0), Err(Refusal::Procedural)));
+        // Triangles, flags 7, transform, packed index format 53, quantised
+        // positions (16), 11 indices, 17 vertices, ib, vb, stride word with
+        // the swap bit (0x8000) over a stride of 12.
+        store(&[0, 7, 0x11, 0x12, 53, 16, 11, 17, 0x21, 0x22, 0x31, 0x32, 0x800c, 0xff]);
+        let g = describe(at, 256).unwrap();
+        assert_eq!((g.transform, g.ib, g.vb), (0x12_0000_0011, 0x22_0000_0021, 0x32_0000_0031));
+        assert_eq!((g.index_format, g.vertex_format, g.indices, g.vertices), (53, 16, 11, 17));
+        assert_eq!((g.stride, g.swap), (12, true));
+        assert_eq!(g.desc.Flags.0, 3);
+        // SAFETY: describe made a triangle description.
+        let t = unsafe { g.desc.Anonymous.Triangles };
+        // 11 packed indices make 3 whole triangles; positions decode to 12 bytes.
+        assert_eq!((t.IndexCount, t.VertexCount, t.VertexBuffer.StrideInBytes), (9, 17, 12));
+        assert_eq!((t.Transform3x4, t.IndexBuffer, t.VertexBuffer.StartAddress), (256, 256, 256));
+        assert!(matches!(header(0), Err(Refusal::Unreadable)));
+        assert!(matches!(describe(0, 0), Err(Refusal::Unreadable)));
+    }
 
     #[test]
     fn scratch_ranges_follow_address_order_and_ignore_duplicate_starts() {

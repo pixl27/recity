@@ -302,6 +302,61 @@ static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
 static CARD_ANY_DIRTY: AtomicBool = AtomicBool::new(false);
 static CARD_ACTIVE_SENT: AtomicUsize = AtomicUsize::new(0);
 
+/// Pages an asking of `crate::watch` found written, with their last writes,
+/// or the marks of its 2 MiB chunks (`LARP_COLD_SKIP`).
+type Noted = Vec<(usize, u64)>;
+
+thread_local! {
+    /// This thread's reusable lists ([`Scratch`]) for the writes askings find
+    /// and for their chunk marks: a refresh no longer makes and frees a list
+    /// per range it asks about (vodka v0.8.0 b86717595, #4270).
+    static WRITES_SCRATCH: std::cell::Cell<Noted> = const { std::cell::Cell::new(Vec::new()) };
+    static MARKS_SCRATCH: std::cell::Cell<Noted> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// One of this thread's reusable lists, empty when taken. It is moved out of
+/// its place, not borrowed there, so a use inside a use (title memory is read
+/// while a list is held, and a guard's handler may run) finds the place empty
+/// and gets a list of its own instead of a borrow panic. It goes back emptied
+/// when dropped, on an unwind too, and gives its memory up past
+/// `crate::host::KEEP_BYTES` (`crate::host::Reuse`), so one large range does
+/// not keep that much for good.
+struct Scratch {
+    list: Noted,
+    home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>,
+}
+
+impl Scratch {
+    fn take(home: &'static std::thread::LocalKey<std::cell::Cell<Noted>>) -> Self {
+        // (A thread that is ending has no place any more: a list of its own.)
+        let list = home.try_with(std::cell::Cell::take).unwrap_or_default();
+        debug_assert!(list.is_empty());
+        Self { list, home }
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = Noted;
+    fn deref(&self) -> &Noted {
+        &self.list
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut Noted {
+        &mut self.list
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        use crate::host::Reuse;
+        let mut list = std::mem::take(&mut self.list);
+        list.reuse();
+        let _ = self.home.try_with(|home| home.set(list));
+    }
+}
+
 /// Since the last frame line: bytes copied to card sides and the ranges
 /// they were; pieces compared on the card, pieces fetched and their
 /// bytes; the waits for the card the fetches added and their microseconds.
@@ -598,14 +653,16 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // In place: a range that starts at or before the end of the one kept
+    // before it joins it (vodka v0.8.0 d0456a4f3).
+    ranges.dedup_by(|next, kept| {
+        if next.0 > kept.1 {
+            return false;
         }
-    }
-    out
+        kept.1 = kept.1.max(next.1);
+        true
+    });
+    ranges
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -3339,18 +3396,21 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of one run's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e) else {
+            let mut written = Scratch::take(&WRITES_SCRATCH);
+            let Some(now) = crate::watch::writes_into(a, e, &mut written) else {
                 MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
                 return true;
             };
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 written
-                    .into_iter()
-                    .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
-                    .map(|(page, _)| page)
+                    .iter()
+                    .filter(|&&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .map(|&(page, _)| page)
                     .collect()
             };
+            // Back before title memory is read below.
+            drop(written);
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
@@ -3438,7 +3498,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
+        let busy: Vec<(usize, usize)> = self
             .pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -3446,50 +3506,49 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        // The gaps around ranges shaders are writing, found once for every
+        // use below (vodka v0.8.0 d0456a4f3); the whole range when none.
+        let has_busy = !busy.is_empty();
+        let whole = [(from, to)];
+        let gaps;
+        let free: &[(usize, usize)] = if has_busy {
+            gaps = outside(from, to, busy);
+            &gaps
+        } else {
+            &whole
+        };
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
-        if !busy.is_empty() && crate::askwhy::on() {
-            let left: usize = outside(from, to, busy.clone()).iter().map(|r| r.1 - r.0).sum();
+        if has_busy && crate::askwhy::on() {
+            let left: usize = free.iter().map(|r| r.1 - r.0).sum();
             crate::askwhy::busy(to - from - left);
         }
         // Diagnostics: the write-combined heap's bytes asked about, by
         // class (`crate::wcheap`).
         #[cfg(feature = "diagnostics")]
         if crate::regions::meets_wc_heap(from, to - from) {
-            crate::wcheap::refresh(&self.held, &outside(from, to, busy.clone()));
+            crate::wcheap::refresh(&self.held, free);
         }
         // Final ranges there (`crate::finals`): taken once per generation,
         // never asked about; the rest as below.
         if crate::finals::touches(from, to) {
-            if let Some(bytes) = self.update_final(&outside(from, to, busy.clone())) {
+            if let Some(bytes) = self.update_final(free) {
                 return bytes;
             }
         }
-        if !busy.is_empty() {
-            // Around ranges shaders are writing: the gaps, each as below
-            // (in the world most submissions have such ranges; copying the
-            // gaps whole cost ~1 s per frame).
-            busy.sort_unstable();
-            let mut gaps = Vec::new();
-            let mut at = from;
-            for (a, e) in busy {
-                if a > at {
-                    gaps.push((at, a));
-                }
-                at = at.max(e);
-            }
-            if at < to {
-                gaps.push((at, to));
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                GAPS[0].fetch_add(1, Ordering::Relaxed);
-                GAPS[1].fetch_add(gaps.len() as u64, Ordering::Relaxed);
-            }
-            return gaps.into_iter().map(|(a, e)| self.update_free(a, e)).sum();
+        if !has_busy {
+            return self.update_free(from, to);
         }
-        self.update_free(from, to)
+        // Around ranges shaders are writing: the gaps, each as below (in
+        // the world most submissions have such ranges; copying the gaps
+        // whole cost ~1 s per frame).
+        #[cfg(feature = "diagnostics")]
+        {
+            GAPS[0].fetch_add(1, Ordering::Relaxed);
+            GAPS[1].fetch_add(free.len() as u64, Ordering::Relaxed);
+        }
+        free.iter().map(|&(a, e)| self.update_free(a, e)).sum()
     }
 
     /// [`Shadow::update`] of `gaps` (in order, apart; where no shader
@@ -3503,7 +3562,7 @@ impl Shadow {
         let mut any = false;
         let mut bytes = 0;
         // The parts outside final ranges, each with its gap.
-        let mut pieces: Vec<(usize, usize, (usize, usize))> = Vec::new();
+        let mut pieces = smallvec::SmallVec::<[(usize, usize, (usize, usize)); 4]>::new();
         for &(from, to) in gaps {
             let once = |a: usize, b: usize| {
                 #[cfg(feature = "diagnostics")]
@@ -3548,13 +3607,14 @@ impl Shadow {
             while k < pieces.len() && pieces[k].2 == span && pieces[k].0 / PAGE <= (pieces[k - 1].1 - 1) / PAGE + 1 {
                 k += 1;
             }
-            let group: Vec<(usize, usize)> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
+            let group: smallvec::SmallVec<[(usize, usize); 4]> = pieces[i..k].iter().map(|&(a, b, _)| (a, b)).collect();
             i = k;
             let (first, last) = (group[0].0, group[group.len() - 1].1);
             if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
                 #[cfg(feature = "diagnostics")]
                 let asking = std::time::Instant::now();
-                if let Some((now, written)) = crate::watch::writes_marked(first, last, true, None) {
+                let mut written = Scratch::take(&WRITES_SCRATCH);
+                if let Some(now) = crate::watch::writes_marked_into(first, last, true, None, &mut written) {
                     if self.watched.load(Ordering::Relaxed) == 0 {
                         let _ = self.watched.compare_exchange(
                             0,
@@ -3586,6 +3646,7 @@ impl Shadow {
                     bytes += copied;
                     continue;
                 }
+                drop(written);
                 self.watched.store(NOT_WATCHED, Ordering::Relaxed);
             }
             // Not watched (or nothing asked): copied whole.
@@ -3673,14 +3734,15 @@ impl Shadow {
             }
 
             let skip = cold_skip();
-            let mut marks = Vec::new();
+            let mut written = Scratch::take(&WRITES_SCRATCH);
+            let mut marks = Scratch::take(&MARKS_SCRATCH);
             #[cfg(feature = "diagnostics")]
             let asking = std::time::Instant::now();
 
             // Known guarded view spans go straight to guards without touching GetWriteWatch.
             if mode == WATCHED_GUARDED {
-                if let Some((now, written)) =
-                    crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+                if let Some(now) =
+                    crate::watch::writes_guarded_marked_into(from, to, skip.then_some(&mut *marks), &mut written)
                 {
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3708,8 +3770,8 @@ impl Shadow {
                 marks.clear();
             }
 
-            if let Some((now, written)) =
-                crate::watch::writes_marked(from, to, false, skip.then_some(&mut marks))
+            if let Some(now) =
+                crate::watch::writes_marked_into(from, to, false, skip.then_some(&mut *marks), &mut written)
             {
                 self.watched.store(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -3749,8 +3811,8 @@ impl Shadow {
             }
 
             marks.clear();
-            if let Some((now, written)) =
-                crate::watch::writes_guarded_marked(from, to, skip.then_some(&mut marks))
+            if let Some(now) =
+                crate::watch::writes_guarded_marked_into(from, to, skip.then_some(&mut *marks), &mut written)
             {
                 self.watched.store(WATCHED_GUARDED, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -3871,14 +3933,30 @@ impl Shadow {
         if self.owned {
             return (0, 0, 0);
         }
-        let ranges = self.cut(ranges);
+        // One range inside the buffer is already cut and joined; with no
+        // shader writes, the ranges are all free (vodka v0.8.0 d0456a4f3).
+        let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+        let cut;
+        let ranges = match ranges {
+            &[(a, b)] if a < b && a >= start && b <= end => ranges,
+            _ => {
+                cut = self.cut(ranges);
+                cut.as_slice()
+            }
+        };
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
         let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let gaps: Vec<(usize, usize)>;
+        let free: &[(usize, usize)] = if busy.is_empty() {
+            ranges
+        } else {
+            gaps = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+            &gaps
+        };
         let mut copied = 0;
-        for &(lo, hi) in &free {
+        for &(lo, hi) in free {
             // Final ranges there (`crate::finals`): taken once per
             // generation, then left alone.
             let once = |a: usize, b: usize| {
@@ -7975,5 +8053,84 @@ mod carded_tests {
         }
 
         writer.join().expect("writer completed");
+    }
+}
+
+#[cfg(test)]
+mod scratch_tests {
+    use super::{MARKS_SCRATCH, Scratch, WRITES_SCRATCH, joined, outside};
+
+    /// Joined in place: sorted, ranges that overlap or touch made one,
+    /// ranges apart kept apart, a range inside another absorbed.
+    #[test]
+    fn joined_in_place_merges_touching_and_overlapping_ranges() {
+        let ranges = vec![(50, 60), (10, 20), (20, 25), (12, 14), (30, 40), (35, 45), (60, 61), (70, 70)];
+        // 10..20 and 20..25 touch, 12..14 is inside: 10..25. 30..40 and
+        // 35..45 overlap: 30..45. 50..60 and 60..61 touch: 50..61. The empty
+        // 70..70 starts past 61 and stays.
+        assert_eq!(joined(ranges), vec![(10, 25), (30, 45), (50, 61), (70, 70)]);
+        assert_eq!(joined(Vec::new()), Vec::<(usize, usize)>::new());
+        assert_eq!(joined(vec![(5, 9)]), vec![(5, 9)]);
+    }
+
+    /// The gaps `Shadow::update` copies around shader writes, now found by
+    /// `outside`, are the ones its own loop found: busy ranges overlap the
+    /// asked range but may stick out of either end.
+    #[test]
+    fn outside_gives_the_gaps_around_busy_ranges() {
+        let (from, to) = (100, 200);
+        // Sticks out below, inside, overlapping another, sticks out above.
+        let busy = vec![(150, 170), (90, 110), (160, 175), (190, 230)];
+        assert_eq!(outside(from, to, busy), vec![(110, 150), (175, 190)]);
+        assert_eq!(outside(from, to, vec![(80, 250)]), Vec::<(usize, usize)>::new());
+        assert_eq!(outside(from, to, vec![(120, 130)]), vec![(100, 120), (130, 200)]);
+    }
+
+    /// A list given back comes back empty with its memory, and the marks'
+    /// list is another one.
+    #[test]
+    fn a_scratch_list_comes_back_empty_with_its_memory() {
+        let mut list = Scratch::take(&WRITES_SCRATCH);
+        list.extend((0..100).map(|i| (i, 1)));
+        let (at, capacity) = (list.as_ptr(), list.capacity());
+        drop(list);
+        for _ in 0..3 {
+            let mut list = Scratch::take(&WRITES_SCRATCH);
+            assert!(list.is_empty());
+            assert_eq!((list.as_ptr(), list.capacity()), (at, capacity));
+            list.push((7, 7));
+        }
+        assert_eq!(Scratch::take(&MARKS_SCRATCH).capacity(), 0);
+    }
+
+    /// A use inside a use gets a list of its own (no borrow panic), and the
+    /// outer list is untouched by it.
+    #[test]
+    fn a_scratch_list_taken_inside_its_own_use_is_another_list() {
+        let mut outer = Scratch::take(&WRITES_SCRATCH);
+        outer.push((1, 10));
+        {
+            let mut inner = Scratch::take(&WRITES_SCRATCH);
+            assert!(inner.is_empty());
+            inner.push((2, 20));
+        }
+        outer.push((3, 30));
+        assert_eq!(outer[..], [(1, 10), (3, 30)]);
+    }
+
+    /// A list grown past KEEP_BYTES gives its memory up when it goes back,
+    /// on an unwind too.
+    #[test]
+    fn a_large_scratch_list_gives_its_memory_up() {
+        let big = crate::host::KEEP_BYTES / std::mem::size_of::<(usize, u64)>() + 1;
+        let result = std::panic::catch_unwind(|| {
+            let mut list = Scratch::take(&MARKS_SCRATCH);
+            list.resize(big, (0, 0));
+            panic!("unwinds with the list held");
+        });
+        assert!(result.is_err());
+        let list = Scratch::take(&MARKS_SCRATCH);
+        assert!(list.is_empty());
+        assert_eq!(list.capacity(), 0);
     }
 }
