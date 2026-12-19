@@ -940,10 +940,12 @@ impl Lanes {
     }
 
     /// Moves a queue's enqueued commands to the workers (on the title's
-    /// Submit, or because the queue fills).
-    fn submit(&mut self, id: u64) {
+    /// Submit, or because the queue fills). Returns the reads it added
+    /// (status entries are not reads: [`Lane::flush`] writes them here or a
+    /// finishing read does).
+    fn submit(&mut self, id: u64) -> usize {
         let Some(class) = self.lanes.get(&id).map(|l| l.class) else {
-            return;
+            return 0;
         };
         // A class that had nothing waiting starts from now, not from the
         // credit it left behind.
@@ -955,11 +957,12 @@ impl Lanes {
             self.clock[class] = self.clock[class].max(self.now);
         }
         let Some(lane) = self.lanes.get_mut(&id) else {
-            return;
+            return 0;
         };
         if lane.reads.is_empty() {
             lane.clock = lane.clock.max(self.lane_now[class]);
         }
+        let before = lane.reads.len();
         let now = Stamp::now();
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
@@ -972,8 +975,16 @@ impl Lanes {
                 }
             }
         }
+        let added = lane.reads.len() - before;
         lane.flush();
         stats::depth(self.lanes.values().map(|l| l.reads.len()).sum());
+        added
+    }
+
+    /// Whether any lane has a submitted read no worker has started: work a
+    /// woken worker could take (or, short of staging, wait for).
+    fn reads_waiting(&self) -> bool {
+        self.lanes.values().any(|l| !l.reads.is_empty())
     }
 }
 
@@ -1322,11 +1333,41 @@ extern "system" fn submit(this: QueueRef) {
     let Some(scheduler) = scheduler() else {
         return;
     };
-    let mut lanes = scheduler.lock();
-    let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
-    tracing::trace!(commands = pending, "dstorage: submit");
-    lanes.submit(id);
-    scheduler.work.notify_all();
+    scheduler.submit_explicit(id);
+}
+
+impl Scheduler {
+    /// The title's own Submit: the batch goes to the workers through
+    /// [`Lanes::submit`] (flush, clocks and depth as for any submit), and
+    /// the workers are woken unless the batch added no read and no read
+    /// waits on any lane. Returns whether it woke them.
+    ///
+    /// Skipping that empty wake is vodka v0.8.0 b9378de9f (after
+    /// recompdev/tequila v0.3.0 49973e7 and larp-more-better), narrowed to
+    /// the explicit Submit: a full queue's submit in `enqueue` always
+    /// wakes. A status-only batch has nothing for a worker to start: its
+    /// entries are written by [`Lane::flush`] here or by the finish of an
+    /// earlier read. A read that waits (for staging too) keeps the
+    /// broadcast. The lock is let go before the wake, so a woken worker
+    /// does not find it held.
+    fn submit_explicit(&self, id: u64) -> bool {
+        let mut lanes = self.lock();
+        let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
+        tracing::trace!(commands = pending, "dstorage: submit");
+        let added = lanes.submit(id);
+        let wake = submit_wakes(added, lanes.reads_waiting());
+        drop(lanes);
+        if wake {
+            self.work.notify_all();
+        }
+        wake
+    }
+}
+
+/// Whether an explicit Submit wakes the workers: it added reads, or reads
+/// still wait for a worker (a backlog one may now take).
+fn submit_wakes(added_reads: usize, reads_waiting: bool) -> bool {
+    added_reads > 0 || reads_waiting
 }
 
 /// Ends the queue whatever its reference count: what was not started never
@@ -1410,6 +1451,23 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
+        // A mip handle's transient buffer is the layer's own memory, with no
+        // guard and no reader but the landing: the file is read straight
+        // into it, not beside and copied (larp-more-better #219 1b361fb1, by
+        // way of vodka v0.8.0 7971c019b). A read that fails may leave a
+        // prefix there; the failed landing (`run_job`) discards the whole
+        // buffer, so nothing partial is published.
+        if options & MEMORY_SOURCE == 0 && matches!(into, Some(Destination::Buffer(_))) {
+            check_file_range(request).map_err(|hr| fail(hr, "reading the plain source"))?;
+            return stats::timed(Phase::Write, || {
+                into_destination(request, into, size, |out| {
+                    read_into(request, out)?;
+                    Ok(size)
+                })
+            })
+            .map(|()| Served::Plain)
+            .map_err(|hr| fail(hr, "reading the plain source"));
+        }
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
@@ -1601,9 +1659,21 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
 /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
 fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+    check_file_range(request)?;
     let size = request.source_size as usize;
     if size == 0 {
         return Ok(Vec::new());
+    }
+    let mut bytes = vec![0; size];
+    read_into(request, &mut bytes)?;
+    Ok(bytes)
+}
+
+/// Fails a file request whose source range runs past the file's end (or
+/// overflows) with [`END_OF_FILE`], before anything is allocated or written.
+fn check_file_range(request: &Request) -> Result<(), HRESULT> {
+    if request.source_size == 0 {
+        return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
@@ -1615,9 +1685,7 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
     {
         return Err(END_OF_FILE);
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(bytes)
+    Ok(())
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
@@ -2178,6 +2246,133 @@ mod queue_tests {
         release(array);
     }
 
+    fn empty_scheduler() -> Scheduler {
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.insert(2, Lane::new(1, 8));
+        Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() }
+    }
+
+    fn enqueue_read(scheduler: &Scheduler, id: u64, source_size: u32) {
+        scheduler.lock().lanes.get_mut(&id).unwrap().unsubmitted.push(Command::Read(
+            QueuedRequest::new(test_req(source_size, 0)),
+            None,
+        ));
+    }
+
+    #[test]
+    fn explicit_submit_wakes_only_for_reads_added_or_waiting() {
+        assert!(!submit_wakes(0, false));
+        assert!(submit_wakes(0, true));
+        assert!(submit_wakes(1, false));
+        assert!(submit_wakes(2, true));
+    }
+
+    #[test]
+    fn submit_counts_reads_not_status_entries() {
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        assert_eq!(lanes.submit(1), 0);
+        assert_eq!(lanes.submit(7), 0, "an unknown queue adds nothing");
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+        lane.unsubmitted.push(test_status(array, 0));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), None));
+        assert_eq!(lanes.submit(1), 2);
+        assert!(lanes.reads_waiting());
+        let a = lanes.start().unwrap();
+        let b = lanes.start().unwrap();
+        assert!(!lanes.reads_waiting(), "running reads are not waiting ones");
+        lanes.finish(&a, Ok(()));
+        lanes.finish(&b, Ok(()));
+        assert_eq!(status_result(array, 0), S_OK);
+        release(array);
+    }
+
+    #[test]
+    fn an_empty_or_status_only_submit_skips_the_wake_and_still_writes_its_status() {
+        let s = empty_scheduler();
+        assert!(!s.submit_explicit(1), "nothing enqueued, nothing waiting");
+        // A status with no read before it is written by the flush in Submit.
+        let array = status_array_for_test(1);
+        s.lock().lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 0));
+        assert!(!s.submit_explicit(1));
+        assert_eq!(status_result(array, 0), S_OK);
+        // A status behind a running read: no wake; the read's finish writes it.
+        enqueue_read(&s, 1, 64);
+        assert!(s.submit_explicit(1));
+        let job = s.lock().start().unwrap();
+        s.lock().lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 0));
+        assert!(!s.submit_explicit(1));
+        assert_eq!(status_result(array, 0), E_PENDING);
+        s.lock().finish(&job, Ok(()));
+        assert_eq!(status_result(array, 0), S_OK);
+        assert!(!s.submit_explicit(1));
+        release(array);
+    }
+
+    #[test]
+    fn a_read_waiting_on_another_lane_or_on_staging_keeps_the_wake() {
+        let s = empty_scheduler();
+        enqueue_read(&s, 2, 64);
+        assert!(s.submit_explicit(2));
+        assert!(s.submit_explicit(1), "lane 2's read waits for a worker");
+        let job = s.lock().start().unwrap();
+        s.lock().finish(&job, Ok(()));
+        assert!(!s.submit_explicit(1));
+
+        // Staging for one read: the second waits for it, and an empty Submit
+        // meanwhile still wakes the workers.
+        let mut lanes = test_lanes(4 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        let s = Scheduler { lanes: Mutex::new(lanes), work: Condvar::new(), finished: Condvar::new() };
+        enqueue_read(&s, 1, 4 << 20);
+        enqueue_read(&s, 1, 4 << 20);
+        assert!(s.submit_explicit(1));
+        let first = s.lock().start().expect("the first read fits");
+        assert!(s.lock().start().is_none(), "the second waits for staging");
+        assert!(s.submit_explicit(1));
+        s.lock().finish(&first, Ok(()));
+        let second = s.lock().start().expect("staging came back");
+        s.lock().finish(&second, Ok(()));
+        assert!(!s.submit_explicit(1));
+    }
+
+    #[test]
+    fn a_sleeping_worker_wakes_for_a_submit_with_a_read() {
+        use std::time::{Duration, Instant};
+        const LIMIT: Duration = Duration::from_secs(5);
+        let s = empty_scheduler();
+        std::thread::scope(|scope| {
+            let (ready, asleep) = std::sync::mpsc::channel();
+            let s = &s;
+            let worker = scope.spawn(move || {
+                let mut lanes = s.lock();
+                assert!(lanes.start().is_none());
+                ready.send(()).unwrap();
+                let deadline = Instant::now() + LIMIT;
+                loop {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let (guard, timeout) = s.work.wait_timeout(lanes, left).unwrap();
+                    lanes = guard;
+                    assert!(!timeout.timed_out(), "the worker stayed asleep");
+                    if let Some(job) = lanes.start() {
+                        lanes.finish(&job, Ok(()));
+                        return job.seq;
+                    }
+                }
+            });
+            asleep.recv_timeout(LIMIT).unwrap();
+            // The worker holds the lock until it waits; the empty Submit
+            // below is not what it may depend on.
+            assert!(!s.submit_explicit(1));
+            enqueue_read(s, 1, 64);
+            assert!(s.submit_explicit(1));
+            assert_eq!(worker.join().unwrap(), 0);
+        });
+    }
+
     include!("dstorage/submit_bench.rs");
 
     fn push_read(lanes: &mut Lanes, id: u64, source_size: u32) {
@@ -2692,6 +2887,52 @@ mod queue_tests {
         // A range that fits is still read, and its bytes still come back.
         let in_range = Request { offset: 1, source_size: 4, ..request };
         assert_eq!(read_file_bytes(&in_range).unwrap(), b"ello");
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A plain file read into a mip handle's buffer lands its bytes there
+    /// (read straight in), and a range past the file's end fails before the
+    /// buffer is written.
+    #[test]
+    fn a_plain_file_read_goes_straight_into_a_mip_buffer() {
+        let _one = mip_buffers();
+        let path = std::env::temp_dir().join(format!("larp-dstorage-mipread-{}.bin", std::process::id()));
+        std::fs::write(&path, b"0123456789abcdef").unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        for (offset, size, expected) in [(3, 8, Ok(())), (10, 8, Err(END_OF_FILE)), (u64::MAX, 2, Err(END_OF_FILE))] {
+            let (handle, ptr) = mip_handle_with_buffer(16);
+            // SAFETY: the handle's buffer holds 16 bytes and nothing else writes it.
+            unsafe { ptr.write_bytes(0xa5, 16) };
+            let into = larp_gpu::mips::destination(ptr as usize, 16);
+            let request = Request {
+                options: 0,
+                destination: ptr.cast(),
+                _page_offset: 0,
+                destination_size: 16,
+                source: file.cast_const(),
+                offset,
+                source_size: size,
+                intermediate_size: 0,
+                tag: 0,
+                name: std::ptr::null(),
+            };
+            let result = execute(&request, Some(&into));
+            assert_eq!(result.as_ref().map(|_| ()).map_err(|&hr| hr), expected);
+            // SAFETY: as above; the read has finished.
+            let out = unsafe { std::slice::from_raw_parts(ptr, 16) }.to_vec();
+            match expected {
+                Ok(()) => {
+                    assert!(matches!(result, Ok(Served::Plain)));
+                    assert_eq!(&out[..8], b"3456789a");
+                    assert_eq!(&out[8..], &[0xa5; 8], "nothing past the source size is written");
+                }
+                Err(_) => assert_eq!(out, [0xa5; 16], "a range past the end writes nothing"),
+            }
+            larp_gpu::mips::landed(into, expected.is_ok());
+            larp_gpu::mips::release(handle);
+        }
         release::<File>(file.cast());
         std::fs::remove_file(&path).unwrap();
     }
