@@ -945,22 +945,77 @@ pub fn destination(at: usize, len: usize) -> Destination {
     if BUFFERS.load(Relaxed) == 0 {
         return Destination::Title;
     }
-    let end = at.saturating_add(len);
-    let found = with_mips(|m| {
-        let before = m.buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
-        let after = m.buffers.range(at..end).next().filter(|&(&a, _)| a > at);
-        match (before, after) {
-            (Some((&a, b)), None) if end <= a + b.memory.len => {
-                Some(Destination::Buffer(Hold { memory: b.memory.clone(), from: at - a, len }))
-            }
-            (None, None) => Some(Destination::Title),
-            _ => None,
-        }
-    });
+    let found = with_mips(|m| destination_in(&m.buffers, at, len));
     found.unwrap_or_else(|| {
         premise(OUTSIDE, || format!("a read into {at:#x}+{len:#x} runs past a mip handle's buffer"));
         Destination::Refused
     })
+}
+
+/// Where `at`+`len` lies among the transient `buffers`, by one lookup: the
+/// buffers lie apart, so the last one starting at or before the request's
+/// last byte holds it, crosses its start or ends before it. `None` where
+/// the request runs into or past a buffer it does not lie in. A request of
+/// no bytes is placed by its start (vodka v0.8.0 f1540324b).
+fn destination_in(buffers: &BTreeMap<usize, Buffer>, at: usize, len: usize) -> Option<Destination> {
+    let end = at.saturating_add(len);
+    let last = end.saturating_sub(1).max(at);
+    let Some((&base, b)) = buffers.range(..=last).next_back() else {
+        return Some(Destination::Title);
+    };
+    if base > at {
+        return None;
+    }
+    let limit = base + b.memory.len;
+    if at >= limit {
+        return Some(Destination::Title);
+    }
+    (end <= limit).then(|| Destination::Buffer(Hold { memory: b.memory.clone(), from: at - base, len }))
+}
+
+#[cfg(test)]
+mod destination_tests {
+    use super::*;
+
+    fn buffer() -> Buffer {
+        Buffer {
+            handle: 0,
+            change: None,
+            offset: 0,
+            memory: Memory::zeroed(32),
+            landed: BTreeMap::new(),
+            covered: 0,
+            failed: false,
+            check: None,
+        }
+    }
+
+    /// The two-lookup answer `destination_in` replaces.
+    fn by_two_lookups(buffers: &BTreeMap<usize, Buffer>, at: usize, len: usize) -> Option<Option<(usize, usize)>> {
+        let end = at.saturating_add(len);
+        let before = buffers.range(..=at).next_back().filter(|&(&a, b)| a + b.memory.len > at);
+        let after = buffers.range(at..end).next().filter(|&(&a, _)| a > at);
+        match (before, after) {
+            (Some((&a, b)), None) if end <= a + b.memory.len => Some(Some((a, at - a))),
+            (None, None) => Some(None),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn one_lookup_places_every_request_as_two_did() {
+        let buffers = BTreeMap::from([(32, buffer()), (96, buffer()), (128, buffer())]);
+        for at in (0..200).chain([usize::MAX - 3, usize::MAX]) {
+            for len in [0, 1, 2, 31, 32, 33, 64, 65, 100] {
+                let got = destination_in(&buffers, at, len).map(|d| match d {
+                    Destination::Buffer(h) => Some((buffers.iter().find(|(_, b)| Arc::ptr_eq(&b.memory, &h.memory)).map(|(&a, _)| a).unwrap(), h.from)),
+                    Destination::Title => None,
+                    Destination::Refused => panic!("never refused here"),
+                });
+                assert_eq!(got, by_two_lookups(&buffers, at, len), "at {at}, len {len}");
+            }
+        }
+    }
 }
 
 /// Adds `[from, to)` to `landed` (a buffer's pieces landed: disjoint ranges,

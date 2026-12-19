@@ -149,20 +149,21 @@ impl Free {
     }
 
     /// A piece free again: joined with the free pieces beside it.
-    fn give_back(&mut self, mut at: u64, mut len: u64) {
+    fn give_back(&mut self, at: u64, mut len: u64) {
         self.bytes += len;
-        if let Some((&before, &n)) = self.pieces.range(..at).next_back()
-            && before + n == at
+        // The right neighbour is taken in, then the left one grown in place:
+        // one removal and no reinsertion where a left neighbour joins
+        // (vodka v0.8.0 f1540324b).
+        if let Some(n) = self.pieces.remove(&(at + len)) {
+            len += n;
+        }
+        if let Some((&before, n)) = self.pieces.range_mut(..at).next_back()
+            && before + *n == at
         {
-            self.pieces.remove(&before);
-            at = before;
-            len += n;
+            *n += len;
+        } else {
+            self.pieces.insert(at, len);
         }
-        if let Some(&n) = self.pieces.get(&(at + len)) {
-            self.pieces.remove(&(at + len));
-            len += n;
-        }
-        self.pieces.insert(at, len);
     }
 
     /// Every piece of a heap of `size` bytes is free.
@@ -242,6 +243,28 @@ struct Pool<T = ID3D12Heap> {
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
+/// The fullest heap with a free piece of `len` bytes (the first of a tie):
+/// its number, the piece's offset and length. A heap with no fewer free
+/// bytes than the best so far is not searched (vodka v0.8.0 f1540324b).
+fn fullest_fit<T>(heaps: &[Option<Heap<T>>], len: u64) -> Option<(usize, u64, u64)> {
+    let mut best = None;
+    let mut least_free = u64::MAX;
+    for (i, h) in heaps.iter().enumerate() {
+        let Some(h) = h else { continue };
+        if best.is_some() && h.free.bytes >= least_free {
+            continue;
+        }
+        if let Some((at, n)) = h.free.fit(len) {
+            best = Some((i, at, n));
+            least_free = h.free.bytes;
+            if least_free == len {
+                break;
+            }
+        }
+    }
+    best
+}
+
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 enum HeapRequest<T> {
     Existing(T, usize, u64),
@@ -251,17 +274,7 @@ enum HeapRequest<T> {
 impl<T: Clone> Pool<T> {
     /// Take an existing fit before consulting the growth cooldown.
     fn request(&mut self, len: u64, now: impl FnOnce() -> Instant) -> Option<HeapRequest<T>> {
-        let fullest = self
-            .heaps
-            .iter()
-            .enumerate()
-            .filter_map(|(i, h)| {
-                let h = h.as_ref()?;
-                let (at, n) = h.free.fit(len)?;
-                Some((h.free.bytes, i, at, n))
-            })
-            .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        if let Some((i, at, n)) = fullest_fit(&self.heaps, len)
             && let Some(h) = self.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
@@ -721,6 +734,63 @@ mod tests {
     use super::*;
 
     const OOM: Option<HRESULT> = Some(HRESULT(crate::object::E_OUTOFMEMORY));
+
+    fn heap_with(size: u64, free: &[(u64, u64)]) -> Option<Heap<()>> {
+        let pieces: BTreeMap<u64, u64> = free.iter().copied().collect();
+        let bytes = pieces.values().sum();
+        assert!(bytes <= size);
+        Some(Heap { heap: (), free: Free { pieces, bytes }, empty_since: None })
+    }
+
+    /// What the old selection chose: the least free bytes among the heaps
+    /// with a fit, the first of a tie.
+    fn fullest_by_scan(heaps: &[Option<Heap<()>>], len: u64) -> Option<(usize, u64, u64)> {
+        heaps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, h)| {
+                let h = h.as_ref()?;
+                let (at, n) = h.free.fit(len)?;
+                Some((h.free.bytes, i, at, n))
+            })
+            .min_by_key(|&(free, ..)| free)
+            .map(|(_, i, at, n)| (i, at, n))
+    }
+
+    #[test]
+    fn the_fullest_fit_is_the_one_the_full_scan_chose() {
+        let heaps = [
+            None,
+            heap_with(64, &[(0, 48)]),
+            heap_with(64, &[(0, 8), (16, 8)]),
+            heap_with(64, &[(0, 8), (24, 16)]),
+            heap_with(64, &[(0, 24)]),
+            heap_with(64, &[(32, 16)]),
+            heap_with(64, &[(0, 4), (40, 16)]),
+        ];
+        assert_eq!(fullest_fit(&heaps[..5], 16), Some((3, 24, 16)));
+        assert_eq!(fullest_fit(&heaps[..6], 16), Some((5, 32, 16)), "exact free bytes stop the search");
+        assert_eq!(fullest_fit(&heaps, 49), None);
+        for len in [1, 4, 8, 9, 16, 17, 24, 25, 48] {
+            for n in 0..=heaps.len() {
+                assert_eq!(fullest_fit(&heaps[..n], len), fullest_by_scan(&heaps[..n], len), "len {len}, {n} heaps");
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_given_back_join_both_neighbours() {
+        let mut f = Free { pieces: BTreeMap::from([(2, 3), (14, 4)]), bytes: 7 };
+        f.give_back(5, 3);
+        assert_eq!(f.pieces, BTreeMap::from([(2, 6), (14, 4)]));
+        f.give_back(10, 4);
+        assert_eq!(f.pieces, BTreeMap::from([(2, 6), (10, 8)]));
+        f.give_back(8, 2);
+        assert_eq!(f.pieces, BTreeMap::from([(2, 16)]));
+        f.give_back(0, 1);
+        assert_eq!(f.pieces, BTreeMap::from([(0, 1), (2, 16)]));
+        assert_eq!(f.bytes, 17);
+    }
 
     fn unexpected_clock() -> Instant {
         panic!("this creation state should not need the clock");
