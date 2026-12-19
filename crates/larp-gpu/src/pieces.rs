@@ -36,10 +36,10 @@
 //!   the tail.
 //! - **A large buffer's memory** is where its pieces lie. The buffer is a
 //!   reserved one (`crate::sparse`, class `Geometry`), its memory mapped in
-//!   chunks of [`CHUNK`]: a piece holds the chunks it lies on from its
+//!   chunks of [`chunk_size`]: a piece holds the chunks it lies on from its
 //!   making until its space is free again, and a chunk no piece holds is
 //!   unmapped after the reserved buffers' idle time. So the card holds the
-//!   pieces' bytes on [`CHUNK`], not [`LARGE`] bytes a buffer: a drive as a
+//!   pieces' bytes on chunks, not [`LARGE`] bytes a buffer: a drive as a
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
@@ -132,8 +132,51 @@ const OWN: u64 = LARGE / 2;
 /// that the pieces made and released each frame map and unmap few of them
 /// (a mapping is an operation on the graphics queue, which the copy queue
 /// then waits for: `Host::copies_behind_tiles`), small against what a
-/// buffer holds.
+/// buffer holds. All the mappings of a submission go in one send
+/// (`crate::sparse::send`), so a smaller chunk adds operations to that send,
+/// not sends or copy-queue waits.
 const CHUNK: u64 = 4 << 20;
+/// The chunk on a card whose budget is tight (`crate::cardmem::tight_budget`,
+/// an 8 GB card): less of a chunk held for a piece at its edge. vodka v0.8.0
+/// a9d7e41c8 measured the geometry pool below its earlier size with it (and
+/// its own 8 MiB geometry heaps, which we do not have: our chunks are pieces
+/// of the card heaps).
+const CHUNK_TIGHT: u64 = 2 << 20;
+
+/// `LARP_GEOMETRY_CHUNK_MB`: 1, 2 or 4 MiB chunks whatever the budget.
+fn chunk_override(raw: &str) -> Option<u64> {
+    match raw.trim() {
+        "1" => Some(1 << 20),
+        "2" => Some(2 << 20),
+        "4" => Some(4 << 20),
+        _ => None,
+    }
+}
+
+fn chunk_for(tight: bool, asked: Option<u64>) -> u64 {
+    asked.unwrap_or(if tight { CHUNK_TIGHT } else { CHUNK })
+}
+
+/// The chunk of the pieces' reserved buffers, chosen at the first large
+/// buffer (the host and its budget figures are there by then) and kept for
+/// the run. Every size is a whole number of 64 KiB tiles and divides
+/// [`LARGE`].
+fn chunk_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| {
+        let asked = std::env::var("LARP_GEOMETRY_CHUNK_MB").ok().and_then(|raw| {
+            let parsed = chunk_override(&raw);
+            if parsed.is_none() {
+                tracing::warn!(value = %raw, "LARP_GEOMETRY_CHUNK_MB takes 1, 2 or 4: the chunk follows the budget");
+            }
+            parsed
+        });
+        let tight = crate::cardmem::tight_budget();
+        let size = chunk_for(tight, asked);
+        tracing::info!(chunk_mb = size >> 20, tight, asked = asked.is_some(), "pieces: geometry chunk");
+        size
+    })
+}
 /// Upload memory is cut from buffers of this size; a request over
 /// [`OWN_UPLOAD`] gets a buffer of its own.
 const UPLOAD: u64 = 32 << 20;
@@ -417,7 +460,7 @@ impl State {
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
                 size,
-                CHUNK,
+                chunk_size(),
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
             );
@@ -635,19 +678,19 @@ fn take_units(free: &mut BTreeMap<u32, u32>, n: u32) -> Option<u32> {
 }
 
 /// Units `[first, first + n)` free again, joined with their neighbours.
-fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
-    if let Some((&a, &len)) = free.range(..first).next_back()
-        && a + len == first
+fn give(free: &mut BTreeMap<u32, u32>, first: u32, mut n: u32) {
+    // The right neighbour is taken in, then the left one grown in place
+    // (vodka v0.8.0 f1540324b).
+    if let Some(len) = free.remove(&(first + n)) {
+        n += len;
+    }
+    if let Some((&a, len)) = free.range_mut(..first).next_back()
+        && a + *len == first
     {
-        free.remove(&a);
-        first = a;
-        n += len;
+        *len += n;
+    } else {
+        free.insert(first, n);
     }
-    if let Some(&len) = free.get(&(first + n)) {
-        free.remove(&(first + n));
-        n += len;
-    }
-    free.insert(first, n);
 }
 
 static SAID_SLOTS: std::sync::Once = std::sync::Once::new();
@@ -1547,6 +1590,33 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod chunk_tests {
+    use super::*;
+
+    #[test]
+    fn the_chunk_follows_the_budget_unless_asked() {
+        assert_eq!(chunk_for(true, None), 2 << 20);
+        assert_eq!(chunk_for(false, None), 4 << 20);
+        for (raw, size) in [("1", 1 << 20), (" 2 ", 2 << 20), ("4", 4 << 20)] {
+            assert_eq!(chunk_override(raw), Some(size));
+            assert_eq!(chunk_for(true, chunk_override(raw)), size);
+            assert_eq!(chunk_for(false, chunk_override(raw)), size);
+        }
+        for raw in ["", "0", "3", "8", "2MB", "x"] {
+            assert_eq!(chunk_override(raw), None, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn every_chunk_is_whole_tiles_and_divides_a_large_buffer() {
+        for size in [1 << 20, CHUNK_TIGHT, CHUNK] {
+            assert_eq!(size % (64 << 10), 0);
+            assert_eq!(LARGE % size, 0);
         }
     }
 }

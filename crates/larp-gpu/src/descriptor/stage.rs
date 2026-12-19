@@ -730,11 +730,65 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
+    invalidate(start, end, true);
+}
+
+/// What `crate::resource::object_at` answers at `address` may be another
+/// texture, or none, from now on: the staged views of a placed texture
+/// there are made again as at [`changed`], but no host copy of a buffer
+/// changed, so [`buffer_seq`] does not move and the draw states keep their
+/// buffer answers and bound vertex and index buffers (vodka v0.8.0
+/// 8df4d246b).
+pub(crate) fn texture_changed(address: u64) {
+    invalidate(address, address.saturating_add(1), false);
+}
+
+/// The count of changes of host copies of buffers only ([`changed`]), on a
+/// line of its own: what `crate::draw`'s memo and its vertex and index
+/// bindings stand on. Not a count of [`CHANGES`] (`changes_in` and
+/// `met_since` take [`seq`]).
+static BUFFER_SEQ: Apart<AtomicU64> = Apart(AtomicU64::new(0));
+
+#[cfg(test)]
+thread_local! {
+    /// The moves of [`BUFFER_SEQ`] this thread made: what the tests compare,
+    /// as tests on other threads tell changes meanwhile.
+    static BUFFER_MOVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// [`buffer_seq`] counts only buffer changes unless `LARP_BUFFER_SEQ_ISOLATE`
+/// is `0`, `off`, `false` or `no` (then it is [`seq`], every change).
+fn isolate_from(raw: Option<&str>) -> bool {
+    !raw.map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no")
+    })
+}
+
+/// The count an answer of `crate::shadow`'s `find` stands on: it is what
+/// `find` gives while this count is unchanged ([`changed`] moves it, a
+/// texture's change [`texture_changed`] does not).
+pub(crate) fn buffer_seq() -> u64 {
+    static ISOLATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ISOLATE.get_or_init(|| isolate_from(std::env::var("LARP_BUFFER_SEQ_ISOLATE").ok().as_deref())) {
+        BUFFER_SEQ.load(SeqCst)
+    } else {
+        seq()
+    }
+}
+
+fn invalidate(start: u64, end: u64, buffer: bool) {
     if end <= start {
         return;
     }
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        // Before the shared count: a draw state that reads that count
+        // after this change reads the buffer count after it too.
+        if buffer {
+            BUFFER_SEQ.fetch_add(1, SeqCst);
+            #[cfg(test)]
+            BUFFER_MOVES.with(|m| m.set(m.get() + 1));
+        }
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
@@ -2851,6 +2905,42 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A texture's change moves the shared count and is in the change log
+    /// as `changed` writes it; only a buffer's change moves the buffer
+    /// count (this thread's moves: other tests tell changes meanwhile).
+    #[test]
+    fn a_texture_change_leaves_the_buffer_count_and_a_buffer_change_moves_it() {
+        const N: u64 = 256;
+        let address = 0x7f00_0000_0000;
+        let moves = || BUFFER_MOVES.with(std::cell::Cell::get);
+        let (shared, buffers) = (seq(), moves());
+        for i in 0..N {
+            texture_changed(address + i * 0x10000);
+        }
+        assert!(seq() - shared >= N);
+        assert_eq!(moves(), buffers);
+        let at = BUFFER_SEQ.load(SeqCst);
+        changed(address, address + 0x100);
+        assert_eq!(moves(), buffers + 1);
+        assert!(BUFFER_SEQ.load(SeqCst) > at);
+        // An empty range tells nothing.
+        changed(address, address);
+        assert_eq!(moves(), buffers + 1);
+        let last = seq();
+        texture_changed(address);
+        assert!(met_since(last, (address, address + 1)));
+    }
+
+    #[test]
+    fn the_buffer_count_is_isolated_unless_switched_off() {
+        for raw in [None, Some("1"), Some("on"), Some(""), Some("yes")] {
+            assert!(isolate_from(raw), "{raw:?}");
+        }
+        for raw in [Some("0"), Some(" off "), Some("FALSE"), Some("no")] {
+            assert!(!isolate_from(raw), "{raw:?}");
+        }
+    }
 
     /// A frame of a streaming burst tells more changes than the old log's
     /// 4,096: the heap pass still hears of every one (`changes_in`), where

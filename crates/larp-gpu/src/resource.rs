@@ -160,6 +160,15 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
 /// gives it (`larp-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    // An owned copy for callers that take the planes apart; the sizing and
+    // placed lookups below borrow the shared one.
+    shared_texture_layout(desc).map(|t| (*t).clone())
+}
+
+/// What a texture's console layout is made from: every input of
+/// `Texture::new`, the mip count as the full chain for 0 (so that 0 and the
+/// chain's count are one entry).
+fn layout_key(desc: &ResourceDesc) -> Option<texture::TextureDesc> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -180,17 +189,82 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    Some(TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
         depth_or_array: u32::from(desc.depth_or_array_size),
-        mips: u32::from(desc.mip_levels),
+        mips: mip_count(desc),
         format: desc.format,
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
+}
+
+/// Console layouts already made, by their inputs: `Texture::new` builds a
+/// plane's mip table each time, and the same few descriptions come back at
+/// every placed resource the streamer makes, sizes or looks up. Layouts only
+/// (no resource, no address); a shard keeps [`LAYOUT_WAYS`] entries, the
+/// oldest replaced, so a stream of new descriptions costs one entry at a
+/// time, never a flush. Descriptions with no layout are kept too (`None`).
+/// After joshdude/PengVIn 9293224 (GPL-3.0-or-later), by way of vodka v0.8.0
+/// a389ba2b7.
+const LAYOUT_SHARDS: usize = 1024;
+const LAYOUT_WAYS: usize = 4;
+type LayoutEntry = (texture::TextureDesc, Option<std::sync::Arc<texture::Texture>>);
+
+struct LayoutShard {
+    entries: [Option<LayoutEntry>; LAYOUT_WAYS],
+    next: usize,
+}
+
+impl LayoutShard {
+    const fn new() -> Self {
+        Self { entries: [const { None }; LAYOUT_WAYS], next: 0 }
+    }
+
+    fn find(&self, key: &texture::TextureDesc) -> Option<&Option<std::sync::Arc<texture::Texture>>> {
+        self.entries.iter().flatten().find(|(k, _)| k == key).map(|(_, value)| value)
+    }
+}
+
+/// The shard of a key: the hash only picks it, the entries compare whole.
+fn layout_shard(key: texture::TextureDesc) -> usize {
+    use std::hash::BuildHasher;
+    let texture::TextureDesc { dimension, width, height, depth_or_array, mips, format, samples, swizzle } = key;
+    let hash = crate::host::FastHash::default()
+        .hash_one((dimension as u32, width, height, depth_or_array, mips, format, samples, swizzle.0));
+    hash as usize % LAYOUT_SHARDS
+}
+
+/// `key`'s layout from `shard`, made (outside the lock) and kept on a miss.
+/// Two threads missing the same key at once keep the first one's.
+fn cached_layout(
+    shard: &std::sync::RwLock<LayoutShard>,
+    key: texture::TextureDesc,
+) -> Option<std::sync::Arc<texture::Texture>> {
+    if let Some(hit) = shard.read().unwrap_or_else(|e| e.into_inner()).find(&key) {
+        return hit.clone();
+    }
+    let made = texture::Texture::new(&key).ok().map(std::sync::Arc::new);
+    let mut shard = shard.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = shard.find(&key) {
+        return hit.clone();
+    }
+    let next = shard.next;
+    let old = shard.entries[next].replace((key, made.clone()));
+    shard.next = (next + 1) % LAYOUT_WAYS;
+    drop(shard);
+    drop(old);
+    made
+}
+
+/// [`texture_layout`], shared: from [`cached_layout`].
+fn shared_texture_layout(desc: &ResourceDesc) -> Option<std::sync::Arc<texture::Texture>> {
+    static LAYOUTS: [std::sync::RwLock<LayoutShard>; LAYOUT_SHARDS] =
+        [const { std::sync::RwLock::new(LayoutShard::new()) }; LAYOUT_SHARDS];
+    let key = layout_key(desc)?;
+    cached_layout(&LAYOUTS[layout_shard(key)], key)
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -199,7 +273,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
 /// rounded up to the alignment.
 fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
     if desc.dimension != BUFFER
-        && let Some(t) = texture_layout(desc)
+        && let Some(t) = shared_texture_layout(desc)
     {
         // As the console: the layout's own alignment unless more is asked
         // (4 KiB for 4 KiB modes, where PC says 64 KiB).
@@ -3177,7 +3251,7 @@ pub(crate) fn describe_at(address: u64, viewed: Option<This>) -> String {
 /// none): a staged view of a placed texture there
 /// (`crate::descriptor::stage`) is made again at its next use.
 fn object_changed(address: u64) {
-    crate::descriptor::stage::changed(address, address + 1);
+    crate::descriptor::stage::texture_changed(address);
 }
 
 /// The kind of texture object [`object_at`] found.
@@ -3213,7 +3287,7 @@ pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<texture::Layout> {
     if d.dimension == BUFFER {
         return None;
     }
-    let t = texture_layout(&d)?;
+    let t = shared_texture_layout(&d)?;
     Some(t.planes.first()?.layout.clone())
 }
 
@@ -3309,7 +3383,7 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
         return placed_bytes(desc);
     }
     let whole = placed_bytes(desc)?;
-    let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
+    let Some(t) = shared_texture_layout(&d).filter(|t| t.planes.len() == 1) else {
         return Some(whole);
     };
     let bytes = t.planes[0].layout.bytes_from(first);
@@ -3796,6 +3870,150 @@ mod texture_at_cache_tests {
         );
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(misses, 5);
+    }
+}
+
+#[cfg(test)]
+mod layout_cache_tests {
+    use super::*;
+    use std::sync::{Arc, RwLock};
+    use texture::{Dimension, Swizzle, Texture, TextureDesc};
+
+    fn plain() -> ResourceDesc {
+        ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 256,
+            height: 128,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        }
+    }
+
+    #[test]
+    fn every_input_makes_its_own_entry_even_in_one_shard() {
+        let d = plain();
+        let key = layout_key(&d).unwrap();
+        for other in [
+            ResourceDesc { dimension: 4, ..d },
+            ResourceDesc { width: 257, ..d },
+            ResourceDesc { height: 129, ..d },
+            ResourceDesc { depth_or_array_size: 3, ..d },
+            ResourceDesc { mip_levels: 3, ..d },
+            ResourceDesc { format: 29, ..d },
+            ResourceDesc { sample_count: 4, ..d },
+            ResourceDesc { layout: 0x109, ..d },
+            ResourceDesc { flags: 1, ..d },
+            ResourceDesc { flags: 2, ..d },
+        ] {
+            let other = layout_key(&other).unwrap();
+            assert_ne!(key, other);
+            let shard = RwLock::new(LayoutShard::new());
+            let a = cached_layout(&shard, key).unwrap();
+            let b = cached_layout(&shard, other).unwrap();
+            assert!(!Arc::ptr_eq(&a, &b));
+            assert_eq!(*b, Texture::new(&other).unwrap());
+            assert!(Arc::ptr_eq(&a, &cached_layout(&shard, key).unwrap()), "a hit is the same layout");
+        }
+    }
+
+    #[test]
+    fn the_cache_gives_what_the_library_gives_full_chains_and_failures_included() {
+        let d = plain();
+        for (dimension, kind, height, depth) in [(2, Dimension::Tex1d, 1, 4), (3, Dimension::Tex2d, 75, 6), (4, Dimension::Tex3d, 33, 64)]
+        {
+            for format in [28, 45, 71, 98, u32::MAX] {
+                for swizzle in [Swizzle::LINEAR, Swizzle::SW_4KB_S, Swizzle::SW_64KB_S, Swizzle(255)] {
+                    for mip_levels in [0, 1, 3] {
+                        let desc = ResourceDesc {
+                            dimension,
+                            height,
+                            depth_or_array_size: depth,
+                            mip_levels,
+                            format,
+                            layout: 0x100 | swizzle.0,
+                            ..d
+                        };
+                        let expected = Texture::new(&TextureDesc {
+                            dimension: kind,
+                            width: 256,
+                            height,
+                            depth_or_array: u32::from(depth),
+                            mips: u32::from(mip_levels),
+                            format,
+                            samples: 1,
+                            swizzle,
+                        })
+                        .ok();
+                        // Twice: the miss and the hit.
+                        assert_eq!(texture_layout(&desc), expected);
+                        assert_eq!(texture_layout(&desc), expected);
+                        assert_eq!(shared_texture_layout(&desc).as_deref(), expected.as_ref());
+                    }
+                }
+            }
+        }
+        // Mip 0 is the full chain: one entry with its count.
+        assert_eq!(layout_key(&ResourceDesc { mip_levels: 0, ..d }), layout_key(&ResourceDesc { mip_levels: 9, ..d }));
+        for bad in [ResourceDesc { dimension: BUFFER, ..d }, ResourceDesc { width: u64::from(u32::MAX) + 2, ..d }, ResourceDesc {
+            layout: 0x205,
+            ..d
+        }] {
+            assert!(layout_key(&bad).is_none());
+            assert!(texture_layout(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn alignment_stays_per_resource_though_the_layout_is_shared() {
+        let d = plain();
+        let aligned = ResourceDesc { alignment: MIB_4, sample_quality: 3, ..d };
+        assert_eq!(layout_key(&d), layout_key(&aligned));
+        assert_eq!(footprint(&aligned).unwrap(), AllocationInfo { size: MIB_4, alignment: MIB_4 });
+        assert!(footprint(&d).unwrap().size < MIB_4);
+    }
+
+    #[test]
+    fn a_shard_replaces_its_oldest_entry_and_keeps_failures_bounded() {
+        let shard = RwLock::new(LayoutShard::new());
+        let key = layout_key(&plain()).unwrap();
+        let first = cached_layout(&shard, key).unwrap();
+        for i in 1..=LAYOUT_WAYS * 3 {
+            let bad = TextureDesc { format: u32::MAX - i as u32, ..key };
+            assert!(cached_layout(&shard, bad).is_none());
+            let held = shard.read().unwrap();
+            assert!(matches!(held.find(&bad), Some(None)), "a failure is kept");
+            assert_eq!(held.entries.iter().flatten().count(), (i + 1).min(LAYOUT_WAYS));
+            assert_eq!(held.find(&key).is_some(), i < LAYOUT_WAYS);
+        }
+        let again = cached_layout(&shard, key).unwrap();
+        assert!(!Arc::ptr_eq(&first, &again));
+        assert_eq!(first, again);
+    }
+
+    #[test]
+    fn racing_misses_keep_one_layout() {
+        let shard = RwLock::new(LayoutShard::new());
+        let key = layout_key(&plain()).unwrap();
+        let go = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        go.wait();
+                        cached_layout(&shard, key).unwrap()
+                    })
+                })
+                .collect();
+            let got: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+            assert!(got.iter().all(|t| Arc::ptr_eq(t, &got[0])));
+        });
+        assert_eq!(shard.read().unwrap().entries.iter().flatten().count(), 1);
     }
 }
 
