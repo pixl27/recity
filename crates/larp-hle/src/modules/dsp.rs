@@ -201,8 +201,8 @@ struct Job {
 // is the title's buffer for this block.
 unsafe impl Send for Job {}
 
-fn workers() -> &'static [Mutex<Sender<Job>>] {
-    static WORKERS: OnceLock<Vec<Mutex<Sender<Job>>>> = OnceLock::new();
+fn workers() -> &'static [Sender<Job>] {
+    static WORKERS: OnceLock<Vec<Sender<Job>>> = OnceLock::new();
     WORKERS.get_or_init(|| {
         (0..threads())
             .map(|i| {
@@ -225,7 +225,7 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                         }
                     })
                     .expect("audio DSP thread");
-                Mutex::new(tx)
+                tx
             })
             .collect()
     })
@@ -436,7 +436,7 @@ pub extern "system" fn XDspSubmitCommand(
             }
         }
         let workers = workers();
-        let sent = workers[s.id as usize % workers.len()].lock().unwrap_or_else(|e| e.into_inner()).send(job);
+        let sent = workers[s.id as usize % workers.len()].send(job);
         if let Err(back) = sent {
             run(back.0);
         }
