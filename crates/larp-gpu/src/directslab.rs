@@ -406,14 +406,16 @@ fn eligible(len: u64, readback: bool) -> Option<u64> {
 }
 
 /// A zeroed slice for a copy of `len` bytes in pool `kind`: `None` where
-/// the copy is too large or a readback object's, where slices are off, or
-/// where no slab could be made (the copy is then made as before).
-pub(crate) fn alloc(kind: PoolKind, len: u64, readback: bool) -> Option<DirectAlloc> {
-    let alloc_len = eligible(len, readback)?;
+/// the copy is too large or a readback object's (`readback`, asked only
+/// where slices are on), where slices are off, or where no slab could be
+/// made (the copy is then made as before).
+pub(crate) fn alloc(kind: PoolKind, len: u64, readback: impl FnOnce() -> bool) -> Option<DirectAlloc> {
+    slice_len(len)?;
     let host = crate::host::host()?;
     if !on(host) {
         return None;
     }
+    let alloc_len = eligible(len, readback())?;
     let cut = pool(kind).take(alloc_len);
     let cut = match cut {
         Some(cut) => cut,

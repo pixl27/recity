@@ -2736,6 +2736,37 @@ impl Shadow {
             }
             buffer
         });
+        // A small taken buffer outside the alias pools, not a readback
+        // object's: a slice of a buffer shared with other such copies
+        // (`crate::directslab`), zeroed.
+        if pooled.is_none()
+            && !window
+            && len <= crate::directslab::MAX_PAYLOAD
+            && crate::regions::in_taken(start as usize, len as usize)
+            && crate::regions::pool_range_of(start as usize).is_none()
+            && let Some(slice) = crate::directslab::alloc(
+                crate::directslab::PoolKind::Taken,
+                len,
+                || crate::copyback::readbacks::of(start as usize, len as usize).is_some(),
+            )
+        {
+            let mut shadow = Shadow::direct_copy(start, len, slice);
+            *shadow.watched.get_mut() = NOT_WATCHED;
+            shadow.owned = true;
+            shadow.taken = true;
+            let width = shadow.copy_width();
+            OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_add(width, Ordering::Relaxed);
+            TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(width, Ordering::Relaxed);
+            tracing::trace!(
+                start = format_args!("{start:#x}"),
+                len,
+                at = shadow.base,
+                "host copy: of a taken buffer, a slice of a direct slab"
+            );
+            return Some(shadow);
+        }
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -2936,6 +2967,25 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
+        // A small one outside the alias pools, not a readback object's: a
+        // slice of a buffer shared with other such copies
+        // (`crate::directslab`), zeroed, so it serves a `zeroed` one too.
+        if len <= crate::directslab::MAX_PAYLOAD
+            && crate::regions::pool_range_of(start as usize).is_none()
+            && let Some(slice) = crate::directslab::alloc(
+                crate::directslab::PoolKind::Uploaded,
+                len,
+                || crate::copyback::readbacks::of(start as usize, len as usize).is_some(),
+            )
+        {
+            let mut shadow = Shadow::direct_copy(start, len, slice);
+            *shadow.watched.get_mut() = NOT_WATCHED;
+            shadow.owned = true;
+            shadow.uploaded = Some(object);
+            UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_add(shadow.copy_width(), Ordering::Relaxed);
+            return Some(shadow);
+        }
         let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
         // Where small copies are packed, a small one is: its place is new
         // and zeroed, so it serves a `zeroed` one as well.
@@ -4732,6 +4782,8 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
 });
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    // The direct slabs' line, at most every 10 s.
+    crate::directslab::tick();
     let released = match OWNED_SENDS.try_lock() {
         Ok(mut sends) => sends.staging.trim(finished, now),
         Err(_) => return,
