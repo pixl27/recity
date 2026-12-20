@@ -163,6 +163,14 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Where the copy's first byte is in `buffer`: 0, but for a slice of a
+    /// buffer shared with other copies (`direct_slab`). `gpu` is that
+    /// byte's card address.
+    base: u64,
+    /// Of a slice of a shared buffer in the card's memory the CPU maps
+    /// (`crate::directslab`): its bytes (the copy's, their slack, on 1,536)
+    /// and its lease, which every host descriptor made on it holds too.
+    direct_slab: Option<(u64, Arc<crate::directslab::DirectLease>)>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -2107,18 +2115,18 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.copy_width(), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(self.copy_width(), Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(self.copy_width(), Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2402,7 +2410,19 @@ fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
+        // A descriptor made with this address holds the slice it is in
+        // (`crate::directslab::capture_view_lease`).
+        if let Some((_, lease)) = &self.direct_slab {
+            crate::directslab::note_view_lease(lease);
+        }
         self.gpu + (address - self.start)
+    }
+
+    /// The lease of the slice of a shared buffer the copy is
+    /// (`crate::directslab`), for what holds the copy's buffer beyond the
+    /// copy: none for a buffer of its own.
+    pub(crate) fn direct_lease(&self) -> Option<&Arc<crate::directslab::DirectLease>> {
+        self.direct_slab.as_ref().map(|(_, lease)| lease)
     }
 
     /// The title memory the copy is of: its start and length.
@@ -2410,9 +2430,10 @@ impl Shadow {
         (self.start, self.len)
     }
 
-    /// The offset of a title address in the copy, if it lies in it.
+    /// The offset in the host buffer of a title address, if it lies in the
+    /// copy.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len)
+        address.checked_sub(self.start).filter(|&at| at < self.len).map(|at| self.base + at)
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -2420,13 +2441,22 @@ impl Shadow {
         (self.start + self.len).saturating_sub(address)
     }
 
-    /// Bytes from a title address to the end of the host buffer: a copy in
-    /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
-    /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
-    /// has room past the title's last byte.
+    /// Bytes from a title address to the end of the copy's host bytes: a
+    /// copy in the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
+    /// [`Shadow::uploaded_copy`]), or is a slice with [`VIEW_SLACK`] bytes
+    /// more (never into the next slice), so a view the host wants on 256
+    /// bytes has room past the title's last byte.
+    ///
+    /// [`VIEW_SLACK`]: crate::descriptor::host::VIEW_SLACK
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.owned { self.copy_width() } else { self.len };
         (self.start + width).saturating_sub(address)
+    }
+
+    /// The bytes a copy in the card's memory takes from its first: its
+    /// slice's, or its length on 64 KiB.
+    fn copy_width(&self) -> u64 {
+        self.direct_slab.as_ref().map_or_else(|| self.len.next_multiple_of(1 << 16), |slice| slice.0)
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -2485,9 +2515,13 @@ impl Shadow {
         self.window
     }
 
-    /// Offset of a title address from the buffer's start.
+    /// Offset of a title address from the host buffer's first byte.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start
+        // As `gpu`: what a descriptor is made with.
+        if let Some((_, lease)) = &self.direct_slab {
+            crate::directslab::note_view_lease(lease);
+        }
+        self.base + (address - self.start)
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -2585,12 +2619,15 @@ impl Shadow {
 
     /// The host buffer's bytes and its creation flags: what every buffer
     /// view made on it is bounded and typed by. Asked of the host once, a
-    /// call into it otherwise at every view.
+    /// call into it otherwise at every view. Of a slice of a shared buffer,
+    /// the end of the slice (views are bounded from the buffer's first
+    /// byte), never another copy's bytes.
     pub(crate) fn host_shape(&self) -> (u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) {
         *self.host_shape.get_or_init(|| {
             // SAFETY: a live buffer.
             let d = unsafe { self.buffer.GetDesc() };
-            (d.Width, d.Flags)
+            let end = self.direct_slab.as_ref().map_or(d.Width, |slice| self.base + slice.0);
+            (end, d.Flags)
         })
     }
 
@@ -2637,8 +2674,22 @@ impl Shadow {
             standing: None,
             held: Default::default(),
             slab: None,
+            base: 0,
+            direct_slab: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
+    }
+
+    /// The copy of `[start, start + len)` in a slice of a shared buffer
+    /// (`crate::directslab`), as [`Shadow::owned_copy`] and
+    /// [`Shadow::uploaded_copy`] make one: no CPU mapping of its own (its
+    /// bytes go up by the copies' sends, at its slice's offset), the slice's
+    /// lease held for the copy's life.
+    fn direct_copy(start: u64, len: u64, slice: crate::directslab::DirectAlloc) -> Shadow {
+        let mut shadow = Shadow::new(slice.buffer, std::ptr::null_mut(), slice.gpu, start, len);
+        shadow.base = slice.base_offset;
+        shadow.direct_slab = Some((slice.alloc_len, slice.lease));
+        shadow
     }
 
     /// The host copy object of a buffer of pieces (`crate::pieces`):
