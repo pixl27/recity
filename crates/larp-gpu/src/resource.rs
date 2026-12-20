@@ -714,9 +714,10 @@ pub(crate) fn twin_plane_resource<'a>(
 /// host can copy between the two: the same size, mips and slices in the
 /// depth format's typeless family (R16 for 16-bit depth, R32 for 32-bit),
 /// or R8 for the stencil plane of a format that has one, with unordered
-/// access only. A format with a stencil plane gets a twin for its depth
-/// plane too, R16 for the console's 16-bit depth-stencil formats and R32
-/// otherwise. Without a twin such views stay null.
+/// access only. A format with a stencil plane can have a twin for its
+/// depth plane too ([`twin_plane_format`]), made here only with
+/// [`lazy_planes`] off; otherwise its description is kept for the first
+/// that needs it ([`Twin::plane`]). Without a twin such views stay null.
 fn twin_texture(
     desc: &ResourceDesc,
     depth: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
