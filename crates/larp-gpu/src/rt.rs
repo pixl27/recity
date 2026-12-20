@@ -245,9 +245,11 @@ fn make_ready() -> Option<Ready> {
     tracing::info!(
         on = transient_pool_on(),
         card_mb = host.adapter_memory() >> 20,
+        slab_mib = slab_size() >> 20,
         pool_limit_mib = transient_limit(tight_vram(), None) >> 20,
         "host ray tracing: build temporaries (scratch, decoded inputs, instances) from a pool given back at their list's \
-         reset (LARP_RT_TRANSIENT_POOL=0: a buffer for each call)"
+         reset, and prebuilt structures' slabs of slab_mib (2 MiB under 10 GiB of card memory) \
+         (LARP_RT_TRANSIENT_POOL=0 turns both off: a buffer for each call, 4 MiB slabs)"
     );
     #[cfg(feature = "diagnostics")]
     let (counts, counts_data) = match counts_heap_for(true) {
@@ -657,8 +659,9 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
 // writes them, which two lists recording at once could not do on one buffer.
 
 /// `LARP_RT_TRANSIENT_POOL`: on unless `0`, `off`, `false` or `no` (vodka's default and words).
-/// On, the build temporaries come from [`TRANSIENT_POOLS`]; off, a buffer is made for each
-/// call, as before. Read once.
+/// On, the build temporaries come from [`TRANSIENT_POOLS`] and the prebuilt structures' slabs
+/// are [`SLAB_TIGHT`] on a card with under 10 GiB ([`slab_size`]); off, a buffer is made for
+/// each call and every slab is [`SLAB`], as before. Read once.
 fn transient_pool_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| default_on(std::env::var("LARP_RT_TRANSIENT_POOL").ok().as_deref()))
@@ -959,7 +962,7 @@ pub(crate) fn trim_transients() {
         d(TP_DRAINED),
         mb(idle_bytes),
         mb(limit),
-        mb(SLAB),
+        mb(slab_size()),
         mb(slab_bytes),
         mb(leased),
         mb(slab_bytes.saturating_sub(leased)),
@@ -968,7 +971,10 @@ pub(crate) fn trim_transients() {
 
 #[cfg(test)]
 mod transient_pool_tests {
-    use super::{Spares, default_on, drain_spares, transient_limit};
+    use super::{
+        Runs, SLAB, SLAB_TIGHT, Spares, default_on, drain_spares, slab_layout, slab_size_for, tight_vram_for,
+        transient_limit,
+    };
 
     const KIB: u64 = 1 << 10;
     const MIB: u64 = 1 << 20;
@@ -982,6 +988,58 @@ mod transient_pool_tests {
         for off in ["0", "0 ", " off ", "OFF", "FALSE", "false", "No", "no"] {
             assert!(!default_on(Some(off)), "{off:?}");
         }
+    }
+
+    #[test]
+    fn slabs_are_2_mib_under_10_gib_of_card_memory_with_the_pool_on() {
+        assert_eq!((SLAB, SLAB_TIGHT), (4 * MIB, 2 * MIB));
+        // (card memory, pool on) -> slab bytes
+        let cases = [
+            (0, true, 4 * MIB),
+            (6 * GIB, true, 2 * MIB),
+            (8 * GIB, true, 2 * MIB),
+            (8 * GIB, false, 4 * MIB),
+            (10 * GIB - 1, true, 2 * MIB),
+            (10 * GIB, true, 4 * MIB),
+            (12 * GIB, true, 4 * MIB),
+            (24 * GIB, false, 4 * MIB),
+        ];
+        for (card, on, bytes) in cases {
+            assert_eq!(slab_size_for(on, tight_vram_for(card)), bytes, "{card} {on}");
+        }
+    }
+
+    #[test]
+    fn a_structure_over_half_a_slab_has_a_slab_of_its_own() {
+        // 2 MiB slabs: shared up to 1 MiB, own above, on 256 bytes.
+        let r = 2 * MIB;
+        assert_eq!(slab_layout(0, r), (256, r, false));
+        assert_eq!(slab_layout(1, r), (256, r, false));
+        assert_eq!(slab_layout(257, r), (512, r, false));
+        assert_eq!(slab_layout(MIB, r), (1_048_576, r, false));
+        assert_eq!(slab_layout(MIB + 1, r), (1_048_832, 1_048_832, true));
+        assert_eq!(slab_layout(3 * MIB, r), (3_145_728, 3_145_728, true));
+        // 4 MiB slabs (the pool off, or 10 GiB and more): shared up to 2 MiB, as before.
+        let r = 4 * MIB;
+        assert_eq!(slab_layout(1, r), (256, r, false));
+        assert_eq!(slab_layout(2 * MIB, r), (2_097_152, r, false));
+        assert_eq!(slab_layout(2 * MIB + 1, r), (2_097_408, 2_097_408, true));
+        assert_eq!(slab_layout(5 * MIB + 100, r), (5_243_136, 5_243_136, true));
+    }
+
+    #[test]
+    fn a_2_mib_slab_packs_ranges_on_256_bytes_and_joins_the_ones_given_back() {
+        let mut slab = Runs::new(2 * MIB);
+        let ats: Vec<u64> = (0..8).map(|_| slab.take(256 * KIB).unwrap()).collect();
+        assert_eq!(ats, (0..8).map(|i| i * 256 * KIB).collect::<Vec<_>>());
+        assert_eq!(slab.take(256), None, "full");
+        slab.give(512 * KIB, 256 * KIB);
+        slab.give(256 * KIB, 256 * KIB);
+        // the two given back are one run of 512 KiB at 256 KiB
+        assert_eq!(slab.take(512 * KIB), Some(256 * KIB));
+        assert_eq!(slab.take(256), None);
+        slab.give(1792 * KIB, 256 * KIB);
+        assert_eq!(slab.take(1000), Some(1792 * KIB));
     }
 
     #[test]
@@ -1937,10 +1995,10 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
 /// of the prebuilt structures alive (the report gives their bytes against the slabs').
 const SLAB: u64 = 4 << 20;
 
-/// A structure over this many bytes has a slab of its own, of its size: one over half a slab
-/// would leave the rest of it to smaller ones only (as `crate::pieces` gives a piece over half
-/// a large buffer a buffer of its own).
-const SLAB_OWN: u64 = SLAB / 2;
+/// The size of a [`Slab`] on a card with under 10 GiB of its own memory, the build temporaries'
+/// pool on ([`slab_size`]): a slab a few structures keep alive holds half as much free space
+/// (vodka v0.8.0 82200c576, "2 MiB RT slabs on cards with 8 GB or less").
+const SLAB_TIGHT: u64 = 2 << 20;
 
 /// Whether the host card has under 10 GiB of its own memory (vodka's `tight_vram`): its
 /// physical size, which neither other processes nor `--card-budget` move, so what follows from
@@ -1959,6 +2017,33 @@ fn tight_vram_for(dedicated: u64) -> bool {
     dedicated != 0 && dedicated < 10 << 30
 }
 
+/// The size of a [`Slab`]: [`SLAB_TIGHT`] with the build temporaries' pool on
+/// ([`transient_pool_on`]) on a card with under 10 GiB ([`tight_vram`]), else [`SLAB`].
+fn slab_size_for(on: bool, tight: bool) -> u64 {
+    if on && tight { SLAB_TIGHT } else { SLAB }
+}
+
+/// [`slab_size_for`] of this run, fixed at its first use (after the host is made).
+fn slab_size() -> u64 {
+    static SIZE: OnceLock<u64> = OnceLock::new();
+    match SIZE.get() {
+        Some(&size) => size,
+        None if crate::host::host_if_initialized().is_none() => slab_size_for(transient_pool_on(), false),
+        None => *SIZE.get_or_init(|| slab_size_for(transient_pool_on(), tight_vram())),
+    }
+}
+
+/// Where a structure of `size` bytes goes among slabs of `regular` bytes: its range's bytes
+/// (on 256), the bytes of the slab it takes a range of, and whether that slab is its own. A
+/// structure over half a slab has a slab of its own, of its size: it would leave the rest of
+/// one to smaller ones only (as `crate::pieces` gives a piece over half a large buffer a
+/// buffer of its own).
+fn slab_layout(size: u64, regular: u64) -> (u64, u64, bool) {
+    let len = size.max(1).next_multiple_of(256);
+    let own = len > regular / 2;
+    (len, if own { len } else { regular }, own)
+}
+
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
 struct Slab {
@@ -1968,6 +2053,8 @@ struct Slab {
     free: Runs,
     /// Bytes leased.
     used: u64,
+    /// One structure's alone ([`slab_layout`]).
+    own: bool,
 }
 
 /// The slabs by the order they were made in, which is the order a range is looked for in: the
@@ -2015,11 +2102,12 @@ unsafe impl Send for Lease {}
 
 impl Lease {
     /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
-    /// over [`SLAB_OWN`] bytes, a slab of its own. `None` when no buffer could be made (counted).
+    /// over half a slab ([`slab_size`], [`slab_layout`]), a slab of its own. `None` when no
+    /// buffer could be made (counted).
     fn take(size: u64) -> Option<Lease> {
-        let len = size.max(1).next_multiple_of(256);
+        let (len, whole, own) = slab_layout(size, slab_size());
         let mut s = slabs();
-        let found = if len > SLAB_OWN {
+        let found = if own {
             None
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
@@ -2027,7 +2115,6 @@ impl Lease {
         let (id, at) = match found {
             Some(f) => f,
             None => {
-                let whole = if len > SLAB_OWN { len } else { SLAB };
                 let (resource, _) = structure_buffer(whole, "ray tracing prebuilt structures", false)?;
                 crate::host::name(&resource, || "host ray tracing: prebuilt structures".into());
                 // SAFETY: a live buffer.
@@ -2036,7 +2123,7 @@ impl Lease {
                 let at = free.take(len)?;
                 let id = s.next;
                 s.next += 1;
-                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0 });
+                s.by_id.insert(id, Slab { resource, gpu, len: whole, free, used: 0, own });
                 C[C_SLABS_MADE].fetch_add(1, Ordering::Relaxed);
                 (id, at)
             }
@@ -2075,7 +2162,7 @@ impl Drop for Lease {
 /// The slabs now: (leases, their bytes, slabs, their bytes, slabs of one structure each).
 fn slab_counts() -> (u64, u64, usize, u64, usize) {
     let s = slabs();
-    let own = s.by_id.values().filter(|b| b.len != SLAB).count();
+    let own = s.by_id.values().filter(|b| b.own).count();
     (s.leases, s.leased, s.by_id.len(), s.by_id.values().map(|b| b.len).sum(), own)
 }
 
