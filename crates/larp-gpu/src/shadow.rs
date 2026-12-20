@@ -8360,4 +8360,105 @@ mod direct_slab_tests {
             assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
         });
     }
+
+    /// On the card: a taken buffer's copy (`crate::wcheap`: title memory
+    /// that is the GPU's) made as a slice behind another slice of its slab.
+    /// Its first upload lands at its own slice; its offsets and bounds are
+    /// the slice's; it counts as an owned and a taken copy of its slice's
+    /// width; the counts come back when such a copy goes.
+    #[test]
+    #[ignore = "requires a D3D12 adapter with GPU_UPLOAD heaps; runs itself in a process of its own"]
+    fn a_taken_buffers_copy_goes_up_to_its_own_slice() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use super::{OWNED_LIVE, TAKEN_LIVE};
+        use crate::directslab::{PoolKind, alloc};
+        tests::isolated_gpu_test(|host| {
+            assert!(host.direct_slabs_possible(), "no GPU_UPLOAD heap or no ID3D12Device10 here");
+            // Both slices are (1,536 + 4,096) and (1,000 + 4,096) rounded
+            // up to 1,536: 4 x 1,536 = 6,144 each.
+            let step: u64 = 6144;
+            let anchor = alloc(PoolKind::Taken, ALIGN, || false).expect("a first slice");
+            assert_eq!(anchor.base_offset, 0);
+            let title = vec![0x5au8; 1000];
+            let start = title.as_ptr() as u64;
+            assert!(crate::regions::take(start as usize, title.len()), "the range taken");
+            let counts = || {
+                [OWNED_LIVE[0].load(Relaxed), OWNED_LIVE[1].load(Relaxed), TAKEN_LIVE[0].load(Relaxed), TAKEN_LIVE[1].load(Relaxed)]
+            };
+            let before = counts();
+            let copy = Arc::new(Shadow::owned_copy(start, 1000, false).expect("a taken buffer's copy"));
+            assert!(copy.direct_lease().is_some(), "a slice");
+            assert!(copy.owned && copy.taken && copy.uploaded.is_none());
+            assert_eq!(copy.buffer, anchor.buffer, "the anchor's slab");
+            assert_eq!(copy.base, step);
+            assert_eq!(copy.offset(start), step);
+            assert_eq!(copy.offset_in(start + 999), Some(step + 999));
+            assert_eq!(copy.offset_in(start + 1000), None);
+            assert_eq!(copy.room(start), step, "to its slice's end");
+            assert_eq!(copy.host_shape().0, 2 * step, "views bounded at its slice's end");
+            assert_eq!(counts(), [before[0] + 1, before[1] + step, before[2] + 1, before[3] + step]);
+            owned_upload(&copy, Upload::First);
+            // The submission of the read runs the send ahead of it.
+            let read = tests::card_reads(host, &copy.buffer, 0, 2 * step);
+            assert!(read[..step as usize].iter().all(|&b| b == 0), "the anchor's slice untouched");
+            assert!(read[step as usize..][..1000].iter().all(|&b| b == 0x5a), "the copy's bytes at its slice");
+            assert!(read[step as usize + 1000..].iter().all(|&b| b == 0), "its slack zero");
+            // The send's list holds the copy until that list is used again
+            // (`crate::host`'s small lists, as on v081): the counts are
+            // checked on a copy no send holds.
+            drop(copy);
+            let other = vec![0x5au8; 1000];
+            let other_start = other.as_ptr() as u64;
+            assert!(crate::regions::take(other_start as usize, other.len()), "the range taken");
+            let now = counts();
+            let second = Shadow::owned_copy(other_start, 1000, false).expect("another taken buffer's copy");
+            assert!(second.direct_lease().is_some(), "a slice");
+            assert_eq!(counts(), [now[0] + 1, now[1] + step, now[2] + 1, now[3] + step]);
+            drop(second);
+            assert_eq!(counts(), now, "counted back at the same width");
+            assert!(crate::regions::untake(other_start as usize));
+            assert!(crate::regions::untake(start as usize));
+            tests::one_submission(host);
+            drop(anchor);
+            // SAFETY: the device made above.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        });
+    }
+
+    /// With `LARP_FED_DIRECT=0`: no slice is handed out, and a buffer
+    /// object's and a taken buffer's copies are buffers of their own, at
+    /// base 0, with no lease noted when a view is made of them: v081's
+    /// copies.
+    #[test]
+    #[ignore = "requires a D3D12 adapter; runs itself in a process of its own"]
+    fn switched_off_the_copies_are_buffers_of_their_own() {
+        use crate::bufobj::{Heap, Object};
+        use crate::directslab::{PoolKind, alloc, off};
+        tests::isolated_gpu_test_with(&[("LARP_FED_DIRECT", "0")], |host| {
+            assert!(alloc(PoolKind::Uploaded, ALIGN, || false).is_none(), "no slice");
+            assert!(off(), "decided off");
+            let bytes = vec![0x35u8; ALIGN as usize];
+            let object = Object::new(bytes.as_ptr() as usize, bytes.len(), 0, 0, Heap::Coherent, false, false);
+            let uploaded = Shadow::uploaded_copy(object, false).expect("a buffer object's copy");
+            let title = vec![0x5au8; 1000];
+            let start = title.as_ptr() as u64;
+            assert!(crate::regions::take(start as usize, title.len()), "the range taken");
+            let taken = Shadow::owned_copy(start, 1000, false).expect("a taken buffer's copy");
+            assert!(taken.taken);
+            for copy in [&uploaded, &taken] {
+                assert_eq!(copy.base, 0);
+                assert!(copy.direct_lease().is_none());
+                assert_eq!(copy.offset(copy.start), 0);
+                let (_, lease) = capture_view_lease(|| copy.gpu(copy.start));
+                assert!(lease.is_none());
+            }
+            assert_ne!(uploaded.buffer, taken.buffer, "each its own");
+            drop((uploaded, taken));
+            assert!(crate::regions::untake(start as usize));
+            tests::one_submission(host);
+            // SAFETY: the device made above.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        });
+    }
 }
