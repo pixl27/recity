@@ -8249,6 +8249,7 @@ mod direct_slab_tests {
     use std::sync::Arc;
 
     use super::{Shadow, Upload, owned_upload};
+    use crate::descriptor::host::KeptResource;
     use crate::directslab::{ALIGN, capture_view_lease, tests};
 
     /// On the card: two buffer objects' copies made as slices of one shared
@@ -8290,6 +8291,16 @@ mod direct_slab_tests {
             assert_eq!(offset, step);
             let lease = second.direct_lease().unwrap();
             assert!(Arc::ptr_eq(&by_gpu.unwrap(), lease) && Arc::ptr_eq(&by_offset.unwrap(), lease));
+            // What a slot keeps tells the two slices of one buffer apart; a
+            // buffer of its own (no lease) is kept as before.
+            let kept = KeptResource::new(second.buffer.clone(), Some(lease.clone()));
+            assert!(kept.matches(&second.buffer, Some(lease)));
+            assert!(!kept.matches(&first.buffer, first.direct_lease()), "another slice of the same buffer");
+            assert!(!kept.matches(&second.buffer, None));
+            assert!(kept == KeptResource::new(second.buffer.clone(), Some(lease.clone())));
+            assert!(KeptResource::new(first.buffer.clone(), None).matches(&first.buffer, None));
+            drop(kept);
+            assert_eq!(Arc::strong_count(lease), 1, "only the copy holds it");
             // The submission of the read runs the two sends ahead of it.
             let read = tests::card_reads(host, &first.buffer, 0, 2 * step);
             assert!(read[..ALIGN as usize].iter().all(|&b| b == 0x35), "the first copy's bytes at its slice");
