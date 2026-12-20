@@ -391,6 +391,12 @@ fn on(host: &crate::host::Host) -> bool {
     })
 }
 
+/// Whether slices are off this run, once that is decided (at the first
+/// small copy): the makers of copies then skip the look [`alloc`] needs.
+pub(crate) fn off() -> bool {
+    ON.get() == Some(&false)
+}
+
 /// A slice's bytes for a copy of `len` bytes, its slack and the step
 /// together; `None` past [`MAX_PAYLOAD`].
 fn slice_len(len: u64) -> Option<u64> {

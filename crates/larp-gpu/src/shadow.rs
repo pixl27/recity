@@ -2742,6 +2742,7 @@ impl Shadow {
         if pooled.is_none()
             && !window
             && len <= crate::directslab::MAX_PAYLOAD
+            && !crate::directslab::off()
             && crate::regions::in_taken(start as usize, len as usize)
             && crate::regions::pool_range_of(start as usize).is_none()
             && let Some(slice) = crate::directslab::alloc(
@@ -2971,6 +2972,7 @@ impl Shadow {
         // slice of a buffer shared with other such copies
         // (`crate::directslab`), zeroed, so it serves a `zeroed` one too.
         if len <= crate::directslab::MAX_PAYLOAD
+            && !crate::directslab::off()
             && crate::regions::pool_range_of(start as usize).is_none()
             && let Some(slice) = crate::directslab::alloc(
                 crate::directslab::PoolKind::Uploaded,
