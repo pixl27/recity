@@ -408,6 +408,11 @@ impl Runs {
         Some(at)
     }
 
+    /// Whether a free run of `len` bytes is there ([`Runs::take`] would find one).
+    fn can_fit(&self, len: u64) -> bool {
+        self.0.values().any(|&free| free >= len)
+    }
+
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
         let (mut from, mut n) = (at, len);
@@ -972,8 +977,8 @@ pub(crate) fn trim_transients() {
 #[cfg(test)]
 mod transient_pool_tests {
     use super::{
-        Runs, SLAB, SLAB_TIGHT, Spares, default_on, drain_spares, slab_layout, slab_size_for, tight_vram_for,
-        transient_limit,
+        Runs, SLAB, SLAB_TIGHT, Spares, default_on, drain_spares, fullest_with_room, slab_layout, slab_size_for,
+        tight_vram_for, transient_limit,
     };
 
     const KIB: u64 = 1 << 10;
@@ -1040,6 +1045,39 @@ mod transient_pool_tests {
         assert_eq!(slab.take(256), None);
         slab.give(1792 * KIB, 256 * KIB);
         assert_eq!(slab.take(1000), Some(1792 * KIB));
+    }
+
+    #[test]
+    fn a_range_goes_in_the_fullest_slab_with_room_and_never_in_one_of_its_own() {
+        // (id, leased, own, free runs): 0 has 256 KiB leased and a free run of 1792 KiB, 1 has
+        // 1536 KiB and 512 KiB free, 2 all but 256 bytes; 3 is one structure's, fully taken.
+        let slab = |leased: u64, len: u64| {
+            let mut free = Runs::new(len);
+            assert_eq!(free.take(leased), Some(0));
+            free
+        };
+        let slabs = [
+            (0, 256 * KIB, false, slab(256 * KIB, 2 * MIB)),
+            (1, 1536 * KIB, false, slab(1536 * KIB, 2 * MIB)),
+            (2, 2 * MIB - 256, false, slab(2 * MIB - 256, 2 * MIB)),
+            (3, MIB + 256, true, slab(MIB + 256, MIB + 256)),
+        ];
+        let pick = |len| fullest_with_room(slabs.iter().map(|(id, used, own, free)| (*id, *used, *own, free)), len);
+        assert_eq!(pick(256), Some(2));
+        assert_eq!(pick(512 * KIB), Some(1));
+        assert_eq!(pick(600 * KIB), Some(0));
+        assert_eq!(pick(1792 * KIB), Some(0));
+        assert_eq!(pick(1792 * KIB + 256), None, "no slab has a run that long");
+        // Equals: the oldest. A slab of its own never takes a range, however full.
+        let others = [
+            (4, MIB, false, slab(MIB, 2 * MIB)),
+            (5, MIB, false, slab(MIB, 2 * MIB)),
+            (6, 3 * MIB, true, Runs::new(2 * MIB)),
+        ];
+        let pick = |len| fullest_with_room(others.iter().map(|(id, used, own, free)| (*id, *used, *own, free)), len);
+        assert_eq!(pick(256), Some(4));
+        assert_eq!(pick(MIB), Some(4));
+        assert_eq!(pick(MIB + 256), None);
     }
 
     #[test]
@@ -2044,6 +2082,20 @@ fn slab_layout(size: u64, regular: u64) -> (u64, u64, bool) {
     (len, if own { len } else { regular }, own)
 }
 
+/// The slab a range of `len` bytes goes in with the build temporaries' pool on, among `slabs`
+/// (id in the order they were made, bytes leased, one structure's alone, free runs): the one
+/// with the most bytes leased that has a free run of `len`, the oldest of equals; never one of
+/// one structure's. So the slabs that a few structures keep alive get no new range and can
+/// empty and go (vodka v0.8.0 82200c576: the placement of `LARP_RT_COMPACT_SEGREGATE`, "fill
+/// holes in the busiest compatible slab first so quieter slabs can drain", without its class
+/// of compacted slabs, which ours has none of). `None`: no slab has room.
+fn fullest_with_room<'a>(slabs: impl Iterator<Item = (u64, u64, bool, &'a Runs)>, len: u64) -> Option<u64> {
+    slabs
+        .filter(|&(_, _, own, free)| !own && free.can_fit(len))
+        .max_by_key(|&(id, used, ..)| (used, std::cmp::Reverse(id)))
+        .map(|(id, ..)| id)
+}
+
 /// A buffer of the layer's in the structures' state that prebuilt structures lie in, several to
 /// it, each in a range on 256 bytes (D3D12's alignment of a structure's address) ([`Lease`]).
 struct Slab {
@@ -2057,7 +2109,8 @@ struct Slab {
     own: bool,
 }
 
-/// The slabs by the order they were made in, which is the order a range is looked for in: the
+/// The slabs by the order they were made in. With the build temporaries' pool on, a range goes
+/// in the fullest slab with room ([`fullest_with_room`]); off, in the first in that order: the
 /// oldest fill first, and the newest are the first to empty and go.
 struct Slabs {
     by_id: BTreeMap<u64, Slab>,
@@ -2101,14 +2154,18 @@ struct Lease {
 unsafe impl Send for Lease {}
 
 impl Lease {
-    /// A range for a structure of `size` bytes: in the first slab with room, else in a new one;
-    /// over half a slab ([`slab_size`], [`slab_layout`]), a slab of its own. `None` when no
+    /// A range for a structure of `size` bytes: in the fullest slab with room
+    /// ([`fullest_with_room`], the build temporaries' pool on) or the first (off), else in a new
+    /// one; over half a slab ([`slab_size`], [`slab_layout`]), a slab of its own. `None` when no
     /// buffer could be made (counted).
     fn take(size: u64) -> Option<Lease> {
         let (len, whole, own) = slab_layout(size, slab_size());
         let mut s = slabs();
         let found = if own {
             None
+        } else if transient_pool_on() {
+            let id = fullest_with_room(s.by_id.iter().map(|(&id, b)| (id, b.used, b.own, &b.free)), len);
+            id.and_then(|id| s.by_id.get_mut(&id)?.free.take(len).map(|at| (id, at)))
         } else {
             s.by_id.iter_mut().find_map(|(&id, b)| b.free.take(len).map(|at| (id, at)))
         };
