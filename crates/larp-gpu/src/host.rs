@@ -3258,6 +3258,8 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
+            // Said at the start, read once.
+            crate::resource::lazy_planes();
             Some(host)
         }
         Err(e) => {
@@ -4983,8 +4985,9 @@ fn record_twin_copy(
     // target). The twin then lacks what draws and clears wrote to the
     // plane since shaders last wrote the twin. In the title
     // nothing writes that plane but the twin's pass (its 192 draws against
-    // it only test), so the twin lacks nothing. Counted.
-    if colour && twin.plane.is_some() {
+    // it only test), so the twin lacks nothing. Counted (whether the
+    // plane's twin is made yet or not: `crate::resource::lazy_planes`).
+    if colour && twin.has_plane() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
     let subresource = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
@@ -14381,6 +14384,9 @@ impl HostList {
     /// DEPTH_STENCIL_WRITE for it and back; the pass leaves the list with
     /// its own state, which the next draw or dispatch replaces with the
     /// title's before it sets anything ([`HostList::pass_state_left`]).
+    /// No pass while the plane's twin is not made: no shader can have
+    /// written it (made at the barrier's read if a view of the plane is
+    /// registered, `crate::resource::Twin::plane_at_exit`).
     pub(crate) fn twin_out(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
@@ -14394,7 +14400,7 @@ impl HostList {
         }
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        let Some(plane) = twin.plane_if_made() else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -17421,6 +17427,8 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            // Every build's (INFO), when due: depth planes' twins made and not.
+            crate::resource::plane_twins_line();
             // Of every second since the last line, not the last one alone.
             let (fps, ms, [cpu, gpu, copy_ms, copy_mb, back_ms, back_mb, draws, dropped, indirect], busy) =
                 std::mem::take(&mut self.headline).figures();

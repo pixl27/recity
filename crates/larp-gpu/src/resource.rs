@@ -431,12 +431,13 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
 /// access layout and out of it (`crate::barriers`, `HostList::twin_in`,
 /// `twin_out`). Its textures are the layer's own: they rest in the
 /// unordered access state, and each copy brackets them in its list.
-/// A depth texture with a stencil plane gets a twin for each plane (
+/// A depth texture with a stencil plane can have a twin for each plane (
 /// the title's tiled lighting writes each pixel's material class into
 /// the depth plane and masks into the stencil plane, then draws each class
 /// with the depth test "equal"): the stencil plane's is copied through a
 /// buffer, the depth plane's is drawn into the plane by a pass of ours
-/// (`HostList::twin_out`). Unordered access views of a multisampled
+/// (`HostList::twin_out`). The depth plane's is made when it is first
+/// needed ([`lazy_planes`]). Unordered access views of a multisampled
 /// texture stay null.
 pub(crate) struct Twin {
     /// The colour texture.
@@ -453,8 +454,19 @@ pub(crate) struct Twin {
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
-    /// draws the twin into the plane.
-    pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+    /// draws the twin into the plane. Made when an unordered view of the
+    /// depth plane is first made, or at an exit barrier if the title has
+    /// such a view registered ([`Twin::plane_at_exit`]); with
+    /// [`lazy_planes`] off, with the other twins. Never unmade: it goes
+    /// with the twin, which `crate::host::retire` keeps until the
+    /// submissions running then are done, and every list that named it
+    /// holds (`HostList::holds_twin`) until it is reset.
+    plane: OnFirstUse<std::sync::Arc<HostTexture>>,
+    /// For a depth texture with a stencil plane: the description `plane`
+    /// is made with, and with [`lazy_planes`] the bytes the host would give
+    /// it, counted as not made from the twin's making until the plane's
+    /// ([`PLANE_TWINS`]).
+    plane_desc: Option<(ResourceDesc, Option<u64>)>,
     /// Diagnostics: `colour` and `plane` were handed out for an unordered
     /// access view or an unordered access barrier ([`twin_resource`],
     /// [`twin_plane_resource`]) since they were made: what shaders write a
@@ -464,10 +476,188 @@ pub(crate) struct Twin {
     asked: [std::sync::atomic::AtomicBool; 2],
 }
 
+impl Twin {
+    /// Whether the texture has a depth plane whose twin is made or may
+    /// still be (a format with a stencil plane, and no making refused).
+    /// What the stencil plane's copies tell apart: they alone cannot give
+    /// the depth plane what the title wrote there.
+    pub(crate) fn has_plane(&self) -> bool {
+        self.plane_desc.is_some() && !self.plane.refused()
+    }
+
+    /// The twin of the depth plane if it is made. Barriers, the pass and
+    /// the memory lines read it through this, which never makes one.
+    pub(crate) fn plane_if_made(&self) -> Option<&std::sync::Arc<HostTexture>> {
+        self.plane.made()
+    }
+
+    /// The twin of the depth plane, made now if it is not (once: a refused
+    /// making is kept), `why` it is made counted ([`PLANE_TWINS`]).
+    fn plane_or_make(&self, why: usize) -> Option<&std::sync::Arc<HostTexture>> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (desc, waited) = self.plane_desc.as_ref()?;
+        self.plane.get_or_make(|| {
+            if let Some(bytes) = *waited {
+                PLANE_TWINS[WAITING].fetch_sub(1, Relaxed);
+                PLANE_TWINS[WAITING_BYTES].fetch_sub(bytes, Relaxed);
+            }
+            let made = plane_texture(desc);
+            match &made {
+                Some(plane) => {
+                    PLANE_TWINS[MADE].fetch_add(1, Relaxed);
+                    PLANE_TWINS[MADE_BYTES].fetch_add(plane.bytes, Relaxed);
+                    PLANE_TWINS[why].fetch_add(1, Relaxed);
+                }
+                None => {
+                    PLANE_TWINS[REFUSED].fetch_add(1, Relaxed);
+                }
+            }
+            made
+        })
+    }
+
+    /// A title barrier takes the depth texture `resource` (the title's
+    /// object) out of unordered access and the depth plane's twin is not
+    /// made: made now, ahead of the pass that draws it into the plane
+    /// (`HostList::twin_out`), if the title has an unordered view of that
+    /// plane registered (`crate::descriptor::host::has_registered_depth_plane_uav`).
+    /// The slot a shader writes the plane through may be made only after
+    /// this barrier is recorded (a slot waiting for its texture's host copy
+    /// is made at the submission, `crate::descriptor::make_waiting`; a
+    /// shader that indexes the heap reads it with no table bound), and a
+    /// barrier recorded without its pass would never give the plane what
+    /// that shader wrote. With no such view registered no shader can have
+    /// written the plane's twin, and the depth plane keeps what it holds.
+    /// (Called after `host_side` returned: no texture's making lock is held
+    /// while the views' lock is taken.)
+    pub(crate) fn plane_at_exit(&self, resource: usize) {
+        if self.has_plane()
+            && self.plane.made().is_none()
+            && crate::descriptor::host::has_registered_depth_plane_uav(resource)
+        {
+            let _ = self.plane_or_make(AT_EXIT);
+        }
+    }
+}
+
 impl Drop for Twin {
     fn drop(&mut self) {
-        TWINS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        use std::sync::atomic::Ordering::Relaxed;
+        TWINS[0].fetch_sub(1, Relaxed);
+        if let Some(plane) = self.plane.made() {
+            PLANE_TWINS[MADE].fetch_sub(1, Relaxed);
+            PLANE_TWINS[MADE_BYTES].fetch_sub(plane.bytes, Relaxed);
+        } else if let Some((_, Some(waited))) = self.plane_desc
+            && !self.plane.refused()
+        {
+            PLANE_TWINS[WAITING].fetch_sub(1, Relaxed);
+            PLANE_TWINS[WAITING_BYTES].fetch_sub(waited, Relaxed);
+        }
     }
+}
+
+/// Something made when first asked for and kept: not asked for yet, made,
+/// or refused (kept too, so a refused making is not tried again). Making
+/// is once: a second asker waits for the first's making and finds it.
+pub(crate) struct OnFirstUse<T>(std::sync::OnceLock<Option<T>>);
+
+impl<T> OnFirstUse<T> {
+    const fn new() -> Self {
+        OnFirstUse(std::sync::OnceLock::new())
+    }
+
+    /// What was made, without making it.
+    fn made(&self) -> Option<&T> {
+        self.0.get().and_then(Option::as_ref)
+    }
+
+    /// Whether a making was tried and gave nothing.
+    fn refused(&self) -> bool {
+        matches!(self.0.get(), Some(None))
+    }
+
+    /// What was made, or what `make` makes now if nothing was asked for yet.
+    fn get_or_make(&self, make: impl FnOnce() -> Option<T>) -> Option<&T> {
+        self.0.get_or_init(make).as_ref()
+    }
+}
+
+/// `LARP_LAZY_DEPTH_TWINS` (on unless `0` or `off`; vodka v0.8.0 82200c576
+/// ships it with no switch): the twin of a depth texture's depth plane
+/// ([`Twin`]) is made when it is first needed, not with the texture's
+/// other twins: a depth texture with a stencil plane whose depth plane no
+/// shader writes holds none, and its depth plane is not drawn over at
+/// each barrier out of unordered access. Off: made with the other twins
+/// and drawn at every such barrier, as before. Read once; said at the
+/// host's start.
+pub(crate) fn lazy_planes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::on_unless_off(std::env::var("LARP_LAZY_DEPTH_TWINS").ok().as_deref());
+        tracing::info!(
+            on,
+            "depth twins: the twin of a depth plane is made when a shader's view or a barrier first needs it, \
+             not with its texture (LARP_LAZY_DEPTH_TWINS)"
+        );
+        on
+    })
+}
+
+/// Twins of depth planes ([`Twin::plane`]): alive and made, their bytes;
+/// alive and not made (with [`lazy_planes`]), the bytes they would take;
+/// and since the start, those made at an unordered view, at an exit
+/// barrier ([`Twin::plane_at_exit`]), the makings the host refused, and
+/// those made with their texture's other twins ([`lazy_planes`] off).
+pub(crate) static PLANE_TWINS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+const MADE: usize = 0;
+const MADE_BYTES: usize = 1;
+const WAITING: usize = 2;
+const WAITING_BYTES: usize = 3;
+const AT_VIEW: usize = 4;
+const AT_EXIT: usize = 5;
+const REFUSED: usize = 6;
+const WITH_TEXTURE: usize = 7;
+
+/// Whether the line on depth planes' twins is due ([`plane_twins_line`]),
+/// `since` milliseconds after the last: 10 s after one if what it says
+/// changed, else a minute after, if it has anything to say.
+fn plane_line_due(since: u64, changed: bool, any: bool) -> bool {
+    (changed && since >= 10_000) || (any && since >= 60_000)
+}
+
+/// Every build's line on depth planes' twins (INFO; asked every frame
+/// line, said when [`plane_line_due`]): how many are made and their
+/// megabytes, how many are not and the megabytes that saves, and where
+/// those made were made.
+pub(crate) fn plane_twins_line() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LAST: std::sync::Mutex<Option<(u64, [u64; 6])>> = std::sync::Mutex::new(None);
+    let now = crate::host::now_ms();
+    let count = |i: usize| PLANE_TWINS[i].load(Relaxed);
+    let said = [count(MADE), count(WAITING), count(WITH_TEXTURE), count(AT_VIEW), count(AT_EXIT), count(REFUSED)];
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, before) = last.unwrap_or((0, [0; 6]));
+        if !plane_line_due(now.saturating_sub(at), said != before, said.iter().any(|&n| n > 0)) {
+            return;
+        }
+        *last = Some((now, said));
+    }
+    const MB: f64 = 1_048_576.0;
+    tracing::info!(
+        "depth planes' twins (LARP_LAZY_DEPTH_TWINS {}): {} made {:.1} MB, {} not made {:.1} MB saved; made since the \
+         start {} with their texture, {} at a shader's view, {} at a barrier out of unordered access, {} refused",
+        if lazy_planes() { "on" } else { "off" },
+        said[0],
+        count(MADE_BYTES) as f64 / MB,
+        said[1],
+        count(WAITING_BYTES) as f64 / MB,
+        said[2],
+        said[3],
+        said[4],
+        said[5],
+    );
 }
 
 /// Colour twins alive, depth textures with unordered access left without
@@ -500,7 +690,9 @@ pub(crate) fn twin_resource<'a>(
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
-/// with a stencil plane, for the unordered access views of that plane.
+/// with a stencil plane, for the unordered access views of that plane:
+/// made now if it is not ([`lazy_planes`]; on the thread that makes the
+/// view, once for the twin's life).
 pub(crate) fn twin_plane_resource<'a>(
     this: This,
 ) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
@@ -509,14 +701,12 @@ pub(crate) fn twin_plane_resource<'a>(
     }
     let (_, twin) = hosted(this, true)?;
     let twin = twin?;
+    let plane = twin.plane_or_make(AT_VIEW)?;
     #[cfg(feature = "diagnostics")]
-    if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    // SAFETY: as in `twin_resource`.
-    twin.plane
-        .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+    twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: as in `twin_resource`; once made the plane stays in the twin
+    // ([`OnFirstUse`]) as long as the twin lives.
+    Some(unsafe { &*std::ptr::from_ref(&plane.texture) })
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -617,50 +807,85 @@ fn twin_texture(
     } else {
         (None, Vec::new().into_boxed_slice())
     };
-    // The twin of the depth plane of a format with a stencil plane: R16
-    // typeless (53) for the console's 16-bit depth-stencil formats (118 to
-    // 120), whose shaders write 16-bit steps, R32 typeless (39) otherwise.
-    let plane = if stencil {
-        d.format = if (118..=120).contains(&desc.format) {
-            53
-        } else {
-            39
-        };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: as for the first twin.
-        let made = unsafe {
-            host.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                (&raw const d).cast(),
-                D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
-                None,
-                &mut texture,
-            )
-        };
-        if let Err(e) = made {
-            tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
-        }
-        texture.map(|texture| {
-            crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
-            crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
-            crate::host::name(&texture, || {
-                format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
-            });
-            std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
-        })
-    } else {
-        None
-    };
+    // The twin of the depth plane of a format with a stencil plane
+    // ([`twin_plane_format`]): with the switch on, its description alone
+    // (and the bytes it would take, for the line that says what not
+    // making it saves); made here otherwise.
+    let lazy = lazy_planes();
+    let plane_desc = twin_plane_format(desc.format).map(|format| {
+        let plane = ResourceDesc { format, ..d };
+        let waited = lazy.then(|| {
+            // SAFETY: `ResourceDesc` has the host description's layout.
+            let bytes = host_bytes(unsafe { std::ptr::from_ref(&plane).cast::<D3D12_RESOURCE_DESC>().read() });
+            PLANE_TWINS[WAITING].fetch_add(1, Relaxed);
+            PLANE_TWINS[WAITING_BYTES].fetch_add(bytes, Relaxed);
+            bytes
+        });
+        (plane, waited)
+    });
     TWINS[0].fetch_add(1, Relaxed);
-    Some(std::sync::Arc::new(Twin {
+    let twin = std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS)),
         through,
         through_rows,
-        plane,
+        plane: OnFirstUse::new(),
+        plane_desc,
         #[cfg(feature = "diagnostics")]
         asked: Default::default(),
-    }))
+    });
+    if !lazy {
+        let _ = twin.plane_or_make(WITH_TEXTURE);
+    }
+    Some(twin)
+}
+
+/// The format of the twin of the depth plane of a depth texture in
+/// `format`, if that format has a stencil plane too (R32G8X24 or R24G8
+/// typeless, as the host has the console's formats): R16 typeless (53) for
+/// the console's 16-bit depth-stencil formats (118 to 120), whose shaders
+/// write 16-bit steps, R32 typeless (39) otherwise.
+fn twin_plane_format(format: u32) -> Option<u32> {
+    match family(pc_format(format)) {
+        19 | 44 => Some(if (118..=120).contains(&format) { 53 } else { 39 }),
+        _ => None,
+    }
+}
+
+/// The twin of a depth plane ([`Twin::plane`]), described by `d` (the host
+/// layout, unordered access only), made in the unordered access state it
+/// rests in. `None`, said, if the host refuses it.
+fn plane_texture(d: &ResourceDesc) -> Option<std::sync::Arc<HostTexture>> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let host = crate::host::host()?;
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: the description has the host layout, as in `host_texture`;
+    // the out pointer is ours.
+    let made = unsafe {
+        host.device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            std::ptr::from_ref(d).cast(),
+            D3D12_RESOURCE_STATES(UNORDERED_ACCESS as i32),
+            None,
+            &mut texture,
+        )
+    };
+    if let Err(e) = made {
+        tracing::warn!(error = %e, desc = ?d, "no twin for a depth plane");
+    }
+    texture.map(|texture| {
+        crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &texture);
+        crate::residency::set_resource(&host.device, &texture, crate::residency::Priority::Critical);
+        crate::host::name(&texture, || {
+            format!("depth plane twin {}x{} f{}", d.width, d.height, d.format)
+        });
+        std::sync::Arc::new(HostTexture::own(texture, UNORDERED_ACCESS))
+    })
 }
 
 /// The typeless format of a format's family (itself if it has none).
@@ -2035,7 +2260,7 @@ pub(crate) fn census() -> Census {
                         c.twins[7] += t.colour.bytes;
                     }
                     let mut plane_asked = false;
-                    if let Some(p) = &t.plane {
+                    if let Some(p) = t.plane_if_made() {
                         all_bytes += p.bytes;
                         c.twins[2] += 1;
                         c.twins[3] += p.bytes;
@@ -2078,7 +2303,7 @@ pub(crate) fn census() -> Census {
         let twin = r
             .host
             .made()
-            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane.as_ref().map_or(0, |p| p.bytes)));
+            .and_then(|(_, t)| t.as_ref().map(|t| t.colour.bytes + t.plane_if_made().map_or(0, |p| p.bytes)));
         c.largest.push((
             bytes,
             format!(
@@ -3870,6 +4095,119 @@ mod texture_at_cache_tests {
         );
         assert_eq!(cache.entries.len(), 1);
         assert_eq!(misses, 5);
+    }
+}
+
+#[cfg(test)]
+mod plane_twin_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+    #[test]
+    fn only_depth_formats_with_a_stencil_plane_have_a_plane_twin() {
+        // R32G8X24 typeless and its family (19 to 22), R24G8 typeless and its
+        // family (44 to 47): R32 typeless (39).
+        for format in [19, 20, 21, 22, 44, 45, 46, 47] {
+            assert_eq!(twin_plane_format(format), Some(39), "{format}");
+        }
+        // The console's D16_UNORM_S8_UINT and its planes' formats (118 to
+        // 120), 16-bit steps: R16 typeless (53).
+        for format in [118, 119, 120] {
+            assert_eq!(twin_plane_format(format), Some(53), "{format}");
+        }
+        // One-plane depth (R32 and R16 typeless, D32_FLOAT, D16_UNORM) and
+        // colour formats: none.
+        for format in [0, 39, 40, 41, 53, 55, 28, 60] {
+            assert_eq!(twin_plane_format(format), None, "{format}");
+        }
+    }
+
+    #[test]
+    fn a_plane_is_made_once_at_its_first_asking() {
+        let made = AtomicU32::new(0);
+        let cell = OnFirstUse::<u32>::new();
+        assert!(cell.made().is_none());
+        assert!(!cell.refused());
+        let make = || {
+            made.fetch_add(1, Relaxed);
+            Some(7)
+        };
+        assert_eq!(cell.get_or_make(make), Some(&7));
+        assert_eq!(cell.get_or_make(make), Some(&7));
+        assert_eq!(cell.made(), Some(&7));
+        assert!(!cell.refused());
+        assert_eq!(made.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn a_refused_plane_is_not_asked_for_again() {
+        let asked = AtomicU32::new(0);
+        let cell = OnFirstUse::<u32>::new();
+        let refuse = || {
+            asked.fetch_add(1, Relaxed);
+            None
+        };
+        assert_eq!(cell.get_or_make(refuse), None);
+        assert!(cell.refused());
+        assert!(cell.made().is_none());
+        // A later asking that would make one is not tried.
+        assert_eq!(
+            cell.get_or_make(|| {
+                asked.fetch_add(1, Relaxed);
+                Some(1)
+            }),
+            None
+        );
+        assert_eq!(asked.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn threads_asking_at_once_share_one_making() {
+        let made = AtomicU32::new(0);
+        let cell = OnFirstUse::<Box<u32>>::new();
+        let start = std::sync::Barrier::new(8);
+        let found: Vec<usize> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    s.spawn(|| {
+                        start.wait();
+                        let plane = cell.get_or_make(|| {
+                            made.fetch_add(1, Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            Some(Box::new(3))
+                        });
+                        std::ptr::from_ref(plane.unwrap().as_ref()) as usize
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(made.load(Relaxed), 1);
+        assert!(found.iter().all(|&at| at == found[0]));
+    }
+
+    #[test]
+    fn the_line_is_said_after_a_change_or_once_a_minute() {
+        // A change: 10 s after the last line, not sooner.
+        assert!(!plane_line_due(9_999, true, true));
+        assert!(plane_line_due(10_000, true, true));
+        // Back to nothing is a change too.
+        assert!(plane_line_due(10_000, true, false));
+        // No change: a minute after, if there is anything to say.
+        assert!(!plane_line_due(59_999, false, true));
+        assert!(plane_line_due(60_000, false, true));
+        assert!(!plane_line_due(600_000, false, false));
+    }
+
+    #[test]
+    fn the_switch_is_on_unless_zero_or_off() {
+        assert!(crate::on_unless_off(None));
+        for on in ["1", "on", "yes", "", "2"] {
+            assert!(crate::on_unless_off(Some(on)), "{on:?}");
+        }
+        for off in ["0", "off", "OFF", "Off", " 0 ", "off\t"] {
+            assert!(!crate::on_unless_off(Some(off)), "{off:?}");
+        }
     }
 }
 

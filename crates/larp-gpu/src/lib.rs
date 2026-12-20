@@ -237,7 +237,13 @@ pub mod hud_layout;
 
 /// A `LARP_*` switch that is on unless set to `0` or `off`.
 fn enabled_by_default(name: &str) -> bool {
-    !std::env::var(name).is_ok_and(|value| {
+    on_unless_off(std::env::var(name).ok().as_deref())
+}
+
+/// [`enabled_by_default`] of a value already read (`None`: unset): off for
+/// `0` or `off`, whatever the case and surrounding whitespace; on otherwise.
+fn on_unless_off(value: Option<&str>) -> bool {
+    !value.is_some_and(|value| {
         let value = value.trim();
         value == "0" || value.eq_ignore_ascii_case("off")
     })
