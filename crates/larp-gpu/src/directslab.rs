@@ -529,10 +529,17 @@ pub(crate) fn capture_view_lease<R>(make: impl FnOnce() -> R) -> (R, Option<Arc<
 /// one copy (a counter is never made, `descriptor::host`), so a second is
 /// none of the view's.
 pub(crate) fn note_view_lease(lease: &Arc<DirectLease>) {
-    VIEW_LEASE.with_borrow_mut(|capture| {
-        if let Some(held @ None) = capture {
-            *held = Some(lease.clone());
+    VIEW_LEASE.with_borrow_mut(|capture| match capture {
+        Some(held @ None) => *held = Some(lease.clone()),
+        // Never seen: said once (WARN), in case a making ever touches a copy
+        // other than the one it views.
+        Some(Some(first)) if !Arc::ptr_eq(first, lease) => {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!("direct slabs: one descriptor's making noted two slices; the first one's lease is held")
+            });
         }
+        _ => {}
     });
 }
 
@@ -543,6 +550,13 @@ pub(crate) fn tick() {
     const EVERY_MS: u64 = 10_000;
     static EPOCH: OnceLock<std::time::Instant> = OnceLock::new();
     static LAST: AtomicU64 = AtomicU64::new(0);
+    // Decided, and said, at the run's first sweep if no small copy came
+    // before it: the start line is there whatever the title makes.
+    if ON.get().is_none()
+        && let Some(host) = crate::host::host()
+    {
+        on(host);
+    }
     if ON.get() != Some(&true) {
         return;
     }
