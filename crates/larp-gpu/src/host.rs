@@ -1847,6 +1847,7 @@ fn sweep() {
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
     crate::heaps::trim_idle_card_spare();
+    crate::rt::trim_transients();
     crate::copyslab::warm();
 }
 
