@@ -4693,13 +4693,17 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// from `offset` in `upload` to the start of `copy` (`at` in its buffer)
+/// ahead of the submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Where the copy's first byte is in its buffer: 0, but for a slice of a
+    /// shared buffer (`crate::directslab`), whose neighbours are other
+    /// copies.
+    pub(crate) at: u64,
     /// Bytes of `copy` past `len` the caller fills with zeros in the same
     /// submission (`Host::zeros`): the tail of a copy that was not made
     /// zeroed, with its first upload. 0 otherwise.
@@ -4949,7 +4953,7 @@ fn owned_upload_held(
     // copy's first use.
     let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
     let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, at: shadow.base, tail, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 

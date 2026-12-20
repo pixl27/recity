@@ -9629,13 +9629,13 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.at,
                     len: send.len,
                 });
                 // (A copy has a tail to fill only where there are zeros.)
                 if let Some(zeros) = zeros {
                     for (at, len) in zero_pieces(send.len, send.tail) {
-                        copies.push(CopyRef { class, to: &send.copy.buffer, from: zeros, offset: 0, at, len });
+                        copies.push(CopyRef { class, to: &send.copy.buffer, from: zeros, offset: 0, at: send.at + at, len });
                     }
                 }
             }
@@ -9705,7 +9705,7 @@ impl Host {
                     ..Default::default()
                 }]);
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
                 }
                 if !ahead {
                     readback_up_to_common(&list, &owned);
@@ -9763,14 +9763,14 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: 0,
+                    at: send.at,
                     len: send.len,
                 });
                 // (A copy has a tail to fill only where there are zeros.)
                 if let Some(zeros) = zeros {
                     for (at, len) in zero_pieces(send.len, send.tail) {
                         let (to, from) = (send.copy.buffer.clone(), zeros.clone());
-                        copies.push(CopyUp { class, to, from, offset: 0, at, len });
+                        copies.push(CopyUp { class, to, from, offset: 0, at: send.at + at, len });
                     }
                 }
             }
@@ -9805,7 +9805,7 @@ impl Host {
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
                 }
                 if !ahead {
                     readback_up_to_common(&list, &owned);
