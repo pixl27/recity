@@ -8243,3 +8243,63 @@ mod scratch_tests {
         assert_eq!(list.capacity(), 0);
     }
 }
+
+#[cfg(test)]
+mod direct_slab_tests {
+    use std::sync::Arc;
+
+    use super::{Shadow, Upload, owned_upload};
+    use crate::directslab::{ALIGN, capture_view_lease, tests};
+
+    /// On the card: two buffer objects' copies made as slices of one shared
+    /// buffer (`crate::directslab`) each get their bytes at their own slice
+    /// (a send to offset 0 would write the first copy's bytes with the
+    /// second's and leave the second's slice zero), their offsets, room and
+    /// bounds are their slice's, and what makes a view of one notes its
+    /// slice's lease.
+    #[test]
+    #[ignore = "requires a D3D12 adapter with GPU_UPLOAD heaps; runs itself in a process of its own"]
+    fn buffer_objects_copies_in_one_slab_go_up_to_their_own_slices() {
+        use crate::bufobj::{Heap, Object};
+        tests::isolated_gpu_test(|host| {
+            assert!(host.direct_slabs_possible(), "no GPU_UPLOAD heap or no ID3D12Device10 here");
+            // 1,536 bytes: a slice of (1,536 + 4,096) on 1,536 = 6,144.
+            let step: u64 = 6144;
+            let made = |byte: u8| {
+                let bytes = vec![byte; ALIGN as usize];
+                let object = Object::new(bytes.as_ptr() as usize, bytes.len(), 0, 0, Heap::Coherent, false, false);
+                let shadow = Arc::new(Shadow::uploaded_copy(object, false).expect("a buffer object's copy"));
+                assert!(shadow.direct_lease().is_some(), "a slice");
+                assert!(!shadow.unzeroed, "a slice has no tail to send");
+                owned_upload(&shadow, Upload::First);
+                (bytes, shadow)
+            };
+            let (_first_bytes, first) = made(0x35);
+            let (_second_bytes, second) = made(0xa7);
+            assert_eq!(first.buffer, second.buffer, "one slab");
+            assert_eq!((first.base, second.base), (0, step));
+            assert_eq!(first.offset(first.start), 0);
+            assert_eq!(second.offset_in(second.start + 1), Some(step + 1));
+            assert_eq!(second.offset_in(second.start + ALIGN), None);
+            assert_eq!(second.room(second.start + 1), step - 1, "to its slice's end");
+            assert_eq!(second.host_shape().0, 2 * step, "views bounded at its slice's end");
+            let (gpu, by_gpu) = capture_view_lease(|| second.gpu(second.start));
+            let (offset, by_offset) = capture_view_lease(|| second.offset(second.start));
+            // SAFETY: a live buffer.
+            assert_eq!(gpu - unsafe { second.buffer.GetGPUVirtualAddress() }, step);
+            assert_eq!(offset, step);
+            let lease = second.direct_lease().unwrap();
+            assert!(Arc::ptr_eq(&by_gpu.unwrap(), lease) && Arc::ptr_eq(&by_offset.unwrap(), lease));
+            // The submission of the read runs the two sends ahead of it.
+            let read = tests::card_reads(host, &first.buffer, 0, 2 * step);
+            assert!(read[..ALIGN as usize].iter().all(|&b| b == 0x35), "the first copy's bytes at its slice");
+            assert!(read[ALIGN as usize..step as usize].iter().all(|&b| b == 0), "its slack zero");
+            assert!(read[step as usize..][..ALIGN as usize].iter().all(|&b| b == 0xa7), "the second's at its slice");
+            assert!(read[(step + ALIGN) as usize..].iter().all(|&b| b == 0), "its slack zero");
+            drop((first, second));
+            tests::one_submission(host);
+            // SAFETY: the device made above.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        });
+    }
+}

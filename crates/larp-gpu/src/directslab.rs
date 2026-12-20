@@ -780,4 +780,130 @@ pub(crate) mod tests {
         assert_eq!(Arc::strong_count(&lease), 1);
         assert_eq!(Arc::strong_count(&other), 1);
     }
+
+    /// Runs `test` on the host in a process of its own (this test alone,
+    /// with slices on whatever the card's memory): the pools and the host
+    /// are the process's.
+    pub(crate) fn isolated_gpu_test(test: impl FnOnce(&crate::host::Host)) {
+        const CHILD: &str = "LARP_TEST_DIRECTSLAB_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().expect("a test thread's name").to_owned();
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args(["--ignored", "--exact", "--nocapture", &name])
+                .env(CHILD, "1")
+                .env("LARP_FED_DIRECT", "1")
+                .output()
+                .expect("the test in a process of its own");
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+        } else {
+            test(crate::host::host().expect("a D3D12 host"));
+        }
+    }
+
+    /// The `len` bytes at `offset` of `buffer` as the card reads them: copied
+    /// into a read back by a submission of their own, which runs ahead of
+    /// it what waits to go up (the copies' sends).
+    pub(crate) fn card_reads(host: &crate::host::Host, buffer: &ID3D12Resource, offset: u64, len: u64) -> Vec<u8> {
+        let out = host.read_back_buffer(crate::hostmem::Pool::ReadBack, len).expect("a read back");
+        let list = host.new_list().expect("a host list");
+        // SAFETY: an open list; both ranges lie in live buffers.
+        unsafe { list.list.CopyBufferRegion(&out, 0, buffer, offset, len) };
+        list.close();
+        host.execute(&[&list]);
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the submission has run (`execute` waits); the mapping
+        // holds `len` bytes.
+        unsafe {
+            out.Map(0, None, Some(&mut data)).expect("the read back mapped");
+            let bytes = std::slice::from_raw_parts(data.cast::<u8>(), len as usize).to_vec();
+            out.Unmap(0, None);
+            bytes
+        }
+    }
+
+    /// A submission run to its end: what waited for the ones before it
+    /// (`crate::host::retire`) is let go.
+    pub(crate) fn one_submission(host: &crate::host::Host) {
+        let list = host.new_list().expect("a host list");
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    /// On the card: slices of one slab side by side at their offsets, in a
+    /// `GPU_UPLOAD` buffer the card reads where the CPU wrote and copies
+    /// within; a slice let go while a descriptor holds its lease is not
+    /// handed out again; once nothing holds it and the card is done, it is
+    /// handed out again, zeroed.
+    #[test]
+    #[ignore = "requires a D3D12 adapter with GPU_UPLOAD heaps; runs itself in a process of its own"]
+    fn slices_on_the_card_keep_their_neighbours_and_come_back_zeroed() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_GPU_UPLOAD};
+        isolated_gpu_test(|host| {
+            assert!(host.direct_slabs_possible(), "no GPU_UPLOAD heap or no ID3D12Device10 here");
+            const LEN: u64 = 1536;
+            let step = slice_len(LEN).unwrap();
+            assert_eq!(step, 6144, "(1,536 + 4,096) on 1,536");
+            let anchor = alloc(PoolKind::Taken, LEN, || false).expect("a first slice");
+            let first = alloc(PoolKind::Taken, LEN, || false).expect("a second slice");
+            assert_eq!((anchor.base_offset, first.base_offset), (0, step));
+            assert_eq!(anchor.buffer, first.buffer, "one slab");
+            let mut properties = D3D12_HEAP_PROPERTIES::default();
+            // SAFETY: a live buffer.
+            unsafe { first.buffer.GetHeapProperties(Some(&mut properties), None) }.expect("its heap");
+            assert_eq!(properties.Type, D3D12_HEAP_TYPE_GPU_UPLOAD);
+            // SAFETY: a live buffer.
+            assert_eq!(first.gpu - unsafe { first.buffer.GetGPUVirtualAddress() }, first.base_offset);
+            // New slices read zeros on the card.
+            assert!(card_reads(host, &first.buffer, 0, 2 * step).iter().all(|&b| b == 0));
+            // The CPU writes the second slice; the card reads it there and
+            // copies it into the first slice of the same buffer.
+            let mut data = std::ptr::null_mut();
+            // SAFETY: the slab's mapping; the second slice is this test's.
+            unsafe {
+                first.buffer.Map(0, None, Some(&mut data)).expect("the slab mapped");
+                std::ptr::write_bytes(data.cast::<u8>().add(first.base_offset as usize), 0xaf, LEN as usize);
+                #[cfg(target_arch = "x86_64")]
+                std::arch::x86_64::_mm_sfence();
+                first.buffer.Unmap(0, None);
+            }
+            let read = card_reads(host, &first.buffer, 0, 2 * step);
+            assert!(read[..step as usize].iter().all(|&b| b == 0), "the first slice is untouched");
+            assert!(read[step as usize..][..LEN as usize].iter().all(|&b| b == 0xaf));
+            assert!(read[(step + LEN) as usize..].iter().all(|&b| b == 0), "the slack is untouched");
+            let list = host.new_list().expect("a host list");
+            // SAFETY: an open list; two disjoint ranges of one live buffer.
+            unsafe { list.list.CopyBufferRegion(&anchor.buffer, anchor.base_offset, &first.buffer, first.base_offset, LEN) };
+            list.close();
+            host.execute(&[&list]);
+            assert!(card_reads(host, &anchor.buffer, 0, LEN).iter().all(|&b| b == 0xaf), "copied within the slab");
+            // A descriptor made on the second slice holds its lease (as
+            // `descriptor::host::KeptResource` does): the copy going does
+            // not free it.
+            let (_, held) = capture_view_lease(|| note_view_lease(&first.lease));
+            let held = held.expect("the view's lease");
+            let first_at = first.base_offset;
+            drop(first);
+            one_submission(host);
+            let other = alloc(PoolKind::Taken, LEN, || false).expect("a third slice");
+            assert_eq!(other.base_offset, 2 * step, "not the held slice");
+            // The descriptor goes: once the card is done, the range is free
+            // again, and handed out zeroed.
+            drop(held);
+            one_submission(host);
+            let again = alloc(PoolKind::Taken, LEN, || false).expect("the slice again");
+            assert_eq!(again.base_offset, first_at);
+            assert!(card_reads(host, &again.buffer, first_at, step).iter().all(|&b| b == 0), "zeroed when used again");
+            assert!(card_reads(host, &anchor.buffer, 0, LEN).iter().all(|&b| b == 0xaf), "its neighbour kept");
+            // A readback object's copy takes none.
+            assert!(alloc(PoolKind::Taken, LEN, || true).is_none());
+            // All let go: the slab stays, its pool's spare.
+            drop((anchor, other, again));
+            one_submission(host);
+            assert_eq!(pool(PoolKind::Taken).counts(), (1, 0));
+            assert_eq!(count::LIVE[PoolKind::Taken as usize].load(Relaxed), 0);
+            // SAFETY: the device made above.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        });
+    }
 }
