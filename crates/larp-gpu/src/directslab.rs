@@ -517,15 +517,13 @@ pub(crate) fn capture_view_lease<R>(make: impl FnOnce() -> R) -> (R, Option<Arc<
 
 /// A view is being made on the slice `lease` holds (a copy's address or
 /// offset asked): noted for the making's [`capture_view_lease`], if one runs
-/// on this thread. A making notes one slice; a second is not noted.
+/// on this thread. A making notes one slice, the first: a view is made of
+/// one copy (a counter is never made, `descriptor::host`), so a second is
+/// none of the view's.
 pub(crate) fn note_view_lease(lease: &Arc<DirectLease>) {
     VIEW_LEASE.with_borrow_mut(|capture| {
-        if let Some(held) = capture {
-            match held {
-                None => *held = Some(lease.clone()),
-                Some(first) if Arc::ptr_eq(first, lease) => {}
-                Some(_) => debug_assert!(false, "a host descriptor made on two direct slab slices"),
-            }
+        if let Some(held @ None) = capture {
+            *held = Some(lease.clone());
         }
     });
 }
@@ -758,6 +756,12 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&got.unwrap(), &lease));
         let ((), got) = capture_view_lease(|| {});
         assert!(got.is_none());
+        // Two slices noted in one making: the first is kept.
+        let ((), got) = capture_view_lease(|| {
+            note_view_lease(&other);
+            note_view_lease(&lease);
+        });
+        assert!(Arc::ptr_eq(&got.unwrap(), &other));
         // A making inside another: each its own, the outer one kept.
         let ((), outer) = capture_view_lease(|| {
             note_view_lease(&lease);

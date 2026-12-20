@@ -96,8 +96,9 @@ pub(crate) struct HostHeap {
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
-    /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    /// read there is a GPU page fault (the console reads stale memory). Of
+    /// a slice of a shared buffer, its lease too ([`KeptResource`]).
+    kept: Vec<Mutex<Option<KeptResource>>>,
     /// By dynamic slot (from `dynamic_base`), a bit set when its `kept`
     /// holds a resource ([`HostHeap::keep`], [`HostHeap::keep_shown`]): a
     /// release locks the `kept` of those slots only ([`give_back`]).
@@ -1148,7 +1149,7 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        self.raw_at(self.dynamic_base, &buffer, 0, len, None);
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
@@ -1291,7 +1292,7 @@ impl HostHeap {
             }
         };
         match stand_in {
-            Some(texture) => self.keep_shown(index, texture),
+            Some(texture) => self.keep_shown(index, texture, None),
             None => self.keep(index, None),
         }
     }
@@ -1476,7 +1477,7 @@ impl HostHeap {
 
     /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
     /// shows, for the list to hold.
-    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
+    pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<KeptResource> {
         #[cfg(feature = "diagnostics")]
         {
             crate::nullviews::clear();
@@ -1484,10 +1485,10 @@ impl HostHeap {
         }
         // A sampler's record in a view heap is never made (`sampler_in_views`):
         // the null-view path below covers it.
-        let kept = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
-            None
+        let (kept, lease) = if !self.sampler && sampler_in_views(view, "a slot made for a list") {
+            (None, None)
         } else {
-            make(view, self.cpu(index))
+            crate::directslab::capture_view_lease(|| make(view, self.cpu(index)))
         };
         if kept.is_none() {
             // A plain 2D texture: the grey stand-in (`neutral_for`), a
@@ -1502,7 +1503,7 @@ impl HostHeap {
         if let Some(Some(resource)) = &kept {
             crate::host::shown_after_let_go(resource, index, "held by a list");
         }
-        kept.flatten()
+        kept.flatten().map(|resource| KeptResource::new(resource, lease))
     }
 
     /// Makes slot `index` (as [`HostHeap::make_held`]) a null view of the
@@ -1513,7 +1514,7 @@ impl HostHeap {
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
-    fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
+    fn keep(&self, index: u32, resource: Option<KeptResource>) {
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
@@ -1557,18 +1558,23 @@ impl HostHeap {
     /// left as it is: the views made at a bind are nearly all of one buffer
     /// (the fed heap's), and a reference taken and the old one
     /// retired for each is a count all recording threads write, and with a
-    /// submission running a lock they share and an allocation.
-    fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
-        use windows::core::Interface;
+    /// submission running a lock they share and an allocation. `lease`: the
+    /// slice of `resource` the view is of (`crate::directslab`), if any.
+    fn keep_shown(
+        &self,
+        index: u32,
+        resource: &ID3D12Resource,
+        lease: Option<&std::sync::Arc<crate::directslab::DirectLease>>,
+    ) {
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             self.mark_kept_dynamic(index, true);
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
+            if kept.as_ref().is_some_and(|k| k.matches(resource, lease)) {
                 return;
             }
-            let old = kept.replace(resource.clone());
+            let old = kept.replace(KeptResource::new(resource.clone(), lease.cloned()));
             drop(kept);
             // As in `keep`.
             if let Some(old) = old {
@@ -1580,8 +1586,16 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    /// the host placed after the buffer. `lease`: the slice of `buffer` the
+    /// bytes are in (`crate::directslab`), held by the slot.
+    pub(crate) fn raw_at(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        lease: Option<&std::sync::Arc<crate::directslab::DirectLease>>,
+    ) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -1599,7 +1613,7 @@ impl HostHeap {
         };
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
+        self.keep_shown(index, buffer, lease);
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -1613,8 +1627,16 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// `len` bytes of `buffer` from byte `offset` (a multiple of 16): a
     /// root UAV with a size, whose accesses past it do nothing instead of
-    /// reaching whatever the host placed after the buffer.
-    pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+    /// reaching whatever the host placed after the buffer. `lease`: as
+    /// [`HostHeap::raw_at`]'s.
+    pub(crate) fn raw_uav_at(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        lease: Option<&std::sync::Arc<crate::directslab::DirectLease>>,
+    ) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -1641,7 +1663,7 @@ impl HostHeap {
             crate::shows::wrote(self.cpu(index), Some(buffer), "as a root view's raw buffer view")
         };
         self.set_shift(index, 0);
-        self.keep_shown(index, buffer);
+        self.keep_shown(index, buffer, lease);
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -1979,7 +2001,9 @@ impl HostHeap {
                 n::clear();
                 n::path(if for_draw { n::PATH_DRAW } else { n::PATH_WRITTEN });
             }
-            // With the bytes a raw buffer view begins early by.
+            // With the bytes a raw buffer view begins early by; and the
+            // slice of a shared buffer it is of (`crate::directslab`).
+            let mut view_lease = None;
             let kept = if later {
                 None
             } else if let Some(title) = super::structure_address(&view) {
@@ -2013,7 +2037,9 @@ impl HostHeap {
             } else if !self.sampler && sampler_in_views(&view, "a title slot mirrored") {
                 None
             } else {
-                make(&view, self.cpu(index))
+                let (made, lease) = crate::directslab::capture_view_lease(|| make(&view, self.cpu(index)));
+                view_lease = lease;
+                made
             };
             let mut skip_keep_none = false;
             let mut stand_in: Option<&'static ID3D12Resource> = None;
@@ -2054,8 +2080,8 @@ impl HostHeap {
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
                 match (kept.flatten(), stand_in) {
-                    (Some(resource), _) => self.keep(index, Some(resource)),
-                    (None, Some(texture)) => self.keep_shown(index, texture),
+                    (Some(resource), _) => self.keep(index, Some(KeptResource::new(resource, view_lease))),
+                    (None, Some(texture)) => self.keep_shown(index, texture, None),
                     (None, None) => self.keep(index, None),
                 }
             }
@@ -2105,14 +2131,15 @@ impl HostHeap {
         }
     }
 
-    /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (diagnostics: a buffer view's slot must show the host copy
-    /// that is brought up to date for it).
+    /// Whether host slot `index` shows the host copy `copy` (its buffer, and
+    /// its slice of it if it is one); `None` if it shows no resource
+    /// (diagnostics: a buffer view's slot must show the host copy that is
+    /// brought up to date for it).
     #[cfg(feature = "diagnostics")]
-    pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
+    pub(crate) fn shows(&self, index: u32, copy: &crate::shadow::Shadow) -> Option<bool> {
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
         let shown = kept.as_ref()?;
-        Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
+        Some(shown.matches(&copy.buffer, copy.direct_lease()))
     }
 
     /// The view host slot `index` was made from, in a few words, with the
@@ -2172,7 +2199,7 @@ impl HostHeap {
         let kept = self
             .kept
             .get(index as usize)
-            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| windows::core::Interface::as_raw(r) as usize))
+            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| windows::core::Interface::as_raw(&**r) as usize))
             .unwrap_or(0);
         let title = handle.filter(|&h| h != 0).map_or(0, |h| {
             let [tag, i, generation] = super::read_record::<3>(h);
@@ -2471,6 +2498,52 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
 
 /// The host resource a slot made by [`make`] views, if any.
 pub(super) type Kept = Option<ID3D12Resource>;
+
+/// What a slot, a list or a staged view holds of the host resource a
+/// descriptor shows: the resource, and for a slice of a buffer shared with
+/// other copies (`crate::directslab`) the slice's lease, so that the slice
+/// goes to no other copy while a descriptor may still show it. Without a
+/// lease it is the resource alone, as it was before slices.
+#[derive(Clone)]
+pub(crate) struct KeptResource {
+    resource: ID3D12Resource,
+    lease: Option<std::sync::Arc<crate::directslab::DirectLease>>,
+}
+
+impl KeptResource {
+    pub(crate) fn new(resource: ID3D12Resource, lease: Option<std::sync::Arc<crate::directslab::DirectLease>>) -> Self {
+        Self { resource, lease }
+    }
+
+    /// Whether it holds `resource`, and the same slice of it (or none).
+    pub(crate) fn matches(
+        &self,
+        resource: &ID3D12Resource,
+        lease: Option<&std::sync::Arc<crate::directslab::DirectLease>>,
+    ) -> bool {
+        use windows::core::Interface;
+        self.resource.as_raw() == resource.as_raw()
+            && match (&self.lease, lease) {
+                (None, None) => true,
+                (Some(held), Some(lease)) => std::sync::Arc::ptr_eq(held, lease),
+                _ => false,
+            }
+    }
+}
+
+impl PartialEq for KeptResource {
+    fn eq(&self, other: &Self) -> bool {
+        self.matches(&other.resource, other.lease.as_ref())
+    }
+}
+
+impl std::ops::Deref for KeptResource {
+    type Target = ID3D12Resource;
+
+    fn deref(&self) -> &ID3D12Resource {
+        &self.resource
+    }
+}
 
 /// An untyped buffer view (`first`, `count` elements of `element` bytes,
 /// `offset` bytes into its host copy: a structured view and its stride, or
