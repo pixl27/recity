@@ -36,6 +36,7 @@ mod hostmem;
 mod drivercache;
 mod poolheap;
 mod ownedslab;
+mod directslab;
 mod copyheaps;
 mod copyslab;
 pub mod heapfeed;

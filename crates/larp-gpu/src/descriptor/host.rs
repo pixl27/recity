@@ -2709,7 +2709,7 @@ fn buffer_format_support(format: DXGI_FORMAT) -> D3D12_FORMAT_SUPPORT1 {
 /// land past the view. Dropped on the host (and read back as zeros), their
 /// blocks were never rebuilt and kept the fog and clouds of two frames before:
 /// squares in the sky while the camera turns.
-const VIEW_SLACK: u64 = 4096;
+pub(crate) const VIEW_SLACK: u64 = 4096;
 
 /// `count` elements of `element` bytes, and [`VIEW_SLACK`] bytes more.
 fn with_slack(count: u32, element: u64) -> u32 {

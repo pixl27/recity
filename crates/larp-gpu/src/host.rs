@@ -20680,6 +20680,75 @@ impl Host {
         self.card_mapped_way().is_some()
     }
 
+    /// Whether [`Host::direct_slab_buffer`] can make slabs: `GPU_UPLOAD`
+    /// heaps (not NVAPI's CPU-visible heaps, which are placed) and enhanced
+    /// barriers.
+    pub(crate) fn direct_slabs_possible(&self) -> bool {
+        matches!(self.card_mapped_way(), Some(CardMappedWay::GpuUpload)) && self.device.cast::<ID3D12Device10>().is_ok()
+    }
+
+    /// A slab of `crate::directslab`: a committed buffer of `size` bytes in
+    /// the card's memory the CPU maps (`GPU_UPLOAD`), mapped for good,
+    /// shaders may write it. Made as title memory is
+    /// ([`Host::owned_title_buffer`]: enhanced barriers, no legacy state),
+    /// so that a copy may go from one slice of it to another, and every use
+    /// is ordered by the title's global barriers as any copy's. Zeroed, as
+    /// a committed buffer is. Counted in the copies' pool. `None` where
+    /// [`Host::direct_slabs_possible`] says no, or the device refuses.
+    pub(crate) fn direct_slab_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        if !matches!(self.card_mapped_way(), Some(CardMappedWay::GpuUpload)) {
+            return None;
+        }
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        crate::made::at("direct slab", size);
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_GPU_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: plain creation and mapping of a CPU-visible buffer.
+        let made = unsafe {
+            device
+                .CreateCommittedResource3(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_BARRIER_LAYOUT_UNDEFINED,
+                    None,
+                    None,
+                    None,
+                    &mut buffer,
+                )
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    b.Map(0, None, Some(&mut data))
+                })
+        };
+        match made {
+            Ok(()) => Some((
+                buffer.inspect(|b| {
+                    crate::hostmem::committed(Pool::Copies, &heap, b);
+                    crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
+                    note_buffer("direct slab, in the card's memory the CPU maps", b, size);
+                })?,
+                data.cast(),
+            )),
+            Err(e) => {
+                tracing::warn!(error = %e, size, "host buffers: no direct slab in the card's memory the CPU maps");
+                None
+            }
+        }
+    }
+
     /// [`Host::card_mapped_buffer`], with `uav` one shaders may also write
     /// (unordered access). Uses `D3D12_HEAP_TYPE_GPU_UPLOAD` when advertised,
     /// or opt-in NVAPI CPU-visible VRAM (`nvapi_cvv = on` / `LARP_CVV=1`) on
