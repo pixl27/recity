@@ -6247,6 +6247,47 @@ mod tests {
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 
+    /// A list's slot made of a buffer object's copy that is a slice of a
+    /// shared buffer (`crate::directslab`) holds that slice's lease, noted
+    /// while the view was made: with the copy let go and a submission run,
+    /// the slice is not handed out again while the slot's resource is held;
+    /// once that goes and a submission has run, it is.
+    #[test]
+    #[ignore = "requires a D3D12 adapter with GPU_UPLOAD heaps; runs itself in a process of its own"]
+    fn a_list_slot_made_on_a_slice_holds_the_slice_until_it_goes() {
+        use crate::bufobj::{Heap, Object};
+        use crate::directslab::{ALIGN, PoolKind, alloc, tests};
+        tests::isolated_gpu_test(|host| {
+            assert!(host.direct_slabs_possible(), "no GPU_UPLOAD heap or no ID3D12Device10 here");
+            let bytes = vec![0x35u8; ALIGN as usize];
+            let start = bytes.as_ptr() as u64;
+            let object = Object::new(start as usize, bytes.len(), 0, 0, Heap::Coherent, false, false);
+            crate::shadow::register_object(object.clone());
+            let copy = crate::shadow::find(start, ALIGN).expect("the object's copy");
+            let lease = std::sync::Arc::downgrade(copy.direct_lease().expect("a slice"));
+            let at = copy.offset(start);
+            let heap = HostHeap::new(false, 8).expect("a host view heap");
+            let held = heap.make_held(0, &View::Constant(start, 256)).expect("a constant view made");
+            assert!(held.matches(&copy.buffer, copy.direct_lease()), "the copy's buffer and its own slice");
+            // The copy goes (its first upload, still waiting, with it).
+            drop(copy);
+            drop(crate::shadow::owned_sends(0));
+            crate::shadow::let_go_object(&object);
+            tests::one_submission(host);
+            assert_eq!(lease.strong_count(), 1, "only the slot's hold is left");
+            let other = alloc(PoolKind::Uploaded, ALIGN, || false).expect("another slice");
+            assert_ne!(other.base_offset, at, "not the held slice");
+            drop(held);
+            tests::one_submission(host);
+            assert_eq!(lease.strong_count(), 0);
+            let again = alloc(PoolKind::Uploaded, ALIGN, || false).expect("the slice again");
+            assert_eq!(again.base_offset, at, "handed out again once nothing holds it");
+            drop((other, again));
+            // SAFETY: the device made above.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        });
+    }
+
     /// dilih's (3524a965): the texture reads back mid-grey from the
     /// shader-read state it is left in.
     #[test]

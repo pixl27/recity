@@ -8313,4 +8313,51 @@ mod direct_slab_tests {
             assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
         });
     }
+
+    /// The same under the D3D12 debug layer: the sends of two copies to
+    /// slices of one buffer on the copy queue, the card's reads of them,
+    /// and a copy from one slice to the other within that buffer (what a
+    /// title copy between two small copies records, `crate::list`) draw no
+    /// error from the layer, which is on (the control at the end).
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools) and GPU_UPLOAD heaps; runs itself in a process of its own"]
+    fn slices_of_one_buffer_pass_the_debug_layer() {
+        use crate::bufobj::{Heap, Object};
+        use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+        tests::isolated_gpu_test_with(&[("LARP_D3D12_DEBUG", "1")], |host| {
+            assert!(host.direct_slabs_possible(), "no GPU_UPLOAD heap or no ID3D12Device10 here");
+            let _ = host.log_messages();
+            let made = |byte: u8| {
+                let bytes = vec![byte; ALIGN as usize];
+                let object = Object::new(bytes.as_ptr() as usize, bytes.len(), 0, 0, Heap::Coherent, false, false);
+                let shadow = Arc::new(Shadow::uploaded_copy(object, false).expect("a buffer object's copy"));
+                assert!(shadow.direct_lease().is_some(), "a slice");
+                owned_upload(&shadow, Upload::First);
+                (bytes, shadow)
+            };
+            let (_first_bytes, first) = made(0x35);
+            let (_second_bytes, second) = made(0xa7);
+            assert_eq!(first.buffer, second.buffer, "one slab");
+            let step = second.base;
+            assert!(tests::card_reads(host, &first.buffer, 0, ALIGN).iter().all(|&b| b == 0x35));
+            assert_eq!(host.log_messages(), None, "the sends and the read");
+            let list = host.new_list().expect("a host list");
+            // SAFETY: an open list; two disjoint ranges of one live buffer.
+            unsafe { list.list.CopyBufferRegion(&first.buffer, first.base, &second.buffer, step, ALIGN) };
+            list.close();
+            host.execute(&[&list]);
+            assert!(tests::card_reads(host, &first.buffer, 0, ALIGN).iter().all(|&b| b == 0xa7), "copied within");
+            assert_eq!(host.log_messages(), None, "the copy within one buffer");
+            // SAFETY: the device made above.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            drop((first, second));
+            tests::one_submission(host);
+            // The control, last: the layer is on and reports a shader view
+            // of neither a resource nor a description.
+            let heap = crate::descriptor::host::HostHeap::new(false, 8).expect("a host view heap");
+            // SAFETY: a valid slot of a live heap.
+            unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
+            assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+        });
+    }
 }

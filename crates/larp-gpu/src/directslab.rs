@@ -799,6 +799,11 @@ pub(crate) mod tests {
     /// with slices on whatever the card's memory): the pools and the host
     /// are the process's.
     pub(crate) fn isolated_gpu_test(test: impl FnOnce(&crate::host::Host)) {
+        isolated_gpu_test_with(&[], test);
+    }
+
+    /// [`isolated_gpu_test`], with `env` set too in the test's process.
+    pub(crate) fn isolated_gpu_test_with(env: &[(&str, &str)], test: impl FnOnce(&crate::host::Host)) {
         const CHILD: &str = "LARP_TEST_DIRECTSLAB_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let name = std::thread::current().name().expect("a test thread's name").to_owned();
@@ -806,6 +811,7 @@ pub(crate) mod tests {
                 .args(["--ignored", "--exact", "--nocapture", &name])
                 .env(CHILD, "1")
                 .env("LARP_FED_DIRECT", "1")
+                .envs(env.iter().copied())
                 .output()
                 .expect("the test in a process of its own");
             let text = String::from_utf8_lossy(&out.stdout);
