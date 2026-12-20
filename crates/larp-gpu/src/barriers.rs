@@ -1004,6 +1004,13 @@ impl Read {
                 self.take(Global { sync: r.sync, access: r.access });
             }
             if let Some(into_twin) = copy {
+                // Out of unordered access: the depth plane's twin is made
+                // now if a view of that plane is registered, so the pass
+                // that gives the plane its writes is recorded with this
+                // barrier (`HostList::twin_out`; vodka v0.8.0 82200c576).
+                if !into_twin {
+                    twin.plane_at_exit(r.resource);
+                }
                 self.twins.push((into_twin, at, twin, r.sub));
             }
         }

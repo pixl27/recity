@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 90] = [
+const RUNTIME_ONLY: [&str; 91] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -210,6 +210,8 @@ const RUNTIME_ONLY: [&str; 90] = [
     // Ray tracing's build temporaries pooled and its prebuilt structures' slab size
     // (`crate::rt` `transient_pool_on`).
     "LARP_RT_TRANSIENT_POOL",
+    // When a depth plane's twin is made (`crate::resource::lazy_planes`).
+    "LARP_LAZY_DEPTH_TWINS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -985,6 +987,7 @@ mod tests {
             "LARP_GEOMETRY_CHUNK_MB",
             "LARP_BUFFER_SEQ_ISOLATE",
             "LARP_RT_TRANSIENT_POOL",
+            "LARP_LAZY_DEPTH_TWINS",
         ] {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }

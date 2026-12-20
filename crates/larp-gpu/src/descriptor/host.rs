@@ -3618,6 +3618,42 @@ fn stores(format: u32, unordered: bool) -> bool {
     false
 }
 
+/// Whether the title's unordered access view of a depth texture with a
+/// stencil plane is of that plane: it names plane 1 or a stencil view
+/// format (22, 47; the console's 120 is 47 here, [`uav_desc`]). Any
+/// other, a description of none included, is of the depth plane, whose
+/// writes go to that plane's own twin ([`twin_uav`],
+/// [`has_registered_depth_plane_uav`]).
+fn stencil_uav(desc: &D3D12_UNORDERED_ACCESS_VIEW_DESC) -> bool {
+    // SAFETY: the dimension names the member read.
+    let plane = match desc.ViewDimension {
+        D3D12_UAV_DIMENSION_TEXTURE2D => unsafe { desc.Anonymous.Texture2D.PlaneSlice },
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => unsafe { desc.Anonymous.Texture2DArray.PlaneSlice },
+        _ => 0,
+    };
+    plane == 1 || matches!(desc.Format.0, 22 | 47)
+}
+
+/// Whether the title has an unordered access view of the depth plane of
+/// texture `resource` (its object) registered (`super::Views`, from the
+/// view's first write until the texture's release): its depth plane's twin
+/// may be written by a shader through a slot not made yet
+/// (`crate::resource::Twin::plane_at_exit`). Entries of views whose
+/// counter is `resource`, and freed entries, do not count. (vodka v0.8.0
+/// 82200c576.)
+pub(crate) fn has_registered_depth_plane_uav(resource: usize) -> bool {
+    let views = super::VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    views.by_resource.get(&resource).is_some_and(|entries| {
+        entries.iter().any(|&i| {
+            let Some((view, _)) = views.list.get(i as usize) else { return false };
+            let View::Unordered(r, _, desc) = view else { return false };
+            *r == resource
+                && views.index.get(view) == Some(&i)
+                && !desc.as_ref().is_some_and(|words| stencil_uav(&uav_desc(words)))
+        })
+    })
+}
+
 /// The title's unordered access view of a depth texture, as a view of the
 /// texture's colour twin `twin` ([`crate::resource::Twin`]): the same mip
 /// and slices, in the colour format of the twin's family for a depth or
@@ -3649,27 +3685,16 @@ fn twin_uav(
         }
         all
     });
-    // A stencil plane's twin (R8 typeless, 60): the title's view is of the
-    // stencil plane if it names plane 1 or a stencil view format (22, 47).
+    // A stencil plane's twin (R8 typeless, 60) stands for views of the
+    // stencil plane only ([`stencil_uav`]), of its one plane.
     if d.Format.0 == 60 {
-        let mut plane = 0;
-        match desc.ViewDimension {
-            D3D12_UAV_DIMENSION_TEXTURE2D => {
-                // SAFETY: the member the dimension names.
-                let mut view = unsafe { desc.Anonymous.Texture2D };
-                plane = std::mem::take(&mut view.PlaneSlice);
-                desc.Anonymous.Texture2D = view;
-            }
-            D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
-                // SAFETY: the member the dimension names.
-                let mut view = unsafe { desc.Anonymous.Texture2DArray };
-                plane = std::mem::take(&mut view.PlaneSlice);
-                desc.Anonymous.Texture2DArray = view;
-            }
-            _ => {}
-        }
-        if plane != 1 && !matches!(desc.Format.0, 22 | 47) {
+        if !stencil_uav(&desc) {
             return None;
+        }
+        match desc.ViewDimension {
+            D3D12_UAV_DIMENSION_TEXTURE2D => desc.Anonymous.Texture2D.PlaneSlice = 0,
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY => desc.Anonymous.Texture2DArray.PlaneSlice = 0,
+            _ => {}
         }
         desc.Format.0 = 62;
         return Some(desc);
@@ -6505,5 +6530,76 @@ mod tests {
             assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
             assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
         }
+    }
+
+    /// A title's view description in its ten words: format, dimension,
+    /// then the dimension's member (D3D12_TEX2D_UAV: mip, plane;
+    /// D3D12_TEX2D_ARRAY_UAV: mip, first slice, slices, plane).
+    fn uav_words(format: u32, dimension: u32, member: [u32; 4]) -> [u32; 10] {
+        let mut words = [0; 10];
+        words[0] = format;
+        words[1] = dimension;
+        words[2..6].copy_from_slice(&member);
+        words
+    }
+
+    #[test]
+    fn a_stencil_view_names_plane_one_or_a_stencil_format() {
+        const TEXTURE2D: u32 = 4;
+        const TEXTURE2DARRAY: u32 = 5;
+        let stencil = |words: [u32; 10]| stencil_uav(&uav_desc(&words));
+        // Plane 1 of a 2D view and of a 2D array view.
+        assert!(stencil(uav_words(0, TEXTURE2D, [0, 1, 0, 0])));
+        assert!(stencil(uav_words(0, TEXTURE2DARRAY, [0, 0, 1, 1])));
+        // The stencil formats X32_TYPELESS_G8X24_UINT (22) and X24_TYPELESS_G8_UINT
+        // (47), and the console's X16_TYPELESS_G8_UINT (120), which is 47 here.
+        for format in [22, 47, 120] {
+            assert!(stencil(uav_words(format, TEXTURE2D, [0, 0, 0, 0])), "{format}");
+        }
+        // The depth plane: plane 0 in its formats (21, 46, the console's 119)
+        // or none, and a mip of 1 or a single slice is no plane 1.
+        for format in [0, 21, 46, 119, 39, 61] {
+            assert!(!stencil(uav_words(format, TEXTURE2D, [1, 0, 0, 0])), "{format}");
+        }
+        assert!(!stencil(uav_words(46, TEXTURE2DARRAY, [0, 0, 1, 0])));
+        assert!(!stencil(uav_words(46, TEXTURE2DARRAY, [1, 1, 1, 0])));
+    }
+
+    #[test]
+    fn only_a_live_view_of_the_depth_plane_is_registered() {
+        const TEXTURE2D: u32 = 4;
+        const TEXTURE2DARRAY: u32 = 5;
+        // Objects no other test names (never dereferenced here).
+        let depth: usize = 0x7d3e_0000_0000_1000;
+        let other: usize = depth + 0x100;
+        let register = |view: View| {
+            let _ = super::super::VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view);
+        };
+        assert!(!has_registered_depth_plane_uav(depth));
+        // A shader view, and unordered views of the stencil plane: none.
+        register(View::Shader(depth, None));
+        register(View::Unordered(depth, 0, Some(uav_words(0, TEXTURE2D, [0, 1, 0, 0]))));
+        register(View::Unordered(depth, 0, Some(uav_words(47, TEXTURE2DARRAY, [0, 0, 1, 0]))));
+        assert!(!has_registered_depth_plane_uav(depth));
+        // A view of another texture whose counter `depth` is: not of `depth`.
+        register(View::Unordered(other, depth, None));
+        assert!(!has_registered_depth_plane_uav(depth));
+        assert!(has_registered_depth_plane_uav(other));
+        // A single slice of the depth plane (slices 1, plane 0).
+        register(View::Unordered(depth, 0, Some(uav_words(46, TEXTURE2DARRAY, [0, 0, 1, 0]))));
+        assert!(has_registered_depth_plane_uav(depth));
+        // The texture's release ends its views, and those naming it as their
+        // counter (`crate::descriptor::forget`): the other's one view too.
+        crate::descriptor::forget(depth);
+        assert!(!has_registered_depth_plane_uav(depth));
+        assert!(!has_registered_depth_plane_uav(other));
+        // A view of the other with no counter outlives a release of `depth`.
+        register(View::Unordered(other, 0, None));
+        register(View::Unordered(depth, 0, None));
+        crate::descriptor::forget(depth);
+        assert!(!has_registered_depth_plane_uav(depth));
+        assert!(has_registered_depth_plane_uav(other));
+        crate::descriptor::forget(other);
+        assert!(!has_registered_depth_plane_uav(other));
     }
 }
