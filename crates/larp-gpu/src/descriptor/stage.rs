@@ -130,6 +130,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
+use super::host::KeptResource;
 use super::{KIND_SHIFT, MIP, PLACED, Record, View, view_at};
 use crate::object::This;
 
@@ -272,7 +273,7 @@ pub(crate) struct Staged {
     slot: u32,
     /// The slot's index in its heap.
     index: u32,
-    resource: Option<ID3D12Resource>,
+    resource: Option<KeptResource>,
     /// Diagnostics: what its making noted (`crate::nullviews::last`), for
     /// the stages that read it.
     #[cfg(feature = "diagnostics")]
@@ -319,7 +320,7 @@ unsafe impl Sync for FrameSet {}
 #[derive(Default)]
 struct SetInner {
     slots: Vec<u32>,
-    resources: Vec<ID3D12Resource>,
+    resources: Vec<KeptResource>,
     /// Its views' memory and slots, `(start, end, slot)`, side by side for
     /// [`changed`] to scan without going through each `Arc<Framed>`.
     ranges: Vec<(u64, u64, u32)>,
@@ -459,8 +460,7 @@ impl FrameSet {
     /// the set. The slot is the set's from here on ([`Heap::owner`]), and
     /// the view is found there ([`Heap::framed`], stored first: a bind
     /// that finds the owner finds the view).
-    fn add(&self, heap: &Heap, framed: Framed, resource: Option<ID3D12Resource>) -> (Arc<Framed>, u32) {
-        use windows::core::Interface;
+    fn add(&self, heap: &Heap, framed: Framed, resource: Option<KeptResource>) -> (Arc<Framed>, u32) {
         let slot = framed.slot;
         // Before it is among the set's views: a change that does not find
         // it there, or that found its memory outside all the sets' views,
@@ -482,7 +482,7 @@ impl FrameSet {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.slots.push(slot);
         if let Some(resource) = resource
-            && !inner.resources.iter().any(|r| r.as_raw() == resource.as_raw())
+            && !inner.resources.contains(&resource)
         {
             inner.resources.push(resource);
         }
@@ -2035,14 +2035,18 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // past its buffer's end, found by its own range). A buffer view's
     // making finds that copy: it is not looked up again
     // (`host::make_resolved`).
-    let (resource, resolved) = match super::host::make_resolved(&view, at, if buffer { range } else { None }) {
+    let (made, lease) = crate::directslab::capture_view_lease(|| {
+        super::host::make_resolved(&view, at, if buffer { range } else { None })
+    });
+    let (resource, resolved) = match made {
         Some((resource, shift, resolved)) => {
             super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
                 crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
             }
-            (resource, resolved)
+            // With the slice of a shared buffer it is of (`crate::directslab`).
+            (resource.map(|resource| KeptResource::new(resource, lease)), resolved)
         }
         // The title's own null view: the host's null view of its kind,
         // staged like any other. (Of no resource: no range, so no copy.)
@@ -2082,7 +2086,7 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     // would find it now (after `stamp`, and after its host view made its
     // host copy): kept if it holds no host resource but the one the view's
     // own holds.
-    let shows = resource.as_ref().map(windows::core::Interface::as_raw);
+    let shows = resource.as_ref().map(|r| windows::core::Interface::as_raw(&**r));
     let texture = if buffer || null { None } else { super::host::texture_use(&view) };
     let texture = texture.filter(|t| {
         t.side.twin.is_none()
@@ -2269,7 +2273,9 @@ impl Mine {
             crate::nullviews::path(crate::nullviews::PATH_LIST);
         }
         // As for a kept view ([`make_kept`]), with the copy the view reads.
-        let Some((resource, shift, resolved)) = super::host::make_resolved(&view, cpu(heap, slot), Some(range)) else {
+        let (made, lease) =
+            crate::directslab::capture_view_lease(|| super::host::make_resolved(&view, cpu(heap, slot), Some(range)));
+        let Some((resource, shift, resolved)) = made else {
             self.slots.push(slot);
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
@@ -2295,6 +2301,7 @@ impl Mine {
             #[cfg(feature = "diagnostics")]
             why: crate::nullviews::last(),
         };
+        let resource = resource.map(|resource| KeptResource::new(resource, lease));
         let (framed, position) = self.set.add(heap, framed, resource);
         self.made += 1;
         // A change told while it was made that meets it: its slot is not
@@ -3034,7 +3041,7 @@ mod tests {
         let k = Arc::get_mut(&mut kept).unwrap();
         k.view = View::Shader(0, None);
         k.staged.index = heap.base;
-        k.staged.resource = Some(buffer.clone());
+        k.staged.resource = Some(KeptResource::new(buffer.clone(), None));
         retire(Ended::Kept(kept));
 
         let mut placed = [0; 14];
@@ -3043,7 +3050,7 @@ mod tests {
         set.add(heap, Framed {
             view: View::Placed(false, placed, [0; 16]), slot: 1, index: heap.base + 1,
             range: (0, 256), stamp: 0, resolved: None, is_texture: false, why: 0,
-        }, Some(buffer.clone()));
+        }, Some(KeptResource::new(buffer.clone(), None)));
         drop(set);
         assert!(heap.free.lock().unwrap().is_empty());
         let shown = || [0, 1].map(|slot| crate::shows::shown_object(cpu(heap, slot).ptr));

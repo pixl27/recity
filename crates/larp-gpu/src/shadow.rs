@@ -163,6 +163,14 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Where the copy's first byte is in `buffer`: 0, but for a slice of a
+    /// buffer shared with other copies (`direct_slab`). `gpu` is that
+    /// byte's card address.
+    base: u64,
+    /// Of a slice of a shared buffer in the card's memory the CPU maps
+    /// (`crate::directslab`): its bytes (the copy's, their slack, on 1,536)
+    /// and its lease, which every host descriptor made on it holds too.
+    direct_slab: Option<(u64, Arc<crate::directslab::DirectLease>)>,
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
@@ -2107,18 +2115,18 @@ impl Drop for Shadow {
         }
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_sub(self.copy_width(), Ordering::Relaxed);
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
             OWNED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-            OWNED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_sub(self.copy_width(), Ordering::Relaxed);
             if window {
                 OWNED_LIVE[2].fetch_sub(1, Ordering::Relaxed);
             }
             if self.taken {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
-                TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+                TAKEN_LIVE[1].fetch_sub(self.copy_width(), Ordering::Relaxed);
             }
         } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
@@ -2402,7 +2410,19 @@ fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
+        // A descriptor made with this address holds the slice it is in
+        // (`crate::directslab::capture_view_lease`).
+        if let Some((_, lease)) = &self.direct_slab {
+            crate::directslab::note_view_lease(lease);
+        }
         self.gpu + (address - self.start)
+    }
+
+    /// The lease of the slice of a shared buffer the copy is
+    /// (`crate::directslab`), for what holds the copy's buffer beyond the
+    /// copy: none for a buffer of its own.
+    pub(crate) fn direct_lease(&self) -> Option<&Arc<crate::directslab::DirectLease>> {
+        self.direct_slab.as_ref().map(|(_, lease)| lease)
     }
 
     /// The title memory the copy is of: its start and length.
@@ -2410,9 +2430,10 @@ impl Shadow {
         (self.start, self.len)
     }
 
-    /// The offset of a title address in the copy, if it lies in it.
+    /// The offset in the host buffer of a title address, if it lies in the
+    /// copy.
     pub(crate) fn offset_in(&self, address: u64) -> Option<u64> {
-        address.checked_sub(self.start).filter(|&at| at < self.len)
+        address.checked_sub(self.start).filter(|&at| at < self.len).map(|at| self.base + at)
     }
 
     /// Bytes from a title address to the buffer's end.
@@ -2420,13 +2441,22 @@ impl Shadow {
         (self.start + self.len).saturating_sub(address)
     }
 
-    /// Bytes from a title address to the end of the host buffer: a copy in
-    /// the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
-    /// [`Shadow::uploaded_copy`]), so a view the host wants on 256 bytes
-    /// has room past the title's last byte.
+    /// Bytes from a title address to the end of the copy's host bytes: a
+    /// copy in the card's memory is made on 64 KiB ([`Shadow::owned_copy`],
+    /// [`Shadow::uploaded_copy`]), or is a slice with [`VIEW_SLACK`] bytes
+    /// more (never into the next slice), so a view the host wants on 256
+    /// bytes has room past the title's last byte.
+    ///
+    /// [`VIEW_SLACK`]: crate::descriptor::host::VIEW_SLACK
     pub(crate) fn room(&self, address: u64) -> u64 {
-        let width = if self.owned { self.len.next_multiple_of(1 << 16) } else { self.len };
+        let width = if self.owned { self.copy_width() } else { self.len };
         (self.start + width).saturating_sub(address)
+    }
+
+    /// The bytes a copy in the card's memory takes from its first: its
+    /// slice's, or its length on 64 KiB.
+    fn copy_width(&self) -> u64 {
+        self.direct_slab.as_ref().map_or_else(|| self.len.next_multiple_of(1 << 16), |slice| slice.0)
     }
 
     /// Whether the memory behind the copy turned out not to be write-watched:
@@ -2485,9 +2515,13 @@ impl Shadow {
         self.window
     }
 
-    /// Offset of a title address from the buffer's start.
+    /// Offset of a title address from the host buffer's first byte.
     pub(crate) fn offset(&self, address: u64) -> u64 {
-        address - self.start
+        // As `gpu`: what a descriptor is made with.
+        if let Some((_, lease)) = &self.direct_slab {
+            crate::directslab::note_view_lease(lease);
+        }
+        self.base + (address - self.start)
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
@@ -2585,12 +2619,15 @@ impl Shadow {
 
     /// The host buffer's bytes and its creation flags: what every buffer
     /// view made on it is bounded and typed by. Asked of the host once, a
-    /// call into it otherwise at every view.
+    /// call into it otherwise at every view. Of a slice of a shared buffer,
+    /// the end of the slice (views are bounded from the buffer's first
+    /// byte), never another copy's bytes.
     pub(crate) fn host_shape(&self) -> (u64, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS) {
         *self.host_shape.get_or_init(|| {
             // SAFETY: a live buffer.
             let d = unsafe { self.buffer.GetDesc() };
-            (d.Width, d.Flags)
+            let end = self.direct_slab.as_ref().map_or(d.Width, |slice| self.base + slice.0);
+            (end, d.Flags)
         })
     }
 
@@ -2637,8 +2674,22 @@ impl Shadow {
             standing: None,
             held: Default::default(),
             slab: None,
+            base: 0,
+            direct_slab: None,
             place: crate::cardmem::placeline::Mark::new(),
         }
+    }
+
+    /// The copy of `[start, start + len)` in a slice of a shared buffer
+    /// (`crate::directslab`), as [`Shadow::owned_copy`] and
+    /// [`Shadow::uploaded_copy`] make one: no CPU mapping of its own (its
+    /// bytes go up by the copies' sends, at its slice's offset), the slice's
+    /// lease held for the copy's life.
+    fn direct_copy(start: u64, len: u64, slice: crate::directslab::DirectAlloc) -> Shadow {
+        let mut shadow = Shadow::new(slice.buffer, std::ptr::null_mut(), slice.gpu, start, len);
+        shadow.base = slice.base_offset;
+        shadow.direct_slab = Some((slice.alloc_len, slice.lease));
+        shadow
     }
 
     /// The host copy object of a buffer of pieces (`crate::pieces`):
@@ -2685,6 +2736,38 @@ impl Shadow {
             }
             buffer
         });
+        // A small taken buffer outside the alias pools, not a readback
+        // object's: a slice of a buffer shared with other such copies
+        // (`crate::directslab`), zeroed.
+        if pooled.is_none()
+            && !window
+            && len <= crate::directslab::MAX_PAYLOAD
+            && !crate::directslab::off()
+            && crate::regions::in_taken(start as usize, len as usize)
+            && crate::regions::pool_range_of(start as usize).is_none()
+            && let Some(slice) = crate::directslab::alloc(
+                crate::directslab::PoolKind::Taken,
+                len,
+                || crate::copyback::readbacks::of(start as usize, len as usize).is_some(),
+            )
+        {
+            let mut shadow = Shadow::direct_copy(start, len, slice);
+            *shadow.watched.get_mut() = NOT_WATCHED;
+            shadow.owned = true;
+            shadow.taken = true;
+            let width = shadow.copy_width();
+            OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            OWNED_LIVE[1].fetch_add(width, Ordering::Relaxed);
+            TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            TAKEN_LIVE[1].fetch_add(width, Ordering::Relaxed);
+            tracing::trace!(
+                start = format_args!("{start:#x}"),
+                len,
+                at = shadow.base,
+                "host copy: of a taken buffer, a slice of a direct slab"
+            );
+            return Some(shadow);
+        }
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -2885,6 +2968,26 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
+        // A small one outside the alias pools, not a readback object's: a
+        // slice of a buffer shared with other such copies
+        // (`crate::directslab`), zeroed, so it serves a `zeroed` one too.
+        if len <= crate::directslab::MAX_PAYLOAD
+            && !crate::directslab::off()
+            && crate::regions::pool_range_of(start as usize).is_none()
+            && let Some(slice) = crate::directslab::alloc(
+                crate::directslab::PoolKind::Uploaded,
+                len,
+                || crate::copyback::readbacks::of(start as usize, len as usize).is_some(),
+            )
+        {
+            let mut shadow = Shadow::direct_copy(start, len, slice);
+            *shadow.watched.get_mut() = NOT_WATCHED;
+            shadow.owned = true;
+            shadow.uploaded = Some(object);
+            UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
+            UPLOADED_LIVE[1].fetch_add(shadow.copy_width(), Ordering::Relaxed);
+            return Some(shadow);
+        }
         let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
         // Where small copies are packed, a small one is: its place is new
         // and zeroed, so it serves a `zeroed` one as well.
@@ -4642,13 +4745,17 @@ pub(crate) enum Upload {
 
 /// An upload of title memory to a copy in the card's memory, waiting for
 /// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// from `offset` in `upload` to the start of `copy` (`at` in its buffer)
+/// ahead of the submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Where the copy's first byte is in its buffer: 0, but for a slice of a
+    /// shared buffer (`crate::directslab`), whose neighbours are other
+    /// copies.
+    pub(crate) at: u64,
     /// Bytes of `copy` past `len` the caller fills with zeros in the same
     /// submission (`Host::zeros`): the tail of a copy that was not made
     /// zeroed, with its first upload. 0 otherwise.
@@ -4677,6 +4784,8 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
 });
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
+    // The direct slabs' line, at most every 10 s.
+    crate::directslab::tick();
     let released = match OWNED_SENDS.try_lock() {
         Ok(mut sends) => sends.staging.trim(finished, now),
         Err(_) => return,
@@ -4898,7 +5007,7 @@ fn owned_upload_held(
     // copy's first use.
     let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
     let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, at: shadow.base, tail, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -8132,5 +8241,224 @@ mod scratch_tests {
         let list = Scratch::take(&MARKS_SCRATCH);
         assert!(list.is_empty());
         assert_eq!(list.capacity(), 0);
+    }
+}
+
+#[cfg(test)]
+mod direct_slab_tests {
+    use std::sync::Arc;
+
+    use super::{Shadow, Upload, owned_upload};
+    use crate::descriptor::host::KeptResource;
+    use crate::directslab::{ALIGN, capture_view_lease, tests};
+
+    /// On the card: two buffer objects' copies made as slices of one shared
+    /// buffer (`crate::directslab`) each get their bytes at their own slice
+    /// (a send to offset 0 would write the first copy's bytes with the
+    /// second's and leave the second's slice zero), their offsets, room and
+    /// bounds are their slice's, and what makes a view of one notes its
+    /// slice's lease.
+    #[test]
+    #[ignore = "requires a D3D12 adapter with GPU_UPLOAD heaps; runs itself in a process of its own"]
+    fn buffer_objects_copies_in_one_slab_go_up_to_their_own_slices() {
+        use crate::bufobj::{Heap, Object};
+        tests::isolated_gpu_test(|host| {
+            assert!(host.direct_slabs_possible(), "no GPU_UPLOAD heap or no ID3D12Device10 here");
+            // 1,536 bytes: a slice of (1,536 + 4,096) on 1,536 = 6,144.
+            let step: u64 = 6144;
+            let made = |byte: u8| {
+                let bytes = vec![byte; ALIGN as usize];
+                let object = Object::new(bytes.as_ptr() as usize, bytes.len(), 0, 0, Heap::Coherent, false, false);
+                let shadow = Arc::new(Shadow::uploaded_copy(object, false).expect("a buffer object's copy"));
+                assert!(shadow.direct_lease().is_some(), "a slice");
+                assert!(!shadow.unzeroed, "a slice has no tail to send");
+                owned_upload(&shadow, Upload::First);
+                (bytes, shadow)
+            };
+            let (_first_bytes, first) = made(0x35);
+            let (_second_bytes, second) = made(0xa7);
+            assert_eq!(first.buffer, second.buffer, "one slab");
+            assert_eq!((first.base, second.base), (0, step));
+            assert_eq!(first.offset(first.start), 0);
+            assert_eq!(second.offset_in(second.start + 1), Some(step + 1));
+            assert_eq!(second.offset_in(second.start + ALIGN), None);
+            assert_eq!(second.room(second.start + 1), step - 1, "to its slice's end");
+            assert_eq!(second.host_shape().0, 2 * step, "views bounded at its slice's end");
+            let (gpu, by_gpu) = capture_view_lease(|| second.gpu(second.start));
+            let (offset, by_offset) = capture_view_lease(|| second.offset(second.start));
+            // SAFETY: a live buffer.
+            assert_eq!(gpu - unsafe { second.buffer.GetGPUVirtualAddress() }, step);
+            assert_eq!(offset, step);
+            let lease = second.direct_lease().unwrap();
+            assert!(Arc::ptr_eq(&by_gpu.unwrap(), lease) && Arc::ptr_eq(&by_offset.unwrap(), lease));
+            // What a slot keeps tells the two slices of one buffer apart; a
+            // buffer of its own (no lease) is kept as before.
+            let kept = KeptResource::new(second.buffer.clone(), Some(lease.clone()));
+            assert!(kept.matches(&second.buffer, Some(lease)));
+            assert!(!kept.matches(&first.buffer, first.direct_lease()), "another slice of the same buffer");
+            assert!(!kept.matches(&second.buffer, None));
+            assert!(kept == KeptResource::new(second.buffer.clone(), Some(lease.clone())));
+            assert!(KeptResource::new(first.buffer.clone(), None).matches(&first.buffer, None));
+            drop(kept);
+            assert_eq!(Arc::strong_count(lease), 1, "only the copy holds it");
+            // The submission of the read runs the two sends ahead of it.
+            let read = tests::card_reads(host, &first.buffer, 0, 2 * step);
+            assert!(read[..ALIGN as usize].iter().all(|&b| b == 0x35), "the first copy's bytes at its slice");
+            assert!(read[ALIGN as usize..step as usize].iter().all(|&b| b == 0), "its slack zero");
+            assert!(read[step as usize..][..ALIGN as usize].iter().all(|&b| b == 0xa7), "the second's at its slice");
+            assert!(read[(step + ALIGN) as usize..].iter().all(|&b| b == 0), "its slack zero");
+            drop((first, second));
+            tests::one_submission(host);
+            // SAFETY: the device made above.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        });
+    }
+
+    /// The same under the D3D12 debug layer: the sends of two copies to
+    /// slices of one buffer on the copy queue, the card's reads of them,
+    /// and a copy from one slice to the other within that buffer (what a
+    /// title copy between two small copies records, `crate::list`) draw no
+    /// error from the layer, which is on (the control at the end).
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools) and GPU_UPLOAD heaps; runs itself in a process of its own"]
+    fn slices_of_one_buffer_pass_the_debug_layer() {
+        use crate::bufobj::{Heap, Object};
+        use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+        tests::isolated_gpu_test_with(&[("LARP_D3D12_DEBUG", "1")], |host| {
+            assert!(host.direct_slabs_possible(), "no GPU_UPLOAD heap or no ID3D12Device10 here");
+            let _ = host.log_messages();
+            let made = |byte: u8| {
+                let bytes = vec![byte; ALIGN as usize];
+                let object = Object::new(bytes.as_ptr() as usize, bytes.len(), 0, 0, Heap::Coherent, false, false);
+                let shadow = Arc::new(Shadow::uploaded_copy(object, false).expect("a buffer object's copy"));
+                assert!(shadow.direct_lease().is_some(), "a slice");
+                owned_upload(&shadow, Upload::First);
+                (bytes, shadow)
+            };
+            let (_first_bytes, first) = made(0x35);
+            let (_second_bytes, second) = made(0xa7);
+            assert_eq!(first.buffer, second.buffer, "one slab");
+            let step = second.base;
+            assert!(tests::card_reads(host, &first.buffer, 0, ALIGN).iter().all(|&b| b == 0x35));
+            assert_eq!(host.log_messages(), None, "the sends and the read");
+            let list = host.new_list().expect("a host list");
+            // SAFETY: an open list; two disjoint ranges of one live buffer.
+            unsafe { list.list.CopyBufferRegion(&first.buffer, first.base, &second.buffer, step, ALIGN) };
+            list.close();
+            host.execute(&[&list]);
+            assert!(tests::card_reads(host, &first.buffer, 0, ALIGN).iter().all(|&b| b == 0xa7), "copied within");
+            assert_eq!(host.log_messages(), None, "the copy within one buffer");
+            // SAFETY: the device made above.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+            drop((first, second));
+            tests::one_submission(host);
+            // The control, last: the layer is on and reports a shader view
+            // of neither a resource nor a description.
+            let heap = crate::descriptor::host::HostHeap::new(false, 8).expect("a host view heap");
+            // SAFETY: a valid slot of a live heap.
+            unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
+            assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+        });
+    }
+
+    /// On the card: a taken buffer's copy (`crate::wcheap`: title memory
+    /// that is the GPU's) made as a slice behind another slice of its slab.
+    /// Its first upload lands at its own slice; its offsets and bounds are
+    /// the slice's; it counts as an owned and a taken copy of its slice's
+    /// width; the counts come back when such a copy goes.
+    #[test]
+    #[ignore = "requires a D3D12 adapter with GPU_UPLOAD heaps; runs itself in a process of its own"]
+    fn a_taken_buffers_copy_goes_up_to_its_own_slice() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use super::{OWNED_LIVE, TAKEN_LIVE};
+        use crate::directslab::{PoolKind, alloc};
+        tests::isolated_gpu_test(|host| {
+            assert!(host.direct_slabs_possible(), "no GPU_UPLOAD heap or no ID3D12Device10 here");
+            // Both slices are (1,536 + 4,096) and (1,000 + 4,096) rounded
+            // up to 1,536: 4 x 1,536 = 6,144 each.
+            let step: u64 = 6144;
+            let anchor = alloc(PoolKind::Taken, ALIGN, || false).expect("a first slice");
+            assert_eq!(anchor.base_offset, 0);
+            let title = vec![0x5au8; 1000];
+            let start = title.as_ptr() as u64;
+            assert!(crate::regions::take(start as usize, title.len()), "the range taken");
+            let counts = || {
+                [OWNED_LIVE[0].load(Relaxed), OWNED_LIVE[1].load(Relaxed), TAKEN_LIVE[0].load(Relaxed), TAKEN_LIVE[1].load(Relaxed)]
+            };
+            let before = counts();
+            let copy = Arc::new(Shadow::owned_copy(start, 1000, false).expect("a taken buffer's copy"));
+            assert!(copy.direct_lease().is_some(), "a slice");
+            assert!(copy.owned && copy.taken && copy.uploaded.is_none());
+            assert_eq!(copy.buffer, anchor.buffer, "the anchor's slab");
+            assert_eq!(copy.base, step);
+            assert_eq!(copy.offset(start), step);
+            assert_eq!(copy.offset_in(start + 999), Some(step + 999));
+            assert_eq!(copy.offset_in(start + 1000), None);
+            assert_eq!(copy.room(start), step, "to its slice's end");
+            assert_eq!(copy.host_shape().0, 2 * step, "views bounded at its slice's end");
+            assert_eq!(counts(), [before[0] + 1, before[1] + step, before[2] + 1, before[3] + step]);
+            owned_upload(&copy, Upload::First);
+            // The submission of the read runs the send ahead of it.
+            let read = tests::card_reads(host, &copy.buffer, 0, 2 * step);
+            assert!(read[..step as usize].iter().all(|&b| b == 0), "the anchor's slice untouched");
+            assert!(read[step as usize..][..1000].iter().all(|&b| b == 0x5a), "the copy's bytes at its slice");
+            assert!(read[step as usize + 1000..].iter().all(|&b| b == 0), "its slack zero");
+            // The send's list holds the copy until that list is used again
+            // (`crate::host`'s small lists, as on v081): the counts are
+            // checked on a copy no send holds.
+            drop(copy);
+            let other = vec![0x5au8; 1000];
+            let other_start = other.as_ptr() as u64;
+            assert!(crate::regions::take(other_start as usize, other.len()), "the range taken");
+            let now = counts();
+            let second = Shadow::owned_copy(other_start, 1000, false).expect("another taken buffer's copy");
+            assert!(second.direct_lease().is_some(), "a slice");
+            assert_eq!(counts(), [now[0] + 1, now[1] + step, now[2] + 1, now[3] + step]);
+            drop(second);
+            assert_eq!(counts(), now, "counted back at the same width");
+            assert!(crate::regions::untake(other_start as usize));
+            assert!(crate::regions::untake(start as usize));
+            tests::one_submission(host);
+            drop(anchor);
+            // SAFETY: the device made above.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        });
+    }
+
+    /// With `LARP_FED_DIRECT=0`: no slice is handed out, and a buffer
+    /// object's and a taken buffer's copies are buffers of their own, at
+    /// base 0, with no lease noted when a view is made of them: v081's
+    /// copies.
+    #[test]
+    #[ignore = "requires a D3D12 adapter; runs itself in a process of its own"]
+    fn switched_off_the_copies_are_buffers_of_their_own() {
+        use crate::bufobj::{Heap, Object};
+        use crate::directslab::{PoolKind, alloc, off};
+        tests::isolated_gpu_test_with(&[("LARP_FED_DIRECT", "0")], |host| {
+            assert!(alloc(PoolKind::Uploaded, ALIGN, || false).is_none(), "no slice");
+            assert!(off(), "decided off");
+            let bytes = vec![0x35u8; ALIGN as usize];
+            let object = Object::new(bytes.as_ptr() as usize, bytes.len(), 0, 0, Heap::Coherent, false, false);
+            let uploaded = Shadow::uploaded_copy(object, false).expect("a buffer object's copy");
+            let title = vec![0x5au8; 1000];
+            let start = title.as_ptr() as u64;
+            assert!(crate::regions::take(start as usize, title.len()), "the range taken");
+            let taken = Shadow::owned_copy(start, 1000, false).expect("a taken buffer's copy");
+            assert!(taken.taken);
+            for copy in [&uploaded, &taken] {
+                assert_eq!(copy.base, 0);
+                assert!(copy.direct_lease().is_none());
+                assert_eq!(copy.offset(copy.start), 0);
+                let (_, lease) = capture_view_lease(|| copy.gpu(copy.start));
+                assert!(lease.is_none());
+            }
+            assert_ne!(uploaded.buffer, taken.buffer, "each its own");
+            drop((uploaded, taken));
+            assert!(crate::regions::untake(start as usize));
+            tests::one_submission(host);
+            // SAFETY: the device made above.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        });
     }
 }

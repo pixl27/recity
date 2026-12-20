@@ -734,7 +734,9 @@ pub(crate) fn ready(
                 Some(c) => {
                     let (_, len) = c.span();
                     let at = c.section.map_or(0, |s| s.0);
-                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len);
+                    // (Never a slice of a shared buffer: a numbered copy
+                    // holds a whole page, `crate::directslab::MAX_SLICE`.)
+                    heap.raw_uav_at(run.base + 1 + n as u32, &c.shadow.buffer, at, len, c.shadow.direct_lease());
                 }
                 None => heap.null_raw_uav_at(run.base + 1 + n as u32),
             }
