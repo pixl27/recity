@@ -334,6 +334,24 @@ unsafe fn walk_freed(t: &HeapEvents, image: usize, batch: usize, each: impl FnMu
     unsafe { walk_pages(t, image, batch, tp.entry_freed_at, tp.page_next_at, each) };
 }
 
+/// A walk of a batch's pages was cut short ([`WALK_GUARD`], or more pages
+/// than the pool has): pages released with that batch may have been
+/// missed, and their marks would be a lifetime before theirs at the next
+/// holder's kick (which would then leave bytes below them unsent). Every
+/// mark is forgotten instead: each page goes up whole at its next kick or
+/// release, and no kept page is sent by a cursor of before (vodka
+/// v0.9.0-rc.3 a16575244).
+fn walk_stopped(pool: Option<&Pool>) {
+    seen(WALK_STOPPED, 1);
+    forget_marks(pool);
+}
+
+fn forget_marks(pool: Option<&Pool>) {
+    for mark in pool.map_or(&[][..], |p| &p.marks[..]) {
+        mark.store(0, Ordering::Release);
+    }
+}
+
 /// Each page on one chain of a batch's entries: the chain whose head is at
 /// `head_at` of an entry and whose link is at `next_at` of a page record.
 ///
@@ -365,14 +383,14 @@ unsafe fn walk_pages(
         while entry != 0 {
             entries += 1;
             if entries > WALK_GUARD {
-                seen(WALK_STOPPED, 1);
+                walk_stopped(pool);
                 return;
             }
             let mut record: usize = load(entry + head_at);
             while record != 0 {
                 pages += 1;
                 if pages > most {
-                    seen(WALK_STOPPED, 1);
+                    walk_stopped(pool);
                     return;
                 }
                 each(pool, load(record + tp.page_memory_at), page);
@@ -1588,4 +1606,23 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { view_guard::install(blake3_hex, base) };
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::{AtomicUsize, Ordering, Pool, forget_marks};
+
+    /// vodka v0.9.0-rc.3 a16575244: a walk cut short forgets every page's
+    /// mark, so no page is sent by a cursor of a lifetime before.
+    #[test]
+    fn a_walk_cut_short_forgets_every_mark() {
+        let (base, page) = (0x1_0000, 0x1000);
+        let pool = Pool { base, page, marks: (0..4).map(|i| AtomicUsize::new(base + i * page + 0x80)).collect() };
+        assert_eq!(pool.mark(base + 2 * page).map(|m| m.load(Ordering::Relaxed)), Some(base + 2 * page + 0x80));
+        assert!(pool.mark(base + page + 8).is_none(), "not a page's start");
+        assert!(pool.mark(base + 4 * page).is_none(), "past the pool");
+        forget_marks(Some(&pool));
+        assert!(pool.marks.iter().all(|m| m.load(Ordering::Relaxed) == 0));
+        forget_marks(None);
+    }
 }
