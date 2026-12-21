@@ -16679,12 +16679,39 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// The native swap chain's back buffers when `LARP_SWAPCHAIN_BUFFERS` is
+/// not set.
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// `LARP_SWAPCHAIN_BUFFERS` (2 to 4, clamped; unset or not a number:
+/// [`BUFFERS`]): the native swap chain's back buffers (vodka v0.9.0-rc.3
+/// f189c6638, after lmb v0.8.0). vodka makes three by default; here two
+/// stay the default, on purpose: our frame generation's pacer and its
+/// latency work were measured with two, and a third buffer is a present
+/// pacing change the coordinator benches first.
+fn parse_swapchain_buffers(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(BUFFERS, |n| n.clamp(2, 4))
+}
+
+/// [`parse_swapchain_buffers`] of the variable, read and said once.
+fn native_buffers() -> u32 {
+    static NATIVE: OnceLock<u32> = OnceLock::new();
+    *NATIVE.get_or_init(|| {
+        let asked = std::env::var("LARP_SWAPCHAIN_BUFFERS").ok();
+        let buffers = parse_swapchain_buffers(asked.as_deref());
+        tracing::info!(
+            buffers,
+            asked = asked.as_deref().unwrap_or("unset"),
+            "swap chain: native back buffers (LARP_SWAPCHAIN_BUFFERS; 2 unless asked)"
+        );
+        buffers
+    })
+}
+
+/// The swap chain's back buffers: [`native_buffers`], or Streamline's count
+/// where its frame generation owns the swap chain (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() { crate::slfg::buffers() } else { native_buffers() }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -16865,10 +16892,32 @@ fn parse_present_max_inflight(value: &str) -> usize {
 }
 
 fn present_max_inflight() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var_os("LARP_PRESENT_MAX_INFLIGHT").map_or(0, |value| parse_present_max_inflight(&value.to_string_lossy()))
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    let explicit = *LIMIT.get_or_init(|| {
+        std::env::var_os("LARP_PRESENT_MAX_INFLIGHT").map(|value| parse_present_max_inflight(&value.to_string_lossy()))
+    });
+    paced_in_flight(explicit, buffers(), || {
+        crate::slfg::ready()
+            || crate::dlssfg::running().is_some()
+            || crate::dlssfg::asked_on()
+            || crate::reflex::presenting() != 0
     })
+}
+
+/// The most present copies ahead: `LARP_PRESENT_MAX_INFLIGHT` where it is
+/// set (0: no limit); else, with more back buffers than two
+/// (`LARP_SWAPCHAIN_BUFFERS`) and nothing else pacing the presents
+/// (`paced`: Streamline, larp's frame generation running or asked for, or
+/// Reflex), the buffers beyond two (vodka v0.9.0-rc.3 f189c6638), so a
+/// third buffer does not let one more frame queue up; else none. With the
+/// default two buffers: no limit, as before.
+fn paced_in_flight(explicit: Option<usize>, buffers: u32, paced: impl FnOnce() -> bool) -> usize {
+    match explicit {
+        Some(limit) => limit,
+        None if buffers <= 2 => 0,
+        None if paced() => 0,
+        None => (buffers - 2) as usize,
+    }
 }
 
 /// The flight to wait for before one more present copy goes ahead: the
@@ -16891,7 +16940,37 @@ fn oldest_excess_flight<T>(ahead: &[(T, u64)], finished: u64, limit: usize) -> O
 
 #[cfg(test)]
 mod present_inflight_tests {
-    use super::{oldest_excess_flight, parse_present_max_inflight};
+    use super::{oldest_excess_flight, paced_in_flight, parse_present_max_inflight, parse_swapchain_buffers};
+
+    #[test]
+    fn two_back_buffers_unless_two_to_four_are_asked() {
+        // Unset or not a number: today's two.
+        for raw in [None, Some(""), Some("three"), Some("-3"), Some("2.5")] {
+            assert_eq!(parse_swapchain_buffers(raw), 2, "{raw:?}");
+        }
+        // Within 2..=4 as asked; below and above clamped.
+        let asked = [("0", 2), ("1", 2), ("2", 2), (" 3 ", 3), ("4", 4), ("5", 4), ("16", 4)];
+        for (raw, buffers) in asked {
+            assert_eq!(parse_swapchain_buffers(Some(raw)), buffers, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_third_buffer_holds_one_copy_ahead_only_when_nothing_else_paces() {
+        let never = || -> bool { panic!("asked whether something paces") };
+        // Two buffers, no explicit limit: no limit, and nothing is asked.
+        assert_eq!(paced_in_flight(None, 2, never), 0);
+        // Three or four, nothing else pacing: one or two copies ahead.
+        assert_eq!(paced_in_flight(None, 3, || false), 1);
+        assert_eq!(paced_in_flight(None, 4, || false), 2);
+        // Frame generation, Streamline or Reflex pace them: no limit.
+        assert_eq!(paced_in_flight(None, 3, || true), 0);
+        // An explicit limit wins, 0 included, whatever paces.
+        for buffers in 2..=4 {
+            assert_eq!(paced_in_flight(Some(0), buffers, never), 0);
+            assert_eq!(paced_in_flight(Some(5), buffers, never), 5);
+        }
+    }
 
     #[test]
     fn the_limit_is_none_or_one_to_eight() {
