@@ -428,7 +428,9 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0)],
+        // 120: vodka v0.9.0-rc.3 e4c144524 (the frame clock keeps it over
+        // the title's 60 Hz display commits, `larp_gpu::frame::paced`).
+        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0)],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },

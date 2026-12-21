@@ -811,6 +811,15 @@ pub(crate) fn rr_available() -> bool {
 /// Ray Reconstruction's runtime: the file NGX loads for it.
 const RR_RUNTIME: &str = "nvngx_dlssd.dll";
 
+/// [`RR_RUNTIME`]'s file version as NGX's setup read it: none where the
+/// file was not found or its version not read.
+static RR_RUNTIME_VERSION: OnceLock<Option<[u16; 4]>> = OnceLock::new();
+
+/// [`RR_RUNTIME_VERSION`], for the choice of Ray Reconstruction's preset.
+pub(crate) fn rr_runtime_version() -> Option<[u16; 4]> {
+    RR_RUNTIME_VERSION.get().copied().flatten()
+}
+
 /// Where [`RR_RUNTIME`] is, as NGX looks for it (loaded already, the model
 /// folder `model`, beside `larp.exe`, the working folder), and its file's
 /// version: none where it is in none of them.
@@ -1259,6 +1268,8 @@ fn prepare_ngx() -> Result<String, String> {
     }
     let preset = preset(host.adapter_ids());
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
+    let runtime = rr_runtime(model.as_deref());
+    let _ = RR_RUNTIME_VERSION.set(runtime.as_ref().and_then(|(_, version)| *version));
     let _ = NGX.set(Ngx {
         capability: get_capability,
         allocate,
@@ -1269,7 +1280,7 @@ fn prepare_ngx() -> Result<String, String> {
         layout,
         preset,
         negate_jitter,
-        rr: rr_status(rr_available, rr_init_result, rr_runtime(model.as_deref())),
+        rr: rr_status(rr_available, rr_init_result, runtime),
     });
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",

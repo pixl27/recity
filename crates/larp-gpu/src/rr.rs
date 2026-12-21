@@ -186,30 +186,60 @@ const PRESET_E: u32 = 5;
 const PRESET_F: u32 = 6;
 /// Preset F asks a driver of 580.00 or later (vodka v0.9.0-rc.3 07f9db808).
 const PRESET_F_MIN_DRIVER: u32 = 58000;
+/// Preset F also asks `nvngx_dlssd.dll` 310.9 or later: vodka rc.3 ships
+/// 310.9.16, and 310.5.2.0 crashes making the feature with F (a read of 0
+/// in nvngx_dlssd.dll, measured 21/12), E there works.
+const PRESET_F_MIN_RUNTIME: [u16; 4] = [310, 9, 0, 0];
+
+/// Why E is asked in place of F.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotF {
+    /// The NVIDIA driver's version, below 580.00.
+    Driver(u32),
+    /// `nvngx_dlssd.dll`'s version, below 310.9, or none read.
+    Runtime(Option<[u16; 4]>),
+}
 
 /// `LARP_RR_PRESET`'s preset for the feature (read once): F by default, E
-/// with an NVIDIA driver below 580.00.
+/// with an NVIDIA driver below 580.00 or an `nvngx_dlssd.dll` below 310.9.
 pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| {
         let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();
         let driver = || crate::host::host().and_then(|h| h.nvidia_driver_version());
-        let (preset, fallback) = preset_for(&raw, driver);
-        if let Some(version) = fallback {
-            tracing::warn!(
+        let (preset, fallback) = preset_for(&raw, driver, crate::dlss::rr_runtime_version);
+        match fallback {
+            Some(NotF::Driver(version)) => tracing::warn!(
                 "Ray Reconstruction: NVIDIA driver {}.{:02} is below 580.00, preset E is asked in place of F",
                 version / 100,
                 version % 100
-            );
+            ),
+            Some(NotF::Runtime(Some(v))) => tracing::info!(
+                "Ray Reconstruction: nvngx_dlssd.dll {}.{}.{}.{} is below 310.9 and has no preset F, preset E is asked \
+                 in place of it (LARP_RR_PRESET names another)",
+                v[0],
+                v[1],
+                v[2],
+                v[3]
+            ),
+            Some(NotF::Runtime(None)) => tracing::info!(
+                "Ray Reconstruction: nvngx_dlssd.dll's version not read, preset E is asked in place of F \
+                 (LARP_RR_PRESET names another)"
+            ),
+            None => {}
         }
         preset
     })
 }
 
-/// The preset asked by `raw` and, where the driver forced E in place of F,
-/// the driver's version. An unknown driver (none read, as under Wine)
-/// keeps F.
-fn preset_for(raw: &str, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u32>) {
+/// The preset asked by `raw` and, where E is asked in place of F, why: a
+/// driver below 580.00 (an unknown one, none read as under Wine, keeps F),
+/// or a runtime below 310.9 or of no version read.
+fn preset_for(
+    raw: &str,
+    driver: impl FnOnce() -> Option<u32>,
+    runtime: impl FnOnce() -> Option<[u16; 4]>,
+) -> (u32, Option<NotF>) {
     let requested = match raw.trim().to_ascii_lowercase().as_str() {
         "default" => return (0, None),
         "a" => 1,
@@ -227,8 +257,12 @@ fn preset_for(raw: &str, driver: impl FnOnce() -> Option<u32>) -> (u32, Option<u
     if requested != PRESET_F {
         return (requested, None);
     }
+    match runtime() {
+        Some(v) if v >= PRESET_F_MIN_RUNTIME => {}
+        other => return (PRESET_E, Some(NotF::Runtime(other))),
+    }
     match driver() {
-        Some(v) if v != 0 && v < PRESET_F_MIN_DRIVER => (PRESET_E, Some(v)),
+        Some(v) if v != 0 && v < PRESET_F_MIN_DRIVER => (PRESET_E, Some(NotF::Driver(v))),
         _ => (PRESET_F, None),
     }
 }
@@ -921,22 +955,45 @@ mod tests {
 
     #[test]
     fn preset_f_asks_driver_580_or_later() {
+        let new = || Some([310, 9, 16, 0]);
         for raw in ["", " F ", "f", "nonsense"] {
             for version in [57216, 57999] {
-                assert_eq!(preset_for(raw, || Some(version)), (5, Some(version)), "{raw} {version}");
+                assert_eq!(preset_for(raw, || Some(version), new), (5, Some(NotF::Driver(version))), "{raw} {version}");
             }
             for version in [58000, 58001, 61088] {
-                assert_eq!(preset_for(raw, || Some(version)), (6, None), "{raw} {version}");
+                assert_eq!(preset_for(raw, || Some(version), new), (6, None), "{raw} {version}");
             }
             // An unknown driver (none read, or 0) keeps F.
-            assert_eq!(preset_for(raw, || None), (6, None));
-            assert_eq!(preset_for(raw, || Some(0)), (6, None));
+            assert_eq!(preset_for(raw, || None, new), (6, None));
+            assert_eq!(preset_for(raw, || Some(0), new), (6, None));
         }
         for (raw, hint) in [("default", 0), ("d", 4), ("E", 5), ("k", 11), ("M", 13)] {
-            assert_eq!(preset_for(raw, || panic!("no driver needed")), (hint, None), "{raw}");
+            assert_eq!(
+                preset_for(raw, || panic!("no driver needed"), || panic!("no runtime needed")),
+                (hint, None),
+                "{raw}"
+            );
         }
         assert_eq!(preset_name(6), "F");
         assert_eq!(preset_name(0), "NGX's default");
+    }
+
+    #[test]
+    fn preset_f_asks_runtime_310_9_or_later() {
+        let driver = || Some(61692);
+        for raw in ["", "f"] {
+            // 310.5.2.0 crashed making the feature with F (21/12): E there.
+            for v in [[310, 5, 2, 0], [310, 6, 0, 0], [310, 8, 99, 9], [309, 99, 0, 0]] {
+                assert_eq!(preset_for(raw, driver, || Some(v)), (5, Some(NotF::Runtime(Some(v)))), "{raw} {v:?}");
+            }
+            assert_eq!(preset_for(raw, driver, || None), (5, Some(NotF::Runtime(None))), "{raw}");
+            for v in [[310, 9, 0, 0], [310, 9, 16, 0], [311, 0, 0, 0]] {
+                assert_eq!(preset_for(raw, driver, || Some(v)), (6, None), "{raw} {v:?}");
+            }
+        }
+        // A named preset is asked whatever the runtime.
+        assert_eq!(preset_for("e", driver, || Some([310, 5, 2, 0])), (5, None));
+        assert_eq!(preset_for("k", driver, || Some([310, 5, 2, 0])), (11, None));
     }
 
     #[test]

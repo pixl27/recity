@@ -53,9 +53,13 @@ static ASKED_NS: AtomicU64 = AtomicU64::new(SIXTIETH.as_nanos() as u64);
 /// The interval to pace by: the cap's where there is one, else `asked`.
 /// After a change of the cap in a run, the title goes on asking for the
 /// interval it had (#3556).
+/// Under a cap above 60 (120, vodka v0.9.0-rc.3 e4c144524) a slower ask
+/// than 60 Hz (a 30 FPS cutscene) is the title's own and kept; its 60 Hz
+/// display commits and faster asks keep the cap.
 fn paced(asked: Duration, cap: u32) -> Duration {
     match cap {
         0 => asked,
+        fps if fps > 60 && asked > SIXTIETH => asked,
         fps => Duration::from_nanos(1_000_000_000 / u64::from(fps)),
     }
 }
@@ -354,6 +358,20 @@ mod tests {
         assert_eq!(paced(sixtieth, 40), Duration::from_millis(25));
         // No cap seen: the title's own.
         assert_eq!(paced(sixtieth, 0), sixtieth);
+    }
+
+    #[test]
+    fn a_cap_of_120_keeps_over_60_hz_commits_and_lets_cutscenes_slow_down() {
+        let tick = Duration::from_nanos(8_333_333);
+        // The title's 60 Hz display commits and faster asks: the cap.
+        assert_eq!(paced(SIXTIETH, 120), tick);
+        assert_eq!(paced(Duration::from_micros(8_333), 120), tick);
+        assert_eq!(paced(Duration::from_micros(4_167), 120), tick);
+        // A 30 FPS cutscene: the title's own.
+        assert_eq!(paced(Duration::from_micros(33_333), 120), Duration::from_micros(33_333));
+        // Caps up to 60 keep pacing slower asks at the cap, as before.
+        assert_eq!(paced(Duration::from_micros(33_333), 60), Duration::from_nanos(16_666_666));
+        assert_eq!(paced(Duration::from_micros(33_333), 40), Duration::from_millis(25));
     }
 
     const fn ms(n: u64) -> Duration {
