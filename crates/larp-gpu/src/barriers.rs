@@ -484,6 +484,34 @@ pub(crate) fn record_textures7(list7: &ID3D12GraphicsCommandList7, barriers: &[T
     }
 }
 
+/// The two barriers around a compute pass that writes the whole of a
+/// texture of the layer's own kept in the shader resource layout: to
+/// unordered access before it, back after (`crate::rr`'s guides; vodka
+/// v0.9.0-rc.3).
+pub(crate) fn srv_to_uav_around(texture: &ID3D12Resource) -> [Texture; 2] {
+    use windows::core::Interface;
+    let resource = texture.as_raw();
+    let sub = [u32::MAX, 0, 0, 0, 0, 0];
+    [
+        Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            resource,
+            sub,
+            flags: 0,
+        },
+        Texture {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            resource,
+            sub,
+            flags: 0,
+        },
+    ]
+}
+
 /// The barriers that take the whole of a depth texture from the common
 /// layout to DEPTH_STENCIL_WRITE and back: around the pass that draws a
 /// depth plane's twin into the plane (`crate::host::HostList::twin_out`),

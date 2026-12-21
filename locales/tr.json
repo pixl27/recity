@@ -257,6 +257,7 @@
         "pool.ray_tracing": "ışın izleme",
         "pool.read_back": "geri okumalar",
         "pool.sharpen": "keskinleştirme",
+        "pool.ray_reconstruction": "ışın yeniden yapılandırma",
         "pool.streamed": "akış dokuları",
         "pool.textures": "doku nesneleri",
         "pool.upload": "yükleme/geçici",

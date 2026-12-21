@@ -256,6 +256,7 @@
         "pool.ray_tracing": "ray tracing",
         "pool.read_back": "odczyt do CPU",
         "pool.sharpen": "wyostrzanie",
+        "pool.ray_reconstruction": "rekonstrukcja promieni",
         "pool.streamed": "tekstury strumieniowane",
         "pool.textures": "obiekty tekstur",
         "pool.upload": "przesył do GPU",

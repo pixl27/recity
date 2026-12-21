@@ -260,6 +260,7 @@
         "pool.ray_tracing": "ray tracing",
         "pool.read_back": "relectures",
         "pool.sharpen": "netteté",
+        "pool.ray_reconstruction": "reconstr. de rayons",
         "pool.streamed": "textures streamées",
         "pool.textures": "objets texture",
         "pool.upload": "envoi / staging",

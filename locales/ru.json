@@ -254,6 +254,7 @@
     "pool.ray_tracing": "трассировка лучей",
     "pool.read_back": "обратное чтение",
     "pool.sharpen": "резкость",
+    "pool.ray_reconstruction": "реконструкция лучей",
     "pool.streamed": "стрим. текстуры",
     "pool.textures": "объекты текстур",
     "pool.upload": "загрузка, staging",

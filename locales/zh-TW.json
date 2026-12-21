@@ -259,6 +259,7 @@
         "pool.ray_tracing": "光線追蹤",
         "pool.read_back": "回讀",
         "pool.sharpen": "銳化",
+        "pool.ray_reconstruction": "光線重建",
         "pool.streamed": "串流紋理",
         "pool.textures": "紋理物件",
         "pool.upload": "上傳/暫存",

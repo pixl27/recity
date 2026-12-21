@@ -260,6 +260,7 @@
         "pool.ray_tracing": "光线追踪",
         "pool.read_back": "回读",
         "pool.sharpen": "锐化",
+        "pool.ray_reconstruction": "光线重建",
         "pool.streamed": "流式纹理",
         "pool.textures": "纹理对象",
         "pool.upload": "上传/暂存",

@@ -2625,6 +2625,41 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// A reference to a title texture, taken by [`held_texture`] and let go
+/// when dropped (vodka v0.9.0-rc.3, for `crate::rr`'s guides: the title
+/// cannot free a G-buffer target between its address being found and its
+/// host copy being named on a list).
+pub(crate) struct Held(This);
+
+// SAFETY: a title resource's reference count is atomic; `This` is its address.
+unsafe impl Send for Held {}
+
+impl Held {
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// The title texture at `address` with a reference of ours, if it is still
+/// alive: looked up in the table of textures under its lock, which a
+/// texture leaves (in its drop) before it is freed, and referenced only if
+/// a reference is still held ([`object::add_ref_alive`]).
+pub(crate) fn held_texture(address: usize) -> Option<Held> {
+    if address == 0 {
+        return None;
+    }
+    let all = textures();
+    let this = address as This;
+    // SAFETY: a texture in the table is not freed while its lock is held.
+    (all.contains(&address) && unsafe { object::add_ref_alive(this) }).then(|| Held(this))
+}
+
 /// A title texture's host copy and twin, made now if this is its first use,
 /// in one ask ([`hosted`]): what a use passes down to the steps that need
 /// either. Asking is a use.
