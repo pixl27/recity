@@ -817,6 +817,8 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
+pub(crate) use make::{QuadVariant, quad_variant};
+
 /// The microseconds threads of the title stood for a pipeline since the
 /// start, and how many such waits (`crate::hitch`).
 pub(crate) fn blocked() -> (u64, u64) {
