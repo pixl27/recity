@@ -1860,6 +1860,9 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
+        // (A count of diagnostics builds: its lookup takes the resource
+        // address locks, which release builds skip.)
+        #[cfg(feature = "diagnostics")]
         crate::texevents::left(&view);
         placed_record(handle, view);
     }
