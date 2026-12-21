@@ -1134,14 +1134,17 @@ impl Module {
     /// Differentiates both pairs (fine X and Y) at their common join, then gives each
     /// layer's read the gradients its own UV selector picks (`sampleGrad`). The reads stay
     /// conditional: no extra taps, no speculative descriptor reads, no change of mip bias.
-    /// Applies only to exactly four RG-only reads whose coordinates are selects of the
-    /// join's phis under one condition, each in a block the join dominates; otherwise the
-    /// program is left as it is. Whether it changed anything.
+    /// Applies only to exactly four RG-only reads, in blocks the code reaches, whose
+    /// coordinates are selects of the join's phis under one condition, each in a block the
+    /// join dominates; otherwise the program is left as it is. The implicit read's
+    /// declaration goes when nothing calls it any more (the validator refuses it; vodka
+    /// v0.9.0-rc.3 643a8c3c9). Whether it changed anything.
     fn road_normal_gradients(&mut self) -> bool {
         let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else { return false };
+        let reached = self.reached();
         let mut joins: HashMap<V, usize> = HashMap::default();
         let mut masks: HashMap<u32, u32> = HashMap::default();
-        for (block, b) in self.blocks.iter().enumerate() {
+        for (block, b) in self.blocks.iter().enumerate().filter(|&(b, _)| reached[b]) {
             for &id in &b.phis {
                 joins.insert(V::Inst(id), block);
             }
@@ -1158,7 +1161,7 @@ impl Module {
         // The RG-only reads (GFX10 image_sample dmask:3): neither register numbers nor
         // block indices are stable, so they are found by shape.
         let mut sites = Vec::new();
-        for (block, b) in self.blocks.iter().enumerate() {
+        for (block, b) in self.blocks.iter().enumerate().filter(|&(b, _)| reached[b]) {
             for &id in &b.body {
                 let Op::Call(f, a) = &self.insts[id as usize].op else { continue };
                 if *f != sample || a.len() != 11 || masks.get(&id) != Some(&3) {
@@ -1213,6 +1216,7 @@ impl Module {
             args[0] = opcode;
             args.splice(10..10, xy.into_iter().flatten());
         }
+        self.drop_unused_functions();
         true
     }
 
@@ -12622,6 +12626,115 @@ mod tests {
         let (V::Inst(deriv), V::Inst(abs)) = (deriv, abs) else { unreachable!() };
         assert!(!uni[deriv as usize]);
         assert!(uni[abs as usize]);
+    }
+
+    /// A road-like program for [`Module::road_normal_gradients`]: two coordinate pairs joined by
+    /// four phis, then `layers` blocks each behind a test of their own, each reading two channels
+    /// at selects of the pairs. With `stray`, one more such read sits in a block nothing reaches.
+    /// The join and the layers' reads.
+    fn road_like(layers: usize, stray: bool) -> (crate::emit::shader::Shader, usize, Vec<V>) {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(true);
+        let f32t = s.t.f32;
+        let entry = s.entry;
+        let (view, sampler) = (s.root_srv_handle(0), s.root_srv_handle(1));
+        let (ui, uf) = (s.m.undef(s.t.i32), s.m.undef(f32t));
+        let (m1, a4) = (s.m.i8(1), s.m.i32(4));
+        let word = |s: &mut Shader, at: u32| {
+            let at = s.m.i32(at);
+            let r = s.op(entry, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[view, at, ui, m1, a4]);
+            s.m.extract(entry, r, 0)
+        };
+        let [a, b, c, d] = [0, 4, 8, 12].map(|at| word(&mut s, at));
+        let (left, right, join) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+        let steep = s.m.cmp(entry, pred::OGT, a, c);
+        s.m.terminate(entry, Term::CondBr(steep, left, right));
+        let arms = [(left, Bin::Mul), (right, Bin::Add)].map(|(arm, op)| {
+            let pairs = [a, b, a, b].map(|x| s.m.bin(arm, op, x, d));
+            s.m.terminate(arm, Term::Br(join));
+            pairs
+        });
+        let uv = [0, 1, 2, 3].map(|n| {
+            let phi = s.m.phi(join, f32t);
+            s.m.set_phi(phi, vec![(arms[0][n], left), (arms[1][n], right)]);
+            phi
+        });
+        let read_at = |s: &mut Shader, block: usize, edge: V| {
+            let pick = s.m.cmp(block, pred::OLT, c, edge);
+            let x = s.m.select(block, pick, uv[0], uv[2]);
+            let y = s.m.select(block, pick, uv[1], uv[3]);
+            let read = s.op(block, "sample.f32", Attr::ReadOnly, s.t.res_ret, 60, &[view, sampler, x, y, uf, uf, ui, ui, ui, uf]);
+            s.m.extract(block, read, 0);
+            s.m.extract(block, read, 1);
+            read
+        };
+        let (mut at, mut reads) = (join, Vec::new());
+        for n in 0..layers {
+            let edge = s.m.f32((0.25 * (n + 1) as f32).to_bits());
+            let (layer, next) = (s.m.new_block(), s.m.new_block());
+            let weight = s.m.cmp(at, pred::OGT, d, edge);
+            s.m.terminate(at, Term::CondBr(weight, layer, next));
+            reads.push(read_at(&mut s, layer, edge));
+            s.m.terminate(layer, Term::Br(next));
+            at = next;
+        }
+        s.m.terminate(at, Term::Ret);
+        if stray {
+            let lost = s.m.new_block();
+            let edge = s.m.f32(2.0f32.to_bits());
+            read_at(&mut s, lost, edge);
+            s.m.terminate(lost, Term::Ret);
+        }
+        (s, join, reads)
+    }
+
+    fn calls_to(m: &Module, name: &str) -> usize {
+        m.blocks.iter().flat_map(|b| &b.body).filter(|&&i| m.call_args(V::Inst(i), name).is_some()).count()
+    }
+
+    #[test]
+    fn road_reads_take_gradients_made_at_the_join_and_the_implicit_declaration_goes() {
+        let (mut s, join, reads) = road_like(4, false);
+        let body = s.m.blocks[join].body.len();
+        assert!(s.m.road_normal_gradients());
+        let m = &s.m;
+        // DerivFineX and DerivFineY of u, v, s and t, at the end of the join, above its branch.
+        assert_eq!(m.blocks[join].body.len(), body + 8);
+        let made = m.blocks[join].body[body..]
+            .iter()
+            .filter_map(|&i| m.call_args(V::Inst(i), "dx.op.unary.f32"))
+            .filter_map(|a| m.int_k(a[0]).map(|(_, code)| code))
+            .collect::<Vec<_>>();
+        assert_eq!(made, [85, 85, 85, 85, 86, 86, 86, 86]);
+        assert!(matches!(m.term(join), Some(Term::CondBr(..))));
+        // The same reads, now with gradients, before the level clamp.
+        for read in reads {
+            let args = m.call_args(read, "dx.op.sampleGrad.f32").expect("a gradient read");
+            assert_eq!(args.len(), 17);
+            assert_eq!(m.int_k(args[0]), Some((32, 63)));
+        }
+        assert_eq!((calls_to(m, "dx.op.sample.f32"), calls_to(m, "dx.op.sampleGrad.f32")), (0, 4));
+        assert!(!m.func_ids.contains_key("dx.op.sample.f32"), "the validator refuses a declaration nothing calls");
+        assert!(!s.m.road_normal_gradients(), "nothing left to do");
+    }
+
+    #[test]
+    fn a_read_nothing_reaches_does_not_stop_the_road_rewrite() {
+        let (mut s, _, _) = road_like(4, true);
+        assert!(s.m.road_normal_gradients());
+        assert_eq!(calls_to(&s.m, "dx.op.sampleGrad.f32"), 4);
+        // The unreached read keeps its implicit form, and so its declaration.
+        assert_eq!(calls_to(&s.m, "dx.op.sample.f32"), 1);
+    }
+
+    #[test]
+    fn road_programs_without_exactly_four_layers_are_left_alone() {
+        for layers in [3, 5] {
+            let (mut s, _, _) = road_like(layers, false);
+            let before = s.m.write();
+            assert!(!s.m.road_normal_gradients(), "{layers} layers");
+            assert_eq!(s.m.write(), before, "{layers} layers");
+        }
     }
 
     #[test]
