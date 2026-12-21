@@ -3531,6 +3531,85 @@ pub fn with_cs_single_root<R>(on: bool, f: impl FnOnce() -> R) -> R {
     with_opt_override(&W11_CS_SINGLE_ROOT_OVERRIDE, on, f)
 }
 
+/// What a release log shows of the translator switches new since lmb v0.6.2 (and
+/// `LARP_CUBE_ARRAYS`, keyed by program): each one's state as this host reads it, through its own
+/// reader where it has one. Call after the host setters, as the cache key is made. A value switch
+/// nothing set shows `default`.
+pub fn new_switch_states() -> Vec<(&'static str, String)> {
+    let on = |b: bool| if b { "on" } else { "off" }.to_owned();
+    let value = |name: &str| std::env::var(name).map_or_else(|_| "default".to_owned(), |v| format!("set to {v:?}"));
+    let blackwell = |s: String| if host_blackwell() { s } else { format!("{s} (Blackwell only; not this host)") };
+    let sun = sites::sun_shadows::settings();
+    vec![
+        ("LARP_WAVEC_OPT", on(wavec_opt_enabled())),
+        ("LARP_ABI_WIDE_LOADS", on(abi_wide_loads_enabled())),
+        ("LARP_NEXTGEN_CODEGEN", on(nextgen_codegen_enabled())),
+        ("LARP_GFX_REG_OPT", on(gfx_reg_opt_enabled())),
+        ("LARP_EXEC_CLEANUP", on(exec_cleanup_enabled())),
+        ("LARP_MATERIAL_READS", on(material_reads_enabled())),
+        ("LARP_FOLD_PHI_FORWARDERS", on(fold_phi_forwarders_enabled())),
+        ("LARP_FORWARD_RAW_LANES", on(forward_raw_lanes_enabled())),
+        ("LARP_WAVEC_BARRIERS", on(wavec_barriers_enabled())),
+        ("LARP_F1_FAST_SCAN", on(f1_fast_scan_enabled())),
+        ("LARP_WRITE_ONLY_LDS_STRIP", on(write_only_lds_strip_enabled())),
+        ("LARP_FIXED_LDS_STORES", on(fixed_lds_stores_enabled())),
+        ("LARP_WAVE_SCALAR_TESTS", on(wave_scalar_tests_enabled())),
+        ("LARP_UNREAD_QUERY_STATE_DROP", on(unread_query_state_drop_enabled())),
+        ("LARP_LANE_GUARD_DEMAND", on(lane_guard_demand_enabled())),
+        ("LARP_RT_SKIP_PROCEDURAL", on(sites::skip_procedural())),
+        ("LARP_STATIC_VIEW_PROMO", on(static_view_promo_enabled())),
+        ("LARP_PS_SPACE4", on(ps_space4_enabled())),
+        ("LARP_PS_SPACE4_MAX_INPUTS", ps_space4_max_inputs().to_string()),
+        ("LARP_CS_SPACE4_MIN_INSTS", cs_space4_min_insts().to_string()),
+        ("LARP_CS_PROMO_CAP", value("LARP_CS_PROMO_CAP")),
+        ("LARP_SM120_PICKS", blackwell(on(bitcode::opt::sm120_picks::switched_on()))),
+        ("LARP_USE_RECOMPUTE", value("LARP_USE_RECOMPUTE")),
+        ("LARP_BLACKWELL_REG_OPT", value("LARP_BLACKWELL_REG_OPT")),
+        ("LARP_BLACKWELL_REG_TABLE", value("LARP_BLACKWELL_REG_TABLE")),
+        ("LARP_CUBE_ARRAYS", on(by_hash::cube_arrays_on())),
+        ("LARP_SUN_RR", on(sun.rr)),
+        ("LARP_SUN_LEAF_ALPHA", on(sun.leaf_alpha)),
+        ("LARP_SUN_LEAF_MIP0", on(sun.leaf_mip0)),
+        ("LARP_SUN_LEAF_LOD_SCALE", sun.leaf_lod_scale.to_string()),
+        ("LARP_RT_NVAPI_NATIVE", on(sites::nvapi_op98())),
+        ("LARP_SOFTWARE_RT", value("LARP_SOFTWARE_RT")),
+        ("LARP_TILED_SHADOWS_OPEN", on(by_hash::loops_open_asked())),
+        ("LARP_191ECAED_WAVE32", on(shadow_191ecaed_wave32_enabled())),
+        ("LARP_QUAD_BRANCHES", on(quad_branches_on())),
+        ("LARP_RR_RT_BLEND", format!("{:?}", rr_rt_blend())),
+        ("LARP_COHERENT_VIEWS", on(lower::coherent_views_enabled())),
+        ("LARP_HAIR_SHADOWS", format!("{:?}", by_hash::hair_shadows())),
+        ("LARP_LIGHTING_GATES", on(lighting_gates_enabled())),
+        ("LARP_LOOP_LIGHTING_GATES", on(loop_lighting_gates_enabled())),
+        ("LARP_PIXEL_WAVE_SKIP", on(pixel_wave_skip_enabled())),
+        ("LARP_WAVE_FAST_SKIP", on(wave_fast_skip_enabled())),
+        ("LARP_FAST_FP", format!("{:?}", fast_fp_mode())),
+        ("LARP_FLM3_FAST", on(flm3_fast_enabled())),
+        ("LARP_SINK_CERTAIN_LOADS", value("LARP_SINK_CERTAIN_LOADS")),
+        ("LARP_SITES_LOCAL", value("LARP_SITES_LOCAL")),
+        ("LARP_SITES_LOCAL_ONLY", value("LARP_SITES_LOCAL_ONLY")),
+        ("LARP_WIDE_JOINS_ANY_GROUP", lower::wide_joins_switch().to_string()),
+        ("LARP_SHADER_TUNE_JSON", value("LARP_SHADER_TUNE_JSON")),
+    ]
+}
+
+#[cfg(test)]
+mod new_switch_states_tests {
+    #[test]
+    fn each_new_switch_is_reported_once_and_is_a_keyed_switch() {
+        let states = super::new_switch_states();
+        let names: std::collections::BTreeSet<&str> = states.iter().map(|&(n, _)| n).collect();
+        assert_eq!(names.len(), states.len(), "a switch reported twice");
+        // The 48 names lmb v0.6.3..v0.8.0 added to `SWITCHES`, and the cube arrays, keyed by program.
+        assert_eq!(states.len(), 49);
+        for name in names.iter().filter(|&&n| n != "LARP_CUBE_ARRAYS") {
+            assert!(crate::SWITCHES.contains(name), "{name}");
+        }
+        assert!(!crate::SWITCHES.contains(&"LARP_CUBE_ARRAYS"));
+        assert!(states.iter().all(|(_, s)| !s.is_empty()));
+    }
+}
+
 #[cfg(test)]
 mod static_sampler_root_tests {
     use super::static_sampler_root_from;

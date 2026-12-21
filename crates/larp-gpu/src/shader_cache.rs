@@ -50,6 +50,11 @@ pub(crate) fn counts() -> (u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
+        // Once at start (the host is made): the state of each translator switch new with
+        // larp-more-better v0.8.0, as this host reads it.
+        for (name, state) in larp_shader::emit::new_switch_states() {
+            tracing::info!("translator switch {name}: {state}");
+        }
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(

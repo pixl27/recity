@@ -62,7 +62,7 @@ fn measured_host() -> bool {
         && emit::HOST_BLACKWELL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn switched_on() -> bool {
+pub(in crate::emit) fn switched_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| reads_on(std::env::var("LARP_SM120_PICKS").ok().as_deref()))
 }

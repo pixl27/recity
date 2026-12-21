@@ -622,7 +622,7 @@ const CUBE_ARRAYS: &[u64] = include!("by_hash/cube_arrays.rs");
 
 /// `LARP_CUBE_ARRAYS=0` leaves [`CUBE_ARRAYS`] out (those reads come back black, as before).
 /// The key of each listed program takes it ([`rules_for`]); no other program reads it.
-fn cube_arrays_on() -> bool {
+pub(super) fn cube_arrays_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_CUBE_ARRAYS").ok().as_deref().map(str::trim) != Some("0"))
 }
@@ -822,8 +822,8 @@ pub(super) const LOOPS_OPEN: &[u64] = include!("by_hash/loops_open.rs");
 /// The four tiled hair shadow programs (`LARP_HAIR_SHADOWS=stripped|guarded|pairs`).
 const HAIR_SHADOWS: &[u64] = include!("by_hash/hair_shadows.rs");
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum HairShadows {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HairShadows {
     /// Follow the default tiled-shadow policy (stripped or lane-pairs on NVIDIA Windows).
     Default,
     /// `stripped`: force stripped form (respecting `LARP_TILED_SHADOWS_OPEN`).
@@ -834,7 +834,7 @@ enum HairShadows {
     Pairs,
 }
 
-fn hair_shadows() -> HairShadows {
+pub(super) fn hair_shadows() -> HairShadows {
     static MODE: std::sync::OnceLock<HairShadows> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         match std::env::var("LARP_HAIR_SHADOWS")
@@ -849,7 +849,7 @@ fn hair_shadows() -> HairShadows {
     })
 }
 
-fn loops_open_asked() -> bool {
+pub(super) fn loops_open_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_TILED_SHADOWS_OPEN").is_ok_and(|v| v.trim() == "1"))
 }
