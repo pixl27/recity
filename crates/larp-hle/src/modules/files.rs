@@ -124,62 +124,63 @@ const VERBATIM: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u1
 /// host's MAX_PATH limit (248 characters for a directory, 260 for a file).
 const LONG: usize = 248;
 
-/// `root` and the title's `tail` as a `\\?\` path. That form turns off the
-/// host's own clean-up, so `/` becomes `\` and `.` and `..` are resolved
-/// here (`..` stops at the root).
-fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
+/// The longest title path read, in code units (wide) or bytes (ANSI): one
+/// with no NUL within it is passed to the host as it is.
+const PATH_CAP: usize = 32_768;
+
+/// Appends the title's `tail` to `out`, a mount root in the host form chosen,
+/// as `\`-separated parts: `/` as `\`, `.` left out, `..` back one part but
+/// never into the root (the same in every form: the host's own clean-up of a
+/// short path would let `..` climb above it). A tail that names a directory
+/// (empty, or ending in a separator) keeps a trailing separator; so does a
+/// bare drive root (`\\?\C:` names the raw volume, `\\?\C:\` its root
+/// directory).
+fn push_tail(out: &mut Vec<u16>, tail: &[u16]) {
     let backslash = u16::from(b'\\');
-    let mut out = if root.starts_with(&VERBATIM) {
-        root.to_vec()
-    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
-        let mut out = VERBATIM.to_vec();
-        out.extend("UNC\\".encode_utf16());
-        out.extend_from_slice(unc);
-        out
-    } else {
-        [&VERBATIM[..], root].concat()
-    };
-    while out.last() == Some(&backslash) {
-        out.pop();
-    }
     let dot = u16::from(b'.');
-    let mut parts: Vec<&[u16]> = Vec::new();
+    let root = out.len();
     for part in tail.split(|c| SEPARATORS.contains(c)) {
         match part {
             [] => {}
             [d] if *d == dot => {}
-            [d, e] if [*d, *e] == [dot; 2] => drop(parts.pop()),
-            _ => parts.push(part),
+            [d, e] if [*d, *e] == [dot; 2] => {
+                let kept = out[root..].iter().rposition(|&c| c == backslash).unwrap_or(0);
+                out.truncate(root + kept);
+            }
+            _ => {
+                if out.last() != Some(&backslash) {
+                    out.push(backslash);
+                }
+                out.extend_from_slice(part);
+            }
         }
     }
-    for part in parts {
-        out.push(backslash);
-        out.extend_from_slice(part);
-    }
-    // A bare drive root (`\\?\C:`) names the raw volume device on Windows;
-    // keep the trailing separator so it names the root directory (`\\?\C:\`).
-    if out.last() == Some(&u16::from(b':')) {
+    let directory = tail.last().is_none_or(|c| SEPARATORS.contains(c));
+    if (directory || out.last() == Some(&u16::from(b':'))) && out.last() != Some(&backslash) {
         out.push(backslash);
     }
-    out
 }
 
 /// Rewrites `path` against the given host `root`, returning a NUL-terminated
-/// UTF-16 host path.
+/// UTF-16 host path: as a `\\?\` path when the title gave one or the path is
+/// long ([`LONG`]), which turns off the host's own clean-up.
 fn rewrite_with_root(root: &[u16], is_verbatim: bool, tail: &[u16]) -> Vec<u16> {
-    let needs_sep = !tail.first().is_some_and(|c| SEPARATORS.contains(c));
-    if is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG {
-        let mut out = verbatim(root, tail);
-        out.push(0);
-        return out;
+    let backslash = u16::from(b'\\');
+    let needs_sep =
+        !root.last().is_some_and(|c| SEPARATORS.contains(c)) && !tail.first().is_some_and(|c| SEPARATORS.contains(c));
+    let verbatim = is_verbatim || root.len() + usize::from(needs_sep) + tail.len() >= LONG;
+    let mut out = Vec::with_capacity(VERBATIM.len() + 4 + root.len() + tail.len() + 2);
+    if !verbatim || root.starts_with(&VERBATIM) {
+        out.extend_from_slice(root);
+    } else if let Some(unc) = root.strip_prefix(&[backslash; 2][..]) {
+        out.extend_from_slice(&VERBATIM);
+        out.extend("UNC\\".encode_utf16());
+        out.extend_from_slice(unc);
+    } else {
+        out.extend_from_slice(&VERBATIM);
+        out.extend_from_slice(root);
     }
-    let mut out = Vec::with_capacity(root.len() + usize::from(needs_sep) + tail.len() + 1);
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if needs_sep && !root.last().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    out.extend_from_slice(tail);
+    push_tail(&mut out, tail);
     out.push(0);
     out
 }
@@ -221,9 +222,13 @@ fn wide(path: *const u16) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
-    // SAFETY: the title passes a NUL-terminated path.
+    // SAFETY: the title passes a NUL-terminated path; read no further than
+    // `PATH_CAP` units looking for it.
     let path_slice = unsafe {
-        let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+        let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_CAP {
+            return Wide(path, None);
+        }
         std::slice::from_raw_parts(path, len)
     };
     let host = translate(path_slice);
@@ -246,8 +251,15 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
-    // SAFETY: the title passes a NUL-terminated path.
-    let bytes = unsafe { CStr::from_ptr(path) }.to_bytes();
+    // SAFETY: the title passes a NUL-terminated path; read no further than
+    // `PATH_CAP` bytes looking for it.
+    let bytes = unsafe {
+        let len = (0..PATH_CAP).take_while(|&i| *path.add(i) != 0).count();
+        if len == PATH_CAP {
+            return None;
+        }
+        std::slice::from_raw_parts(path.cast::<u8>(), len)
+    };
     // The drive part is ASCII in every code page; skip Win32 conversion and
     // allocation unless the drive letter is actually mounted.
     match bytes.strip_prefix(br"\\?\").unwrap_or(bytes) {
@@ -961,6 +973,42 @@ mod tests {
             root.len() + 1 + tail_len
         );
         assert_eq!(rewritten, format!(r"\\?\C:\Games\Title\{tail_str}"));
+    }
+
+    #[test]
+    fn a_short_path_never_climbs_above_the_mount_root_either() {
+        let rewritten = |root: &str, verbatim: bool, tail: &str| {
+            from_zutf16(&rewrite_with_root(&utf16(root), verbatim, &utf16(tail)))
+        };
+        for tail in [r"\a\..\..\..\b", r"..\..\b", "/a/./..//b"] {
+            assert_eq!(rewritten(r"C:\Games\Title", false, tail), r"C:\Games\Title\b", "{tail}");
+            assert_eq!(rewritten(r"C:\Games\Title", true, tail), r"\\?\C:\Games\Title\b", "{tail}");
+            assert_eq!(rewritten(r"C:\", false, tail), r"C:\b", "{tail}");
+            assert_eq!(rewritten(r"\\server\share\Title", false, tail), r"\\server\share\Title\b", "{tail}");
+        }
+        // `/` as `\`, and a directory keeps its trailing separator.
+        assert_eq!(rewritten(r"C:\Games\Title", false, "/a/./b/"), r"C:\Games\Title\a\b\");
+        assert_eq!(rewritten(r"C:\Games\Title", false, r"\a\..\"), r"C:\Games\Title\");
+        assert_eq!(rewritten(r"C:\Games\Title", false, r"\..\.."), r"C:\Games\Title");
+        // A long tail that shrinks still takes the form its length chose.
+        let long = format!("{}../../last/", "a/../".repeat(60));
+        assert_eq!(rewritten(r"\\server\share\Title", false, &long), r"\\?\UNC\server\share\Title\last\");
+    }
+
+    #[test]
+    fn a_path_with_no_nul_within_the_cap_is_passed_through() {
+        mount_at('Q', Path::new(r"C:\LarpTestRoot"));
+        let mut wide_path = utf16(r"Q:\data\");
+        wide_path.resize(PATH_CAP, u16::from(b'a'));
+        wide_path.push(0);
+        assert!(wide(wide_path.as_ptr()).1.is_none());
+        wide_path.truncate(PATH_CAP - 1);
+        wide_path.push(0);
+        assert!(wide(wide_path.as_ptr()).1.is_some(), "one unit shorter is read");
+        let mut narrow_path = br"Q:\data\".to_vec();
+        narrow_path.resize(PATH_CAP, b'a');
+        narrow_path.push(0);
+        assert!(narrow(narrow_path.as_ptr().cast()).is_none());
     }
 
     #[test]
