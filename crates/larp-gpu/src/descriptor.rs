@@ -1461,14 +1461,35 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// still backing off to 1 ms when a writer is genuinely preempted.
 const READ_SPINS: u32 = 2048;
 
+/// Yields (`SwitchToThread`) among the [`READ_SPINS`] of a contended read,
+/// in their second half: chances for a writer preempted on the reader's
+/// processor to finish before the 1 ms sleep.
+const READ_YIELDS: u32 = 4;
+
+/// `LARP_DESC_READ_YIELD`: on unless `0` or `off` (vodka v0.9.0-rc.3
+/// 7a8122238).
+fn read_yield() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_DESC_READ_YIELD", "contended descriptor reads yield before sleeping")
+}
+
+/// Whether the spin after `done` spins of a contended read yields instead
+/// ([`READ_YIELDS`]); the switch is asked only there.
+#[inline]
+fn yield_on_retry(done: u32) -> bool {
+    const FROM: u32 = READ_SPINS / 2;
+    const EVERY: u32 = (READ_SPINS - FROM) / READ_YIELDS;
+    done >= FROM && (done - FROM).is_multiple_of(EVERY) && read_yield()
+}
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
+    use read_tests::{read_words, sleep, spin_loop, yield_now};
     #[cfg(not(test))]
-    use std::{hint::spin_loop, thread::sleep};
+    use std::{hint::spin_loop, thread::sleep, thread::yield_now};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
@@ -1493,10 +1514,17 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             again = true;
         }
         // A preempted lower-priority writer needs a runnable CPU to finish.
-        // Yielding only to other runnable peers can keep all cores busy.
+        // Yielding only to other runnable peers can keep all cores busy: so
+        // the sleep at the end. The few yields before it are for a writer
+        // preempted on this very processor ([`READ_YIELDS`]).
         if spins_left > 0 {
+            let done = READ_SPINS - spins_left;
             spins_left -= 1;
-            spin_loop();
+            if yield_on_retry(done) {
+                yield_now();
+            } else {
+                spin_loop();
+            }
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
@@ -2118,6 +2146,9 @@ pub(crate) extern "system" fn create_heap(
     // trips over this.
     let placed = placement.address != 0 && placement.size == size;
     tracing::debug!(?desc, placed, "descriptor heap: created");
+    // (Read at the first heap for its line at start; asked again only by
+    // contended reads.)
+    read_yield();
     let (start, memory) = if placed {
         (placement.address, None)
     } else {
