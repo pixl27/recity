@@ -943,6 +943,10 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+    // The title's taa as the new upscaler needs it ([`super::jitter_safe`]).
+    if def.target == Target::Upscaler && super::queue_taa_for_switch(&mut s.opts) {
+        QUEUED.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.
