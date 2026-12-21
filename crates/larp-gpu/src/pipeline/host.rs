@@ -680,7 +680,16 @@ pub(crate) struct ByProgram {
     pub(crate) bound: Option<crate::indirect::Bound>,
     /// The program is one of the hair resolve's (`crate::hairtables`).
     pub(crate) hair_resolve: bool,
+    /// The program whose constants hold the camera's view, and the one that
+    /// reads the reflections' hit distance: Ray Reconstruction's guides
+    /// (`crate::rr`; vodka v0.9.0-rc.3).
+    pub(crate) rr_view: bool,
+    pub(crate) rr_hit_distance: bool,
 }
+
+/// The title's programs [`ByProgram`] marks for Ray Reconstruction.
+const RR_VIEW_PROGRAM: &str = "71883e40620a567a";
+const RR_HIT_DISTANCE_PROGRAM: &str = "63381c3250b287fa";
 
 impl ByProgram {
     /// Of a compute pipeline whose first stage runs the program `hash`,
@@ -689,6 +698,8 @@ impl ByProgram {
         ByProgram {
             bound: group_base.and(hash).and_then(crate::indirect::bounded),
             hair_resolve: hash.is_some_and(crate::hairtables::resolves),
+            rr_view: hash == Some(RR_VIEW_PROGRAM),
+            rr_hit_distance: hash == Some(RR_HIT_DISTANCE_PROGRAM),
         }
     }
 }

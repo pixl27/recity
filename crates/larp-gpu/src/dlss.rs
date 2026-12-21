@@ -335,6 +335,8 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    // The G-buffer and camera seen so far are of the targets about to go.
+    crate::rr::reset_guides(None);
     let asked = asked_for();
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
@@ -404,6 +406,8 @@ const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 const NGX_VERSION_API: u32 = 0x15;
 const NGX_ENGINE_CUSTOM: i32 = 0;
 const NGX_FEATURE_SUPER_SAMPLING: i32 = 1;
+/// Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising`, `crate::rr`).
+const NGX_FEATURE_SUPER_SAMPLING_DENOISING: i32 = 13;
 const DLSS_IS_HDR: i32 = 1 << 0;
 const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
@@ -794,6 +798,67 @@ pub(crate) struct Ngx {
     pub(crate) layout: Layout,
     preset: u32,
     negate_jitter: bool,
+    /// Ray Reconstruction (`crate::rr`): where its runtime is and its
+    /// version, or why it cannot be made in this run.
+    rr: Result<String, String>,
+}
+
+/// NGX has Ray Reconstruction and its runtime is there (`crate::rr`).
+pub(crate) fn rr_available() -> bool {
+    NGX.get().is_some_and(|ngx| ngx.rr.is_ok())
+}
+
+/// Ray Reconstruction's runtime: the file NGX loads for it.
+const RR_RUNTIME: &str = "nvngx_dlssd.dll";
+
+/// Where [`RR_RUNTIME`] is, as NGX looks for it (loaded already, the model
+/// folder `model`, beside `larp.exe`, the working folder), and its file's
+/// version: none where it is in none of them.
+fn rr_runtime(model: Option<&str>) -> Option<(String, Option<[u16; 4]>)> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let version = |path: &std::path::Path| std::fs::read(path).ok().and_then(|bytes| crate::dlssfg::file_version(&bytes));
+    let name = wide(RR_RUNTIME);
+    // SAFETY: a terminated name; a lookup only, NGX loads it.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if !module.is_null() {
+        let mut path = [0u16; 1024];
+        // SAFETY: a module's handle and a buffer of the length given.
+        let length = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&path[..length.min(path.len())]));
+        return Some((format!("loaded from {}", path.display()), version(&path)));
+    }
+    let beside_exe = std::env::current_exe().ok().map(|exe| exe.with_file_name(RR_RUNTIME));
+    let places = [
+        model.map(|dir| ("in the model folder", std::path::Path::new(dir).join(RR_RUNTIME))),
+        beside_exe.map(|path| ("beside larp.exe", path)),
+        Some(("in the working folder", std::path::PathBuf::from(RR_RUNTIME))),
+    ];
+    places.into_iter().flatten().find(|(_, path)| path.is_file()).map(|(place, path)| {
+        let full = std::path::absolute(&path).unwrap_or(path);
+        (format!("{place} ({})", full.display()), version(&full))
+    })
+}
+
+/// What the start's line says of Ray Reconstruction from NGX's capability
+/// (`SuperSamplingDenoising.Available` and its `FeatureInitResult`) and
+/// [`rr_runtime`]'s answer.
+fn rr_status(available: Option<i32>, init_result: Option<i32>, runtime: Option<(String, Option<[u16; 4]>)>) -> Result<String, String> {
+    let dotted = |v: [u16; 4]| format!("{}.{}.{}.{}", v[0], v[1], v[2], v[3]);
+    let place = |runtime: &Option<(String, Option<[u16; 4]>)>| match runtime {
+        Some((place, Some(v))) => format!("{RR_RUNTIME} {} {place}", dotted(*v)),
+        Some((place, None)) => format!("{RR_RUNTIME} (version not read) {place}"),
+        None => format!("no {RR_RUNTIME} beside larp.exe, in the model folder or the working folder"),
+    };
+    match (available, &runtime) {
+        (Some(1), Some(_)) => Ok(place(&runtime)),
+        (Some(1), None) => Err(format!("NGX has Ray Reconstruction but {}", place(&runtime))),
+        _ => Err(format!(
+            "NGX has no Ray Reconstruction (SuperSamplingDenoising.Available {available:?}, FeatureInitResult {}); {}",
+            init_result_text(init_result),
+            place(&runtime)
+        )),
+    }
 }
 
 // SAFETY: function pointers into the core, and plain values.
@@ -1073,8 +1138,20 @@ fn preset_name(preset: u32) -> String {
 /// Makes NGX ready on the host device, before the title runs: loads the
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
-/// Err: why DLSS is not used.
+/// Err: why DLSS is not used. Ray Reconstruction's line (`crate::rr`) is
+/// said after it, on or off and why.
 pub fn prepare() -> Result<String, String> {
+    let prepared = prepare_ngx();
+    let rr = match (&prepared, NGX.get()) {
+        (Ok(_), Some(ngx)) => ngx.rr.clone(),
+        (Err(why), _) => Err(format!("DLSS is not there ({why})")),
+        (Ok(_), None) => Err("NGX was not made ready".to_owned()),
+    };
+    tracing::info!("{}", crate::rr::start_line(rr));
+    prepared
+}
+
+fn prepare_ngx() -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let (module, core) = load_core()?;
@@ -1165,6 +1242,8 @@ pub fn prepare() -> Result<String, String> {
     let available = map.get_i32(c"SuperSampling.Available");
     let old_driver = map.get_i32(c"SuperSampling.NeedsUpdatedDriver");
     let init_result = map.get_i32(c"SuperSampling.FeatureInitResult");
+    let rr_available = map.get_i32(c"SuperSamplingDenoising.Available");
+    let rr_init_result = map.get_i32(c"SuperSamplingDenoising.FeatureInitResult");
     // SAFETY: a map from `get_capability`, which the caller destroys.
     unsafe { destroy(caps) };
     if old_driver.is_some_and(|v| v != 0) {
@@ -1190,6 +1269,7 @@ pub fn prepare() -> Result<String, String> {
         layout,
         preset,
         negate_jitter,
+        rr: rr_status(rr_available, rr_init_result, rr_runtime(model.as_deref())),
     });
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
@@ -1231,6 +1311,9 @@ struct Feature {
     auto_exposure: bool,
     /// NGX's preset it was made with ([`preset_now`]).
     preset: u32,
+    /// A Ray Reconstruction feature (`crate::rr`), and whether it was made
+    /// with the roughness packed in the normals' alpha; none for SR.
+    rr_packed: Option<bool>,
 }
 
 /// Only the dispatch following a successful evaluation can reproject from
@@ -1288,6 +1371,11 @@ struct Context {
     /// and output size, auto exposure): not tried again as long as the
     /// title asks the same.
     refused: Mutex<Option<([u32; 2], [u32; 2], bool, u32)>>,
+    /// The Ray Reconstruction feature (`crate::rr`), beside SR's, and what
+    /// the last one that could not be made was asked for (render and output
+    /// size, auto exposure, roughness packed): no rain preset in it.
+    rr_feature: Mutex<Option<Arc<Feature>>>,
+    rr_refused: Mutex<Option<([u32; 2], [u32; 2], bool, bool)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
 }
@@ -1557,6 +1645,8 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         feature: Mutex::new(None),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
+        rr_feature: Mutex::new(None),
+        rr_refused: Mutex::new(None),
         fsr,
     };
     tracing::info!(
@@ -1714,7 +1804,9 @@ fn perf_quality(ratio: f32) -> i32 {
 }
 
 /// Makes a feature on `list` for a render size up to `render` and an output
-/// of `output`.
+/// of `output`: SR, or with `rr_packed` Ray Reconstruction (`crate::rr`,
+/// the roughness packed in the normals' alpha or not), with its own preset.
+#[allow(clippy::too_many_arguments)]
 fn make_feature(
     ngx: &Ngx,
     ctx: &Context,
@@ -1723,6 +1815,7 @@ fn make_feature(
     output: [u32; 2],
     auto_exposure: bool,
     preset: u32,
+    rr_packed: Option<bool>,
 ) -> Option<Feature> {
     let _zone = larp_tracy::zone!("upscaler: make the feature");
     let mut params = std::ptr::null_mut();
@@ -1760,32 +1853,54 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for hint in [
-        c"DLSS.Hint.Render.Preset.DLAA",
-        c"DLSS.Hint.Render.Preset.Quality",
-        c"DLSS.Hint.Render.Preset.Balanced",
-        c"DLSS.Hint.Render.Preset.Performance",
-        c"DLSS.Hint.Render.Preset.UltraPerformance",
-        c"DLSS.Hint.Render.Preset.UltraQuality",
-    ] {
+    let hints = match rr_packed {
+        None => [
+            c"DLSS.Hint.Render.Preset.DLAA",
+            c"DLSS.Hint.Render.Preset.Quality",
+            c"DLSS.Hint.Render.Preset.Balanced",
+            c"DLSS.Hint.Render.Preset.Performance",
+            c"DLSS.Hint.Render.Preset.UltraPerformance",
+            c"DLSS.Hint.Render.Preset.UltraQuality",
+        ],
+        Some(packed) => {
+            // Denoising on, the roughness where the guides put it, and the
+            // depth as the hardware wrote it (vodka v0.9.0-rc.3).
+            map.set_i32(c"DLSS.Denoise.Mode", 1);
+            map.set_i32(c"DLSS.Roughness.Mode", i32::from(packed));
+            map.set_i32(c"DLSS.Use.HW.Depth", 1);
+            [
+                c"RayReconstruction.Hint.Render.Preset.DLAA",
+                c"RayReconstruction.Hint.Render.Preset.Quality",
+                c"RayReconstruction.Hint.Render.Preset.Balanced",
+                c"RayReconstruction.Hint.Render.Preset.Performance",
+                c"RayReconstruction.Hint.Render.Preset.UltraPerformance",
+                c"RayReconstruction.Hint.Render.Preset.UltraQuality",
+            ]
+        }
+    };
+    for hint in hints {
         map.set_u32(hint, preset);
     }
+    let (feature_id, what) = match rr_packed {
+        None => (NGX_FEATURE_SUPER_SAMPLING, "DLSS"),
+        Some(_) => (NGX_FEATURE_SUPER_SAMPLING_DENOISING, "DLSS Ray Reconstruction"),
+    };
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
-    let memory = |when| {
+    let memory = |when: &str| {
         if let Some(host) = crate::host::host() {
-            host.log_video_memory(when);
+            host.log_video_memory(&format!("right {when} the {what} feature is made"));
         }
     };
-    memory("right before the DLSS feature is made");
+    memory("before");
     // SAFETY: an open host list, a map of the core's and its out pointer.
-    let result = unsafe { (ngx.create)(list, NGX_FEATURE_SUPER_SAMPLING, params, &mut handle) };
-    memory("right after the DLSS feature is made");
+    let result = unsafe { (ngx.create)(list, feature_id, params, &mut handle) };
+    memory("after");
     if !succeeded(result) || handle.is_null() {
         // SAFETY: a map from `allocate`.
         unsafe { (ngx.destroy)(params) };
-        once_failed("creating the feature", result);
+        once_failed(if rr_packed.is_some() { "creating the Ray Reconstruction feature" } else { "creating the feature" }, result);
         return None;
     }
     CREATED.fetch_add(1, Relaxed);
@@ -1793,8 +1908,10 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(preset),
-        wet = preset != ngx.preset,
+        preset = if rr_packed.is_some() { crate::rr::preset_name(preset) } else { preset_name(preset) },
+        wet = rr_packed.is_none() && preset != ngx.preset,
+        ray_reconstruction = rr_packed.is_some(),
+        roughness_packed = rr_packed.unwrap_or(false),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1806,7 +1923,51 @@ fn make_feature(
         output,
         auto_exposure,
         preset,
+        rr_packed,
     })
+}
+
+/// The camera's view-to-clip matrix (row vectors) from the title's planes
+/// and vertical field of view, for Ray Reconstruction: none where they
+/// make no projection (vodka v0.9.0-rc.3).
+fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -> Option<[[f32; 4]; 4]> {
+    let near = planes[0].min(planes[1]);
+    let far = planes[0].max(planes[1]);
+    if !(near > 0.0 && far > near && far.is_finite() && fov > 0.01 && fov < 3.1 && aspect > 0.1 && aspect < 10.0) {
+        return None;
+    }
+    let sx = 1.0 / ((fov / 2.0).tan() * aspect);
+    let sy = 1.0 / (fov / 2.0).tan();
+    let (a, b) = if depth_inverted {
+        (near / (far - near), near * far / (far - near))
+    } else {
+        (far / (near - far), near * far / (near - far))
+    };
+    Some([[sx, 0.0, 0.0, 0.0], [0.0, sy, 0.0, 0.0], [0.0, 0.0, a, -1.0], [0.0, 0.0, b, 0.0]])
+}
+
+/// The title's reactive or composition mask as the guides' conversion
+/// reads it (`crate::rr::RrMasks`): a plain 2D texture of the render size
+/// or more, of one channel, with the view's format; none otherwise.
+fn rr_mask_format(
+    desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+    render: [u32; 2],
+) -> Option<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+        || desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        || desc.Width < u64::from(render[0])
+        || desc.Height < render[1]
+    {
+        return None;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R8_TYPELESS | DXGI_FORMAT_R8_UNORM => Some(DXGI_FORMAT_R8_UNORM),
+        DXGI_FORMAT_R16_UNORM | DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT => Some(desc.Format),
+        _ => None,
+    }
 }
 
 /// A title resource's host copy, made readable as a draw's shader view is
@@ -1855,6 +2016,77 @@ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) 
 /// What the card's time in the feature's making and evaluation goes under
 /// (`crate::cardzones`).
 pub(crate) const CARD_UPSCALING: &str = "layer: DLSS upscaling";
+
+/// A title mask moved to the compute read state for Ray Reconstruction and
+/// the SR evaluation after it, moved back to the state the title stated it
+/// in when this goes: no way out of the dispatch skips the move back.
+struct Moved<'a> {
+    list: &'a crate::host::HostList,
+    title: usize,
+    from: u32,
+    to: u32,
+}
+
+impl<'a> Moved<'a> {
+    /// `title`, stated by the title in the FidelityFX state `stated`, moved
+    /// where compute shaders read it; none where it is there already.
+    fn readable(list: &'a crate::host::HostList, title: usize, stated: u32) -> Option<Moved<'a>> {
+        (stated & crate::ffx::STATE_COMPUTE_READ == 0).then(|| {
+            let from = crate::fsr::legacy_state(stated);
+            let to = crate::fsr::legacy_state(crate::ffx::STATE_COMPUTE_READ);
+            crate::barriers::title_transition(list, title, u32::MAX, from, to);
+            Moved { list, title, from, to }
+        })
+    }
+}
+
+impl Drop for Moved<'_> {
+    fn drop(&mut self) {
+        crate::barriers::title_transition(self.list, self.title, u32::MAX, self.to, self.from);
+    }
+}
+
+/// Whether a title texture stated in the FidelityFX `state` can be moved to
+/// a read state and back: the reads (shader, copy source) together, or one
+/// other state alone; its legacy state then (vodka v0.9.0-rc.3
+/// `ffx::texture_legacy_state`).
+fn known_texture_state(state: u32) -> Option<u32> {
+    const COPY_SOURCE: u32 = 1 << 4;
+    const READS: u32 = crate::ffx::STATE_PIXEL_COMPUTE_READ | COPY_SOURCE;
+    const SINGLE: u32 = (1 << 0) | crate::ffx::STATE_UNORDERED_ACCESS | (1 << 5) | (1 << 8) | (1 << 9);
+    let readable = state != 0 && state & !READS == 0;
+    (readable || (state.is_power_of_two() && state & SINGLE != 0)).then(|| crate::fsr::legacy_state(state))
+}
+
+/// `LARP_DLSS_MASK_COMBINE`: Ray Reconstruction's reactive mask takes the
+/// title's transparency and composition mask (its glass) with its reactive
+/// mask, combined by the guides' conversion (vodka v0.9.0-rc.3; on unless
+/// `0` or `off`; read once).
+fn combine_rr_masks() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_DLSS_MASK_COMBINE"))
+}
+
+/// The masks the conversion combines, as views made by `view`: the title's
+/// reactive mask where it names one, and its glass. None (the conversion
+/// then reads the colour's highlights alone) where there is no readable
+/// glass, or the reactive mask named cannot be read: NGX then gets the
+/// title's reactive mask as it is.
+fn rr_mask_pair<T, U>(reactive: Option<T>, glass: Option<T>, view: impl Fn(T) -> Option<U>) -> Option<[Option<U>; 2]> {
+    let glass = view(glass?)?;
+    let title = match reactive {
+        Some(texture) => Some(view(texture)?),
+        None => None,
+    };
+    Some([title, Some(glass)])
+}
+
+/// The reactive mask NGX's Ray Reconstruction is given: the conversion's
+/// where it combined the title's masks, else the title's own, else the
+/// conversion's from the colour's highlights (vodka v0.9.0-rc.3).
+fn rr_reactive<T>(combined: bool, title: Option<T>, converted: Option<T>) -> Option<T> {
+    if combined { converted.or(title) } else { title.or(converted) }
+}
 
 /// `ffxDispatch(context, description)`: on an FSR context the runtime's
 /// dispatch ([`crate::fsr::dispatch`]), else DLSS evaluated where the
@@ -1957,7 +2189,24 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_depth, title_vectors) = (depth, vectors);
+    let (title_color, title_depth, title_vectors) = (color, depth, vectors);
+    if crate::rr::asked() {
+        // A camera cut: the G-buffer, hit distance and camera of the frames
+        // before it are not this picture's.
+        if reset {
+            crate::rr::gbuffer::camera_cut(crate::queue::presented() + 1);
+        }
+        if crate::rr::report_now() {
+            tracing::info!("{}", crate::rr::counts_line());
+        }
+        // Given up: its feature and guides go (each list that used them
+        // holds its own share until it has run).
+        if !crate::rr::ready() {
+            let feature = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(feature);
+            crate::rr::release_guides();
+        }
+    }
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
@@ -2050,6 +2299,222 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
         let raw = list.list.as_raw();
         let wanted_render = [ctx.max_render[0].max(render[0]), ctx.max_render[1].max(render[1])];
+        // Ray Reconstruction first, where it is asked and can take this
+        // dispatch (`crate::rr`); SR below otherwise, as without it. The
+        // title's reactive mask is made readable once for both and moved
+        // back when the dispatch is done (`Moved`).
+        let mut mask_moved = None;
+        let rr_auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
+        // A feature NGX refused for this very ask is not asked again, and
+        // the guides are not converted for nothing.
+        let rr_refused = crate::rr::packed_guides().is_some_and(|packed| {
+            *ctx.rr_refused.lock().unwrap_or_else(|e| e.into_inner()) == Some((wanted_render, upscale, rr_auto_exposure, packed))
+        });
+        if rr_refused && crate::rr::ready() {
+            crate::rr::creation_failed();
+        }
+        if crate::rr::ready() && !rr_refused {
+            if let Mask::Pass { moved: true } = mask {
+                mask_moved = Moved::readable(list, mask_title as usize, reactive.state);
+            }
+            let auto_exposure = rr_auto_exposure;
+            let title_mask = match mask {
+                Mask::Pass { .. } => input_resource(list, mask_title),
+                _ => None,
+            };
+            // The colour feeds the conversion's own reactive mask, where the
+            // title's masks go to DLSS at all.
+            let color_res = (mask != Mask::Off).then(|| crate::resource::host_resource(title_color)).flatten();
+            // The title's glass, combined with its reactive mask where both
+            // are readable: made readable for the conversion only. Not where
+            // it is a format alias (its host copy is the alias's copy, in no
+            // state the title states) or in a state the move back could not
+            // restore.
+            let glass_title = composition.resource as This;
+            let glass_wanted = mask != Mask::Off
+                && combine_rr_masks()
+                && !glass_title.is_null()
+                && glass_title != mask_title
+                && known_texture_state(composition.state).is_some()
+                && crate::resource::alias_of(glass_title).is_none()
+                && crate::resource::host_resource(glass_title).is_some();
+            let glass_moved = glass_wanted.then(|| Moved::readable(list, glass_title as usize, composition.state)).flatten();
+            let glass = glass_wanted.then(|| input_resource(list, glass_title)).flatten();
+            let masks = rr_mask_pair(title_mask, glass, |texture| {
+                // SAFETY: a live host texture.
+                let format = rr_mask_format(&unsafe { texture.GetDesc() }, render)?;
+                Some((texture.clone(), format))
+            });
+            let combined = masks.is_some();
+            let guides = crate::rr::gather(list, render, ctx.flags, color_res, &masks.unwrap_or_default());
+            // Only the conversion reads the glass.
+            drop(glass_moved);
+            if let Some(guides) = guides {
+                let asked = (wanted_render, upscale, auto_exposure, guides.packed);
+                let mut made_here = false;
+                let (feature, old) = {
+                    let mut slot = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner());
+                    let fits = slot.as_ref().is_some_and(|f| {
+                        f.output == upscale
+                            && render[0] <= f.render[0]
+                            && render[1] <= f.render[1]
+                            && (f.auto_exposure || !auto_exposure)
+                            && f.rr_packed == Some(guides.packed)
+                    });
+                    let mut refused = ctx.rr_refused.lock().unwrap_or_else(|e| e.into_inner());
+                    if fits {
+                        (slot.clone(), None)
+                    } else if *refused == Some(asked) {
+                        (None, slot.take())
+                    } else {
+                        made_here = true;
+                        crate::cardzones::own(list, CARD_UPSCALING);
+                        let made = {
+                            let _held = lock();
+                            make_feature(
+                                ngx,
+                                ctx,
+                                raw,
+                                wanted_render,
+                                upscale,
+                                auto_exposure,
+                                crate::rr::preset(),
+                                Some(guides.packed),
+                            )
+                        };
+                        *refused = made.is_none().then_some(asked);
+                        let feature = made.map(Arc::new);
+                        let old = std::mem::replace(&mut *slot, feature.clone());
+                        (feature, old)
+                    }
+                };
+                // The context's share of a feature replaced goes outside the lock.
+                drop(old);
+                match feature {
+                    None => {
+                        if made_here || guides.converted {
+                            // The conversion's or NGX's heaps, root signature
+                            // and pipeline: the title's next draw sets its own.
+                            state.after_foreign(list);
+                        }
+                        crate::rr::creation_failed();
+                    }
+                    Some(feature) => {
+                        crate::cardzones::own(list, "layer: upscaler (DLSS Ray Reconstruction)");
+                        let sharpened = crate::sharpen::prepare(out, ctx.flags & FFX_HDR != 0);
+                        let dlss_out = match &sharpened {
+                            Some(p) => {
+                                list.keep(p.target());
+                                p.target().as_raw()
+                            }
+                            None => out,
+                        };
+                        let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+                        let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
+                        let fov: f32 = read(desc, 0x1A4);
+                        let world_to_view = guides.view.map(|v| v.world_to_view);
+                        let view_to_clip = view_to_clip(
+                            planes,
+                            fov,
+                            render[0] as f32 / render[1].max(1) as f32,
+                            ctx.flags & FFX_DEPTH_INVERTED != 0,
+                        );
+                        let reactive_in = rr_reactive(
+                            combined,
+                            title_mask.map(ID3D12Resource::as_raw),
+                            guides.reactive.as_ref().map(ID3D12Resource::as_raw),
+                        );
+                        let raw_of = |r: &Option<ID3D12Resource>| r.as_ref().map_or(std::ptr::null_mut(), ID3D12Resource::as_raw);
+                        crate::cardzones::own(list, CARD_UPSCALING);
+                        let (result, rr_reset) = {
+                            let _held = lock();
+                            let reset = feature.history.needs_reset(dispatch, reset);
+                            map.set_resource(c"Color", color);
+                            map.set_resource(c"Output", dlss_out);
+                            map.set_resource(c"Depth", depth);
+                            map.set_resource(c"MotionVectors", vectors);
+                            map.set_resource(c"ExposureTexture", exposure.unwrap_or(std::ptr::null_mut()));
+                            map.set_resource(c"DLSS.Input.DiffuseAlbedo", guides.albedo.as_raw());
+                            map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
+                            map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
+                            map.set_resource(c"GBuffer.Roughness", raw_of(&guides.roughness));
+                            map.set_resource(c"DLSSD.SpecularHitDistance", raw_of(&guides.hit));
+                            map.set_resource(c"GBuffer.SpecularMvec", raw_of(&guides.specular_mv));
+                            if mask != Mask::Off {
+                                map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", reactive_in.unwrap_or(std::ptr::null_mut()));
+                            }
+                            // The map keeps the pointers; both matrices live until NGX returns.
+                            map.set_pointer(
+                                c"WorldToViewMatrix",
+                                world_to_view.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()),
+                            );
+                            map.set_pointer(
+                                c"ViewToClipMatrix",
+                                view_to_clip.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()),
+                            );
+                            map.set_f32(c"Jitter.Offset.X", jitter[0]);
+                            map.set_f32(c"Jitter.Offset.Y", jitter[1]);
+                            map.set_f32(c"MV.Scale.X", if scale[0] == 0.0 { 1.0 } else { scale[0] });
+                            map.set_f32(c"MV.Scale.Y", if scale[1] == 0.0 { 1.0 } else { scale[1] });
+                            map.set_i32(c"Reset", i32::from(reset));
+                            map.set_f32(c"Sharpness", 0.0);
+                            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+                            map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+                            map.set_f32(
+                                c"DLSS.Pre.Exposure",
+                                if pre_exposure.is_finite() && pre_exposure > 0.0 { pre_exposure } else { 1.0 },
+                            );
+                            map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+                            map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+                            // SAFETY: an open host list, a live feature, its map and guides the list keeps.
+                            let result =
+                                unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+                            feature.history.evaluated(dispatch, result);
+                            // Nothing of ours is pointed at once NGX has returned.
+                            map.set_pointer(c"WorldToViewMatrix", std::ptr::null());
+                            map.set_pointer(c"ViewToClipMatrix", std::ptr::null());
+                            (result, reset)
+                        };
+                        // NGX left the list in a state of its own.
+                        state.after_foreign(list);
+                        // The list's run needs the feature and the guides.
+                        list.hold(Box::new(feature));
+                        if succeeded(result) {
+                            drop(mask_moved);
+                            crate::rr::took(true);
+                            crate::rr::eval_succeeded();
+                            EVALUATED.fetch_add(1, Relaxed);
+                            RESETS.fetch_add(u64::from(rr_reset), Relaxed);
+                            code = FFX_OK;
+                            if let Some(prepared) = sharpened {
+                                crate::sharpen::record(list, state, prepared);
+                            }
+                            crate::dlssfg::dispatched(
+                                list,
+                                title_list,
+                                &crate::dlssfg::Dispatched {
+                                    depth: title_depth,
+                                    vectors: title_vectors,
+                                    render,
+                                    upscale,
+                                    vectors_scale: scale,
+                                    jitter,
+                                    reset: rr_reset,
+                                    planes,
+                                    fov,
+                                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
+                                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
+                                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                                },
+                            );
+                            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+                            return;
+                        }
+                        crate::rr::eval_failed(result);
+                    }
+                }
+            }
+        }
         // The feature for these sizes, made on this list if it is not yet.
         // NGX's creation records into the list (`make_feature`), failed or
         // not: the list's state is NGX's from then on.
@@ -2079,7 +2544,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, preset)
+                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, preset, None)
                 };
                 if made.is_none() && preset != ngx.preset && !RAIN_REFUSED.swap(true, Relaxed) {
                     tracing::warn!(
@@ -2118,9 +2583,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         };
         // The mask readable for the evaluation where the title states it
         // otherwise, as `crate::fsr` moves it, and back right after: no
-        // return between the two.
+        // return between the two (moved already, where Ray Reconstruction
+        // was tried: `mask_moved` moves it back).
         let moved = match mask {
-            Mask::Pass { moved: true } => {
+            Mask::Pass { moved: true } if mask_moved.is_none() => {
                 let from = crate::fsr::legacy_state(reactive.state);
                 let to = crate::fsr::legacy_state(crate::ffx::STATE_COMPUTE_READ);
                 crate::barriers::title_transition(list, mask_title as usize, u32::MAX, from, to);
@@ -2181,6 +2647,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if let Some((from, to)) = moved {
             crate::barriers::title_transition(list, mask_title as usize, u32::MAX, to, from);
         }
+        drop(mask_moved);
         if mask_input.is_some() {
             if succeeded(result) {
                 MASK_PASSED.fetch_add(1, Relaxed);
@@ -2197,6 +2664,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // The list's run needs the feature: released only after it.
         list.hold(Box::new(feature));
         if succeeded(result) {
+            if crate::rr::asked() {
+                crate::rr::took(false);
+            }
             EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(reset), Relaxed);
             code = FFX_OK;
@@ -2427,4 +2897,153 @@ pub(crate) fn report(frames: f64) {
         RELEASED.load(Relaxed),
         FORCED.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod rr_tests {
+    use super::{known_texture_state, rr_mask_format, rr_mask_pair, rr_reactive, rr_status, view_to_clip};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    /// `[x, y, z, 1] * m` (row vectors), then divided by w.
+    fn project(m: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+        let v = [p[0], p[1], p[2], 1.0];
+        let c: [f32; 4] = std::array::from_fn(|j| (0..4).map(|i| v[i] * m[i][j]).sum());
+        [c[0] / c[3], c[1] / c[3], c[2] / c[3]]
+    }
+
+    #[test]
+    fn view_to_clip_puts_near_and_far_at_the_depths_of_each_convention() {
+        let (near, far) = (0.5f32, 2000.0f32);
+        let fov = std::f32::consts::FRAC_PI_2;
+        // The camera looks down -z: a point on its axis at the near plane, at the far one.
+        let at_near = [0.0, 0.0, -near];
+        let at_far = [0.0, 0.0, -far];
+        let plain = view_to_clip([near, far], fov, 1.0, false).unwrap();
+        assert!(project(&plain, at_near)[2].abs() < 1e-5);
+        assert!((project(&plain, at_far)[2] - 1.0).abs() < 1e-4);
+        let inverted = view_to_clip([near, far], fov, 1.0, true).unwrap();
+        assert!((project(&inverted, at_near)[2] - 1.0).abs() < 1e-5);
+        assert!(project(&inverted, at_far)[2].abs() < 1e-4);
+        // The planes in either order.
+        assert_eq!(view_to_clip([far, near], fov, 1.0, true), Some(inverted));
+    }
+
+    #[test]
+    fn view_to_clip_spans_the_field_of_view() {
+        // 90 degrees: a point 45 degrees off the axis is at the edge; the
+        // width spans `aspect` times as much.
+        let m = view_to_clip([0.1, 100.0], std::f32::consts::FRAC_PI_2, 2.0, true).unwrap();
+        let edge = project(&m, [2.0, 1.0, -1.0]);
+        assert!((edge[0] - 1.0).abs() < 1e-5 && (edge[1] - 1.0).abs() < 1e-5, "{edge:?}");
+        assert!((m[1][1] - 1.0).abs() < 1e-6 && (m[0][0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn view_to_clip_refuses_what_makes_no_projection() {
+        let fov = 1.0;
+        for (planes, fov, aspect) in [
+            ([0.0, 100.0], fov, 1.7),
+            ([-1.0, 100.0], fov, 1.7),
+            ([5.0, 5.0], fov, 1.7),
+            ([0.1, f32::INFINITY], fov, 1.7),
+            ([0.1, f32::NAN], fov, 1.7),
+            ([0.1, 100.0], 0.0, 1.7),
+            ([0.1, 100.0], 3.2, 1.7),
+            ([0.1, 100.0], fov, 0.05),
+            ([0.1, 100.0], fov, 11.0),
+        ] {
+            assert_eq!(view_to_clip(planes, fov, aspect, false), None, "{planes:?} {fov} {aspect}");
+        }
+    }
+
+    #[test]
+    fn rr_status_says_where_the_runtime_is_or_why_not() {
+        let found = || Some(("beside larp.exe (E:\\x\\nvngx_dlssd.dll)".to_owned(), Some([310, 5, 2, 0])));
+        assert_eq!(
+            rr_status(Some(1), Some(1), found()).unwrap(),
+            "nvngx_dlssd.dll 310.5.2.0 beside larp.exe (E:\\x\\nvngx_dlssd.dll)"
+        );
+        let unread = rr_status(Some(1), None, Some(("in the working folder (x)".to_owned(), None))).unwrap();
+        assert!(unread.contains("version not read"), "{unread}");
+        let missing = rr_status(Some(1), None, None).unwrap_err();
+        assert!(missing.starts_with("NGX has Ray Reconstruction but no nvngx_dlssd.dll"), "{missing}");
+        let refused = rr_status(Some(0), Some(0xBAD0_0004u32 as i32), found()).unwrap_err();
+        assert!(refused.contains("SuperSamplingDenoising.Available Some(0)") && refused.contains("FeatureNotFound"), "{refused}");
+        let unknown = rr_status(None, None, None).unwrap_err();
+        assert!(unknown.contains("Available None") && unknown.contains("not given"), "{unknown}");
+    }
+
+    fn texture(format: DXGI_FORMAT, width: u64, height: u32) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_mask_is_read_through_a_one_channel_view_of_the_render_size() {
+        let render = [1280, 720];
+        assert_eq!(rr_mask_format(&texture(DXGI_FORMAT_R8_TYPELESS, 1280, 720), render), Some(DXGI_FORMAT_R8_UNORM));
+        assert_eq!(rr_mask_format(&texture(DXGI_FORMAT_R8_UNORM, 1920, 1080), render), Some(DXGI_FORMAT_R8_UNORM));
+        for format in [DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R32_FLOAT] {
+            assert_eq!(rr_mask_format(&texture(format, 1280, 720), render), Some(format));
+        }
+        assert_eq!(rr_mask_format(&texture(DXGI_FORMAT_R8_UINT, 1280, 720), render), None);
+        assert_eq!(rr_mask_format(&texture(DXGI_FORMAT_R8G8B8A8_UNORM, 1280, 720), render), None);
+        assert_eq!(rr_mask_format(&texture(DXGI_FORMAT_R8_UNORM, 1279, 720), render), None);
+        assert_eq!(rr_mask_format(&texture(DXGI_FORMAT_R8_UNORM, 1280, 719), render), None);
+        let array = D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..texture(DXGI_FORMAT_R8_UNORM, 1280, 720) };
+        assert_eq!(rr_mask_format(&array, render), None);
+        let hidden = D3D12_RESOURCE_DESC {
+            Flags: D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE,
+            ..texture(DXGI_FORMAT_R8_UNORM, 1280, 720)
+        };
+        assert_eq!(rr_mask_format(&hidden, render), None);
+    }
+
+    #[test]
+    fn the_masks_are_combined_only_with_readable_glass_and_a_readable_reactive_mask() {
+        let view = |format: Option<DXGI_FORMAT>| format.and_then(|f| rr_mask_format(&texture(f, 1280, 720), [1280, 720]));
+        let (title, glass, unreadable) =
+            (Some(Some(DXGI_FORMAT_R16_FLOAT)), Some(Some(DXGI_FORMAT_R8_UNORM)), Some(Some(DXGI_FORMAT_R8_UINT)));
+        assert_eq!(rr_mask_pair(title, glass, view), Some([Some(DXGI_FORMAT_R16_FLOAT), Some(DXGI_FORMAT_R8_UNORM)]));
+        assert_eq!(rr_mask_pair(None, glass, view), Some([None, Some(DXGI_FORMAT_R8_UNORM)]));
+        assert_eq!(rr_mask_pair(title, None, view), None, "no glass: nothing to combine");
+        assert_eq!(rr_mask_pair(title, unreadable, view), None);
+        assert_eq!(rr_mask_pair(unreadable, glass, view), None, "a reactive mask named is never dropped for glass");
+    }
+
+    #[test]
+    fn ngx_gets_the_combined_mask_else_the_titles_else_the_highlights() {
+        assert_eq!(rr_reactive(true, Some("title"), Some("converted")), Some("converted"));
+        assert_eq!(rr_reactive(true, Some("title"), None), Some("title"));
+        assert_eq!(rr_reactive(false, Some("title"), Some("converted")), Some("title"));
+        assert_eq!(rr_reactive(false, None, Some("converted")), Some("converted"));
+        assert_eq!(rr_reactive::<&str>(false, None, None), None);
+    }
+
+    #[test]
+    fn only_states_the_move_back_can_restore_are_moved() {
+        // D3D12's legacy states: NON_PIXEL_SHADER_RESOURCE 0x40, PIXEL_SHADER_RESOURCE 0x80,
+        // COPY_SOURCE 0x800, UNORDERED_ACCESS 0x8, RENDER_TARGET 0x4, COMMON 0.
+        let (common, unordered, compute, pixel, copy_source, render_target, indirect) =
+            (1 << 0, 1 << 1, 1 << 2, 1 << 3, 1 << 4, 1 << 8, 1 << 6);
+        assert_eq!(known_texture_state(compute), Some(0x40));
+        assert_eq!(known_texture_state(compute | pixel), Some(0xC0));
+        assert_eq!(known_texture_state(compute | copy_source), Some(0x840));
+        assert_eq!(known_texture_state(unordered), Some(0x8));
+        assert_eq!(known_texture_state(render_target), Some(0x4));
+        assert_eq!(known_texture_state(common), Some(0));
+        assert_eq!(known_texture_state(0), None);
+        assert_eq!(known_texture_state(indirect), None);
+        assert_eq!(known_texture_state(unordered | render_target), None);
+        assert_eq!(known_texture_state(compute | unordered), None);
+    }
 }

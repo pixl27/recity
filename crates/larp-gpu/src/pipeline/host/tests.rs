@@ -431,3 +431,19 @@ fn a_hair_resolve_pipeline_is_known_by_its_first_program() {
     assert!(!super::ByProgram::of(Some("9a33a94e28209a2f"), None).hair_resolve);
     assert!(!super::ByProgram::of(None, None).hair_resolve);
 }
+
+/// vodka v0.9.0-rc.3: Ray Reconstruction reads the camera from one program's
+/// constants and the hit distance from another's table (`crate::rr`).
+#[test]
+fn ray_reconstructions_two_programs_are_known_by_their_first_program() {
+    for base in [None, Some((0, 0))] {
+        let view = super::ByProgram::of(Some("71883e40620a567a"), base);
+        assert!(view.rr_view && !view.rr_hit_distance);
+        let hit = super::ByProgram::of(Some("63381c3250b287fa"), base);
+        assert!(hit.rr_hit_distance && !hit.rr_view);
+    }
+    for other in [Some("1c8165626a581de4"), Some("0000000000000000"), None] {
+        let p = super::ByProgram::of(other, None);
+        assert!(!p.rr_view && !p.rr_hit_distance, "{other:?}");
+    }
+}
