@@ -8181,6 +8181,10 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        // Ahead of the arguments' refresh, any clamp and the fetch.
+        if needs_window_mask_wait(p.stages.iter().map(|s| (s.shader.stage, s.shader.hash.as_str())), window_fence_enabled) {
+            crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
+        }
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -8310,6 +8314,36 @@ impl State {
         }
         Prepare::Ready
     }
+}
+
+/// `PS_DistantWindowEmissivesDeferred`: its indirect draws read arguments and
+/// instances that the distant window culling dispatch wrote (vodka #3340:
+/// windows stay white or flash at night).
+const WINDOW_MASK_PIXEL: &str = "a09dcf112c9345a7";
+
+/// Whether an indirect execution by `stages` (stage, title hash) needs
+/// [`crate::barriers::Wait::WindowMask`] ahead of it: for the one program;
+/// no other execution asks the switch. vodka v0.9.0-rc.3 ae220087f, from
+/// #4360 by BUZZARDGTA, the barrier's design by Obuk0.
+#[inline]
+fn needs_window_mask_wait<'a>(mut stages: impl Iterator<Item = (&'a str, &'a str)>, enabled: impl FnOnce() -> bool) -> bool {
+    stages.any(|(stage, hash)| stage == "pixel" && hash == WINDOW_MASK_PIXEL) && enabled()
+}
+
+fn window_fence_setting(value: Option<&str>) -> bool {
+    value.map(str::trim) != Some("0")
+}
+
+/// `LARP_WINDOW_FENCE` (on unless `0`): the distant windows' draws wait for
+/// their culling. Read once, at the first such draw.
+#[cold]
+fn window_fence_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = window_fence_setting(std::env::var("LARP_WINDOW_FENCE").ok().as_deref());
+        tracing::info!(on, "distant windows: a barrier before their indirect draws (LARP_WINDOW_FENCE, 0 turns it off)");
+        on
+    })
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a
@@ -9324,6 +9358,35 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_fence_is_on_unless_zero() {
+        for on in [None, Some(""), Some("1"), Some("off"), Some("unknown")] {
+            assert!(window_fence_setting(on), "{on:?}");
+        }
+        for off in ["0", " 0 \n"] {
+            assert!(!window_fence_setting(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_distant_window_pixel_program_waits_and_nothing_else_asks_the_switch() {
+        for geometry in ["vertex", "mesh"] {
+            let stages = [(geometry, "1111111111111111"), ("pixel", "a09dcf112c9345a7")];
+            assert!(needs_window_mask_wait(stages.into_iter(), || true));
+            assert!(!needs_window_mask_wait(stages.into_iter(), || false));
+        }
+        let others: [&[(&str, &str)]; 5] = [
+            &[],
+            &[("compute", "a09dcf112c9345a7")],
+            &[("mesh", "a09dcf112c9345a7"), ("pixel", "0000000000000000")],
+            &[("vertex", "1111111111111111"), ("pixel", "a09dcf112c9345a6")],
+            &[("vertex", "a09dcf112c9345a7")],
+        ];
+        for stages in others {
+            assert!(!needs_window_mask_wait(stages.iter().copied(), || panic!("switch asked for {stages:?}")));
+        }
+    }
 
     #[test]
     fn single_slots_are_taken_in_order_from_the_current_heap() {
