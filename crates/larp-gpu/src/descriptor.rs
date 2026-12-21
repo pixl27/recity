@@ -66,9 +66,49 @@ pub(crate) struct Heap {
     memory: Option<Memory>,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
-    /// 3); slots written before wait in `pending`.
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
-    pending: std::sync::Mutex<Vec<u32>>,
+    /// 3); slots written before wait in `pending`. A making that failed
+    /// is tried again later, with the writes that waited kept
+    /// ([`PendingWrites`]).
+    host: std::sync::OnceLock<host::HostHeap>,
+    pending: std::sync::Mutex<PendingWrites>,
+}
+
+/// The slots written before a heap's host heap is made, replayed from their
+/// records when it is ([`Heap::host`]).
+#[derive(Default)]
+struct PendingWrites {
+    slots: Vec<u32>,
+    retry: Option<Box<HeapRetry>>,
+}
+
+/// After a host heap's making failed (the host short of memory): the slots
+/// already waiting, so that one written again is not queued twice (the
+/// replay reads each slot's record as it is then), and when to try again.
+struct HeapRetry {
+    seen: std::collections::HashSet<u32>,
+    next: std::time::Instant,
+}
+
+impl PendingWrites {
+    /// The making failed at `now`: one more try at once, then at most one a
+    /// second, not a device call per draw.
+    fn failed(&mut self, now: std::time::Instant) {
+        if let Some(retry) = &mut self.retry {
+            retry.next = now + std::time::Duration::from_secs(1);
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            self.slots.retain(|&i| seen.insert(i));
+            self.retry = Some(Box::new(HeapRetry { seen, next: now }));
+        }
+    }
+
+    /// Slots `range` were written before the host heap is made.
+    fn queue(&mut self, range: std::ops::Range<u32>) {
+        match &mut self.retry {
+            Some(retry) => self.slots.extend(range.filter(|&i| retry.seen.insert(i))),
+            None => self.slots.extend(range),
+        }
+    }
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -86,26 +126,58 @@ impl Heap {
     /// Made late because a host view heap the size of the title's
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
+        self.host_with(std::time::Instant::now, host::HostHeap::new)
+    }
+
+    /// [`Heap::host`] for a slot's release (`view_slot_freed`,
+    /// `view_slot_returning`): the record is cleared before, so if a making
+    /// is replaying the waiting slots now and read the old record, this
+    /// waits for its publication and the release reaches the new host heap.
+    /// Makes nothing itself.
+    fn host_after_replay(&self) -> Option<&host::HostHeap> {
+        if let Some(host) = self.host.get() {
+            return Some(host);
+        }
+        let _pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        self.host.get()
+    }
+
+    /// [`Heap::host`] with the clock and the making given. A making that
+    /// fails publishes nothing: the writes that waited stay for the next
+    /// try, one at once and then at most one a second (vodka v0.9.0-rc.3
+    /// 3bf6b1258; a failure was kept for the run, and every draw of the
+    /// heap bound without it).
+    fn host_with(
+        &self,
+        now: impl Fn() -> std::time::Instant,
+        make: impl FnOnce(bool, u32) -> Option<host::HostHeap>,
+    ) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_ref();
+            return Some(h);
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        // A recorder can take the fast path as soon as the OnceLock is
-        // initialized. Publish only after replaying the queued writes.
-        self.host
-            .get_or_init(|| {
-                let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
-                    h.mirror(i, self.start + u64::from(i) * step, false);
-                }
-                Some(h)
-            })
-            .as_ref()
+        // Another recorder may have published while this one waited.
+        if let Some(h) = self.host.get() {
+            return Some(h);
+        }
+        let step = u64::from(increment(self.desc.kind)?);
+        if pending.retry.as_ref().is_some_and(|retry| now() < retry.next) {
+            return None;
+        }
+        let Some(h) = make(self.samplers(), self.desc.count) else {
+            pending.failed(now());
+            return None;
+        };
+        for i in std::mem::take(&mut *pending).slots {
+            h.mirror(i, self.start + u64::from(i) * step, false);
+        }
+        // A recorder takes the fast path as soon as the OnceLock is
+        // initialized: published under the lock, after the replay.
+        Some(self.host.get_or_init(|| h))
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -211,19 +283,15 @@ fn with_host_range(heap: &Heap, first: u32, count: u32, f: impl FnOnce(&host::Ho
     // waited were replayed, [`Heap::host`]): nothing waits, and the lock
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
-        if let Some(host) = host {
-            f(host);
-        }
+        f(host);
         return;
     }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        None => pending.extend(first..first + count),
+        None => pending.queue(first..first + count),
         Some(host) => {
             drop(pending);
-            if let Some(host) = host {
-                f(host);
-            }
+            f(host);
         }
     }
 }
@@ -298,7 +366,7 @@ pub fn view_slot_freeing(handle: u64) {
 /// shaders pick by index) is told the slot changed.
 pub fn view_slot_freed(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
+        && let Some(host) = heap.host_after_replay()
     {
         host.buffer_slot_freed(index);
     }
@@ -318,7 +386,7 @@ pub fn view_slot_freed(handle: u64) {
 /// here, so in other slots, and the old targets' memory stayed.
 pub(crate) fn view_slot_returning(handle: u64) {
     if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
+        && let Some(host) = heap.host_after_replay()
         && host.keeps(index)
     {
         mirror_now(handle);
@@ -361,8 +429,8 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
         return false;
     };
     match heap.host.get() {
-        Some(Some(host)) => host.unmake_shown(index, handle, texture),
-        _ => false,
+        Some(host) => host.unmake_shown(index, handle, texture),
+        None => false,
     }
 }
 
@@ -372,7 +440,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     if heaps.iter().any(|&(_, _, h)| h == heap)
         // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+        && let Some(host) = unsafe { &*(heap as *const Heap) }.host.get()
     {
         host.release(first, n);
     }
@@ -384,7 +452,7 @@ impl Drop for Heap {
         shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse. Drop them before this heap's fields go.
-        if let Some(Some(host)) = self.host.get() {
+        if let Some(host) = self.host.get() {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
         }
@@ -1273,7 +1341,7 @@ pub(crate) fn make_waiting() {
                 Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
                 _ => false,
             };
-            if same && let Some(Some(host)) = heap.host.get() {
+            if same && let Some(host) = heap.host.get() {
                 host.mirror(index, handle, true);
             }
         }
@@ -1354,11 +1422,58 @@ static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64:
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
-/// The stripe of the record at `handle`: by its 32-byte slot, the slot's
+/// The stripe of the record at `handle`: by its 32-byte slot (or with
+/// coarse stripes its 256-byte group, [`stripe_shift`]), the slot's
 /// 4096-slot page and the page's 4096-page group mixed in.
+#[inline]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    let slot = (handle >> 5) as usize;
+    let slot = (handle >> (5 + stripe_shift())) as usize;
     &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
+}
+
+/// With coarse stripes, eight 32-byte view slots (sixteen samplers) in a
+/// row share one stripe, and a copy of a run of them counts one write per
+/// group ([`copy_simple`]) instead of one per slot.
+const COARSE_STRIPE_SHIFT: u32 = 3;
+
+/// `LARP_DESCRIPTOR_COARSE_STRIPES`: on unless `0` or `off` (vodka
+/// v0.9.0-rc.3 e0a93bd43, its default from c4a876352); off, a stripe per
+/// 32-byte slot as before. One answer for the run (a `OnceLock`, asked
+/// first at the first heap's making for its line at start): every writer
+/// and reader takes the same stripes. Safe to share since no writer reads
+/// or waits for a record while its guard is held ([`writing`]'s callers:
+/// `write_words`, [`copy_simple`], `crate::slotfree::defer`).
+#[inline]
+fn stripe_shift() -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if crate::perf_flags::env_bool(&ON, "LARP_DESCRIPTOR_COARSE_STRIPES", "descriptor stripes by groups of 256 bytes") {
+        COARSE_STRIPE_SHIFT
+    } else {
+        0
+    }
+}
+
+/// The runs of a copy of `count` slots of `step` bytes to `dst` that lie
+/// in one group of `group` bytes (a power of two: a stripe's span), as
+/// (first slot, slots), in the copy's order: from the last slot back with
+/// `back`, a run then being its first slot and the ones below it. A slot's
+/// group is its first byte's, as for [`stripe`].
+fn stripe_runs(dst: u64, count: u32, step: u64, back: bool, group: u64) -> impl Iterator<Item = (u32, u32)> {
+    debug_assert!(group.is_power_of_two() && step != 0);
+    let mut left = count;
+    std::iter::from_fn(move || {
+        if left == 0 {
+            return None;
+        }
+        let first = if back { left - 1 } else { count - left };
+        let handle = dst + u64::from(first) * step;
+        let start = handle & !(group - 1);
+        // The slots of the group from `first` on in the copy's direction.
+        let n = if back { (handle - start) / step + 1 } else { (start + group - handle).div_ceil(step) };
+        let n = left.min(n.min(u64::from(u32::MAX)) as u32);
+        left -= n;
+        Some((first, n))
+    })
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1393,14 +1508,35 @@ pub(crate) fn writing(handle: u64) -> Writing {
 /// still backing off to 1 ms when a writer is genuinely preempted.
 const READ_SPINS: u32 = 2048;
 
+/// Yields (`SwitchToThread`) among the [`READ_SPINS`] of a contended read,
+/// in their second half: chances for a writer preempted on the reader's
+/// processor to finish before the 1 ms sleep.
+const READ_YIELDS: u32 = 4;
+
+/// `LARP_DESC_READ_YIELD`: on unless `0` or `off` (vodka v0.9.0-rc.3
+/// 7a8122238).
+fn read_yield() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_DESC_READ_YIELD", "contended descriptor reads yield before sleeping")
+}
+
+/// Whether the spin after `done` spins of a contended read yields instead
+/// ([`READ_YIELDS`]); the switch is asked only there.
+#[inline]
+fn yield_on_retry(done: u32) -> bool {
+    const FROM: u32 = READ_SPINS / 2;
+    const EVERY: u32 = (READ_SPINS - FROM) / READ_YIELDS;
+    done >= FROM && (done - FROM).is_multiple_of(EVERY) && read_yield()
+}
+
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
-    use read_tests::{read_words, sleep, spin_loop};
+    use read_tests::{read_words, sleep, spin_loop, yield_now};
     #[cfg(not(test))]
-    use std::{hint::spin_loop, thread::sleep};
+    use std::{hint::spin_loop, thread::sleep, thread::yield_now};
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
@@ -1425,10 +1561,17 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
             again = true;
         }
         // A preempted lower-priority writer needs a runnable CPU to finish.
-        // Yielding only to other runnable peers can keep all cores busy.
+        // Yielding only to other runnable peers can keep all cores busy: so
+        // the sleep at the end. The few yields before it are for a writer
+        // preempted on this very processor ([`READ_YIELDS`]).
         if spins_left > 0 {
+            let done = READ_SPINS - spins_left;
             spins_left -= 1;
-            spin_loop();
+            if yield_on_retry(done) {
+                yield_now();
+            } else {
+                spin_loop();
+            }
         } else {
             sleep(std::time::Duration::from_millis(1));
         }
@@ -1792,6 +1935,9 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             return;
         }
+        // (A count of diagnostics builds: its lookup takes the resource
+        // address locks, which release builds skip.)
+        #[cfg(feature = "diagnostics")]
         crate::texevents::left(&view);
         placed_record(handle, view);
     }
@@ -1841,18 +1987,15 @@ fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
         return f();
     };
     if let Some(host) = heap.host.get() {
-        return match host {
-            Some(host) => host.apart(index, f),
-            None => f(),
-        };
+        return host.apart(index, f);
     }
     let pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
-        Some(Some(host)) => {
+        Some(host) => {
             drop(pending);
             host.apart(index, f)
         }
-        _ => f(),
+        None => f(),
     }
 }
 
@@ -1890,7 +2033,7 @@ fn placed_record(handle: u64, view: View) {
     // title's create always makes the slot, as every create did when the
     // padding made each record new.
     if let Some((heap, index)) = shader_slot(handle)
-        && let Some(Some(host)) = heap.host.get()
+        && let Some(host) = heap.host.get()
     {
         host.remake(index, handle, host::By::Write);
         return;
@@ -1922,11 +2065,27 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
+        let copy_slot = |i: u32| {
+            let at = u64::from(i) * step;
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+        };
+        if stripe_shift() != 0 && matches!(kind, VIEWS_KIND | SAMPLERS) && count > 1 && step != 0 {
+            // With coarse stripes, one write counted per group of slots
+            // that share a stripe, in the same order (the guard ends
+            // before the next group's; nothing in it reads a record).
+            for (first, n) in stripe_runs(dst, count, step, back, 32 << stripe_shift()) {
+                let _writing = writing(dst + u64::from(first) * step);
+                for k in 0..n {
+                    copy_slot(if back { first - k } else { first + k });
+                }
+            }
+        } else {
+            for k in 0..count {
+                let i = if back { count - 1 - k } else { k };
+                let _writing = writing(dst + u64::from(i) * step);
+                copy_slot(i);
+            }
         }
         // One heap lookup for the run where one heap holds all of it, not
         // one per slot (vodka v0.8.0 ed4d78beb).
@@ -2050,6 +2209,11 @@ pub(crate) extern "system" fn create_heap(
     // trips over this.
     let placed = placement.address != 0 && placement.size == size;
     tracing::debug!(?desc, placed, "descriptor heap: created");
+    // (Read at the first heap for their lines at start; the yield asked
+    // again only by contended reads, the stripes' span at every record's
+    // read and write.)
+    read_yield();
+    stripe_shift();
     let (start, memory) = if placed {
         (placement.address, None)
     } else {
@@ -2106,7 +2270,10 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{ENDED_LOG, SHAPES, due, ended_from, fill_text, increment, increment_shift, log_ended, normalize_placed_desc, shape_of, stripe};
+    use super::{
+        ENDED_LOG, SAMPLERS, SHAPES, VIEWS_KIND, copy_simple, due, ended_from, fill_text, increment, increment_shift, log_ended,
+        normalize_placed_desc, shape_of, stripe, stripe_runs, stripe_shift,
+    };
 
     /// A run is one heap's from its first slot only when the first heap
     /// that meets it holds all of it, of the run's kind, from a slot's
@@ -2149,7 +2316,63 @@ mod tests {
         let heap = test_view_heap();
         with_host_range(&heap, 2, 4, |_| panic!("no host heap yet"));
         with_host_range(&heap, 9, 1, |_| panic!("no host heap yet"));
-        assert_eq!(*heap.pending.lock().unwrap(), vec![2, 3, 4, 5, 9]);
+        assert_eq!(heap.pending.lock().unwrap().slots, vec![2, 3, 4, 5, 9]);
+    }
+
+    /// vodka v0.9.0-rc.3 3bf6b1258: a failed making publishes nothing and
+    /// keeps the writes that waited; each later ask tries again.
+    #[test]
+    fn a_failed_host_heap_making_keeps_the_waiting_writes_for_a_retry() {
+        use super::{test_view_heap, with_host_range};
+        let heap = test_view_heap();
+        let mut attempts = 0;
+        for i in [3, 5] {
+            with_host_range(&heap, i, 1, |_| panic!("no host heap"));
+            assert!(
+                heap.host_with(std::time::Instant::now, |_, _| {
+                    attempts += 1;
+                    None
+                })
+                .is_none()
+            );
+            assert!(heap.host_after_replay().is_none());
+        }
+        assert_eq!(attempts, 2, "a try at once after the first failure");
+        assert_eq!(heap.pending.lock().unwrap().slots, [3, 5]);
+    }
+
+    /// After the first retry, at most one try a second; a slot written again
+    /// while it fails waits once.
+    #[test]
+    fn a_host_heap_that_keeps_failing_is_tried_once_a_second_and_its_slots_wait_once() {
+        use super::{test_view_heap, with_host_range};
+        use std::time::{Duration, Instant};
+        let heap = test_view_heap();
+        let start = Instant::now();
+        let mut attempts = 0;
+        for _ in 0..1024 {
+            with_host_range(&heap, 5, 2, |_| unreachable!());
+            with_host_range(&heap, 3, 1, |_| unreachable!());
+            let made = heap.host_with(
+                || start,
+                |_, _| {
+                    attempts += 1;
+                    None
+                },
+            );
+            assert!(made.is_none());
+        }
+        assert_eq!(attempts, 2);
+        assert_eq!(heap.pending.lock().unwrap().slots, [5, 6, 3]);
+        let later = heap.host_with(
+            || start + Duration::from_secs(1),
+            |_, _| {
+                attempts += 1;
+                None
+            },
+        );
+        assert!(later.is_none());
+        assert_eq!(attempts, 3);
     }
 
     /// The shift of each heap type is its step's log2, so a handle's index
@@ -2167,14 +2390,78 @@ mod tests {
     }
 
     /// Slots 2 KiB (and a heap's page) apart no longer share a stripe;
-    /// the two halves of one 32-byte slot still do (vodka v0.6.2).
+    /// the two halves of one 32-byte slot still do (vodka v0.6.2). With
+    /// coarse stripes (`LARP_DESCRIPTOR_COARSE_STRIPES`, vodka v0.9.0-rc.3
+    /// e0a93bd43) the eight slots of a 256-byte group share one, the next
+    /// group does not.
     #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {
         let base = 0x1234_0000;
-        for step in [32, 2048, 4096, 131_072, 1_048_576] {
+        let coarse = !std::env::var("LARP_DESCRIPTOR_COARSE_STRIPES")
+            .is_ok_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off"));
+        assert_eq!(stripe_shift(), if coarse { 3 } else { 0 });
+        for slot in 1..8 {
+            assert_eq!(std::ptr::eq(stripe(base), stripe(base + slot * 32)), coarse, "slot {slot}");
+        }
+        for step in [256, 2048, 4096, 131_072, 1_048_576] {
             assert!(!std::ptr::eq(stripe(base), stripe(base + step)), "step {step}");
         }
         assert!(std::ptr::eq(stripe(base), stripe(base + 16)));
+    }
+
+    /// vodka v0.9.0-rc.3 e0a93bd43 and 28f8fffc8: a copy's runs of slots
+    /// in one stripe group cover each slot once, in the copy's order, and
+    /// each lies in one group, whatever the destination's alignment, the
+    /// slot size (views 32 bytes, samplers 16) and the direction.
+    #[test]
+    fn a_copys_stripe_runs_cover_each_slot_once_in_order_one_group_each() {
+        const GROUP: u64 = 256;
+        for step in [16u64, 32] {
+            for back in [false, true] {
+                for offset in [0u64, 7, 16, 100, 249, 255] {
+                    let dst = 0x5000_0000 + offset;
+                    for count in 0..=40u32 {
+                        let mut order = Vec::new();
+                        let mut runs = 0;
+                        for (first, n) in stripe_runs(dst, count, step, back, GROUP) {
+                            assert!(n > 0);
+                            runs += 1;
+                            let slots: Vec<u32> = (0..n).map(|k| if back { first - k } else { first + k }).collect();
+                            let groups: Vec<u64> = slots.iter().map(|&i| (dst + u64::from(i) * step) / GROUP).collect();
+                            assert!(groups.iter().all(|&g| g == groups[0]), "{step} {back} {offset} {count}: {slots:?}");
+                            order.extend(slots);
+                        }
+                        let expected: Vec<u32> = if back { (0..count).rev().collect() } else { (0..count).collect() };
+                        assert_eq!(order, expected, "{step} {back} {offset} {count}");
+                        // As few runs as groups met: a run ends only at a
+                        // group's edge.
+                        let mut met: Vec<u64> = (0..count).map(|i| (dst + u64::from(i) * step) / GROUP).collect();
+                        met.dedup();
+                        assert_eq!(runs, met.len(), "{step} {back} {offset} {count}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The copy itself with runs (the default) moves the bytes as a
+    /// `memmove` would, for views and samplers, overlapping either way
+    /// and off the groups' edges.
+    #[test]
+    fn a_grouped_descriptor_copy_moves_the_bytes_as_memmove_does() {
+        #[repr(align(256))]
+        struct Slots([u8; 64 * 32]);
+        for (kind, step) in [(VIEWS_KIND, 32usize), (SAMPLERS, 16)] {
+            for (from, to) in [(13usize, 14usize), (14, 13), (15, 15), (3, 30)] {
+                let mut data = Slots(std::array::from_fn(|i| (i ^ (i >> 8)) as u8));
+                let base = data.0.as_mut_ptr() as u64;
+                let (src, dst, count) = (from * step + 7, to * step + 7, 21);
+                let mut expected = data.0;
+                expected.copy_within(src..src + count * step, dst);
+                copy_simple(std::ptr::null(), count as u32, base + dst as u64, base + src as u64, kind);
+                assert!(data.0 == expected, "kind {kind} from {from} to {to}");
+            }
+        }
     }
 
     /// A frame of a streaming burst ends more entries than the old log's

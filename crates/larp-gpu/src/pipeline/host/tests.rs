@@ -311,3 +311,123 @@ fn hoisted_user_data_takes_the_first_root_indices_in_stage_order() {
         assert_eq!(unsafe { p.Anonymous.Constants.Num32BitValues }, dwords);
     }
 }
+
+/// vodka v0.9.0-rc.3 42d8d1285: pipelines at addresses of the same alignment
+/// (here 256 bytes apart) spread over most stripes, not a few.
+#[test]
+fn first_bind_stripes_spread_aligned_addresses() {
+    let used: std::collections::HashSet<usize> =
+        (0..256usize).map(|i| super::first_bind_stripe(0x1_2340_0000 + i * 0x100)).collect();
+    assert!(used.iter().all(|&s| s < super::FIRST_BIND_STRIPES));
+    // 256 keys over 64 stripes: an even spread leaves about one stripe empty.
+    assert!(used.len() > super::FIRST_BIND_STRIPES / 2, "{} stripes used", used.len());
+}
+
+/// vodka v0.9.0-rc.3 42d8d1285 and faade5099: while a first bind of a
+/// pipeline runs, every other bind of it waits on the same stripe; once one
+/// has returned, binds take no lock and do not ask for the switch.
+#[test]
+fn first_binds_of_one_pipeline_never_overlap_and_later_binds_skip_the_lock() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::mpsc::channel;
+    let key = 0x7ff0_1234_5670;
+    let stripe = &super::FIRST_BIND_LOCKS[super::first_bind_stripe(key)];
+    let (first, finished) = (&super::FirstBind::default(), &AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let (entered, is_in) = channel();
+        let (let_go, go) = channel::<()>();
+        scope.spawn(move || {
+            first.run_if(
+                || true,
+                key,
+                || {
+                    entered.send(()).unwrap();
+                    go.recv().unwrap();
+                    finished.store(true, SeqCst);
+                },
+            );
+        });
+        is_in.recv().unwrap();
+        // The first bind is held open: under its stripe, and not done.
+        assert!(stripe.try_lock().is_err(), "the first bind runs without its lock");
+        assert!(!first.done(), "done before it returned");
+        let (asked, asking) = channel();
+        let others: Vec<_> = (0..7)
+            .map(|_| {
+                let asked = asked.clone();
+                scope.spawn(move || {
+                    // The switch is asked on the way to the lock alone.
+                    let enabled = || {
+                        asked.send(()).unwrap();
+                        true
+                    };
+                    first.run_if(enabled, key, || finished.load(SeqCst))
+                })
+            })
+            .collect();
+        // All seven saw no bind done and are on the locked path.
+        for _ in &others {
+            asking.recv().unwrap();
+        }
+        let_go.send(()).unwrap();
+        for other in others {
+            assert!(other.join().unwrap(), "a bind ran beside the first");
+        }
+    });
+    assert!(first.done());
+    // Done: binds run even while the stripe is held (here by this thread).
+    let _held = stripe.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(first.run_if(|| unreachable!(), key, || 7), 7);
+}
+
+/// vodka v0.9.0-rc.3 42d8d1285: with `LARP_PSO_FIRST_BIND_LOCK=0` a first
+/// bind takes no lock (it runs while its stripe is held) and notes nothing.
+#[test]
+fn a_first_bind_with_the_lock_turned_off_takes_none() {
+    let key = 0x7ff0_1234_5680;
+    let first = super::FirstBind::default();
+    let _held = super::FIRST_BIND_LOCKS[super::first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(first.run_if(|| false, key, || 7), 7);
+    assert!(!first.done(), "nothing is noted of it");
+}
+
+/// vodka v0.9.0-rc.3 59c056f58: an indirect dispatch's bound is decided
+/// once, by the first stage's program: a program of `indirect.rs`'s
+/// `BOUNDED` table its listed bound, one of `OVER` none (cut in parts), any
+/// other program unread; and none at all without a first group's number.
+#[test]
+fn a_pipelines_indirect_bound_is_its_first_programs_with_a_group_base() {
+    use crate::indirect::Bound;
+    let base = Some((3, 1));
+    // `BOUNDED`: Gather_Classified_8, its writer's bound.
+    assert_eq!(super::ByProgram::of(Some("0184869d6e47e5fa"), base).bound, Some(Bound::Writer));
+    // `OVER`: TemporalResolve2_Opaque_FrameStatistics, executed in parts.
+    assert_eq!(super::ByProgram::of(Some("71883e40620a567a"), base).bound, None);
+    // In neither table.
+    assert_eq!(super::ByProgram::of(Some("0000000000000000"), base).bound, Some(Bound::Unread));
+    // No first group's number, or no stage: nothing decided.
+    assert_eq!(super::ByProgram::of(Some("0184869d6e47e5fa"), None), super::ByProgram::default());
+    assert_eq!(super::ByProgram::of(None, base), super::ByProgram::default());
+}
+
+/// vodka v0.9.0-rc.3 31c12b6f7: a pipeline whose first program is one of
+/// the hair resolve's eight is known as one, with a group base or not.
+#[test]
+fn a_hair_resolve_pipeline_is_known_by_its_first_program() {
+    for hash in [
+        "1c8165626a581de4",
+        "0ccc14877cbec21e",
+        "a83a0864ccef9b67",
+        "738350c1a01b713a",
+        "d240837d597ce9d1",
+        "f7fecc64e2b98ed5",
+        "0c0380d9ec648626",
+        "54bcc8478432ba15",
+    ] {
+        assert!(super::ByProgram::of(Some(hash), None).hair_resolve, "{hash}");
+        assert!(super::ByProgram::of(Some(hash), Some((0, 0))).hair_resolve, "{hash}");
+    }
+    // The water resolve, or no stage: not.
+    assert!(!super::ByProgram::of(Some("9a33a94e28209a2f"), None).hair_resolve);
+    assert!(!super::ByProgram::of(None, None).hair_resolve);
+}

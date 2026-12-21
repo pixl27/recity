@@ -662,6 +662,107 @@ pub(crate) struct HostPipeline {
     /// rather than at every dispatch. Not part of the pipeline's
     /// description.
     pub(crate) group_base: Option<(u32, u32)>,
+    /// Whether a first `SetPipelineState` of it has returned ([`FirstBind`]).
+    pub(crate) first_bind: FirstBind,
+    /// What its executions decide by its first stage's program, found once
+    /// here ([`ByProgram`]).
+    pub(crate) by_program: ByProgram,
+}
+
+/// What executions of a compute pipeline decide by the program of its first
+/// stage, decided once when the pipeline is made rather than looked up by
+/// the program's hash at every execution (vodka v0.9.0-rc.3 59c056f58).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ByProgram {
+    /// For a program that takes the number of its first group
+    /// ([`HostPipeline::group_base`]): what [`crate::indirect::bounded`]
+    /// says of it, which an indirect dispatch asks; none without one.
+    pub(crate) bound: Option<crate::indirect::Bound>,
+    /// The program is one of the hair resolve's (`crate::hairtables`).
+    pub(crate) hair_resolve: bool,
+}
+
+impl ByProgram {
+    /// Of a compute pipeline whose first stage runs the program `hash`,
+    /// with `group_base`.
+    fn of(hash: Option<&str>, group_base: Option<(u32, u32)>) -> Self {
+        ByProgram {
+            bound: group_base.and(hash).and_then(crate::indirect::bounded),
+            hair_resolve: hash.is_some_and(crate::hairtables::resolves),
+        }
+    }
+}
+
+/// Serializes the first `SetPipelineState` of each host pipeline across the
+/// threads that record lists (vodka v0.9.0-rc.3 42d8d1285, its #2624).
+///
+/// The title records its lists on several threads, so two of them can bind
+/// the same new pipeline at the same moment. On NVIDIA drivers (seen by
+/// vodka's players on 621.24 and 621.47) two such first binds have faulted
+/// together on one driver object: `nvwgf2umx.dll` reads `0x444` from a null
+/// pointer, or the driver fast-fails (0xC0000409) a moment later. D3D12
+/// allows the overlap; the driver presumably finishes work of its own on a
+/// pipeline's first bind without guarding it. One thread binds first while
+/// the others binding that pipeline wait; every later bind skips the lock
+/// after one acquire load. The locks are striped by the pipeline's address,
+/// so first binds of different pipelines mostly still run side by side.
+/// `LARP_PSO_FIRST_BIND_LOCK=0` turns this off.
+#[derive(Default)]
+pub(crate) struct FirstBind(std::sync::atomic::AtomicBool);
+
+/// Lock stripes of [`FirstBind`]: a power of two.
+const FIRST_BIND_STRIPES: usize = 64;
+
+static FIRST_BIND_LOCKS: [std::sync::Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { std::sync::Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+/// `LARP_PSO_FIRST_BIND_LOCK`: on unless `0` or `off`.
+fn first_bind_lock() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_PSO_FIRST_BIND_LOCK", "first bind of each pipeline on one thread at a time")
+}
+
+/// The stripe of the object at `key`: its low bits are alignment, so the
+/// address is mixed before the stripe is taken.
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    /// Runs `bind` for the object at `key`: under its stripe's lock until a
+    /// first bind of it has returned, then with no lock.
+    #[inline]
+    pub(crate) fn run<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        self.run_if(first_bind_lock, key, bind)
+    }
+
+    /// [`FirstBind::run`], with the lock only if `enabled`, which is asked
+    /// only while no first bind has returned.
+    #[inline]
+    fn run_if<R>(&self, enabled: impl FnOnce() -> bool, key: usize, bind: impl FnOnce() -> R) -> R {
+        // Acquire: what the finished first bind did happens before ours.
+        if self.0.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
+            return bind();
+        }
+        self.run_locked(key, bind)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        // `SetPipelineState` returns nothing and calls nothing of the
+        // layer's, so a poisoned stripe guards nothing broken.
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let result = bind();
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    #[cfg(test)]
+    fn done(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -1097,6 +1198,7 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            let by_program = ByProgram::of(bound.first().map(|stage| stage.shader.hash.as_str()), group_base);
             return Ok(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -1114,6 +1216,8 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+                first_bind: FirstBind::default(),
+                by_program,
             });
         }
         let Some(g) = g else {
@@ -1174,6 +1278,8 @@ impl HostPipeline {
                 quad_stage: has_quad_stage,
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
+                first_bind: FirstBind::default(),
+                by_program: ByProgram::default(),
             });
         }
 
@@ -1303,6 +1409,8 @@ impl HostPipeline {
             quad_stage: has_quad_stage,
             card_name: std::sync::OnceLock::new(),
             group_base: None,
+            first_bind: FirstBind::default(),
+            by_program: ByProgram::default(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

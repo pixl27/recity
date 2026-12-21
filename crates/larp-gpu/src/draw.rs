@@ -503,6 +503,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// The raw views of constants made at the list's single slots, by what
+    /// they show ([`RawViews`]); emptied with `list_views`.
+    raw_views: RawViews,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -798,6 +801,81 @@ impl SingleSlots {
         }
         self.remaining.next()
     }
+
+    /// `index`, the slot of `heap` just taken ([`SingleSlots::take`] or the
+    /// first of a new run, [`State::single`]), handed out again next: its
+    /// view was not made. Any other slot stays taken until the list's reset.
+    fn give_back(&mut self, heap: usize, index: u32) {
+        if self.heap == heap && index.checked_add(1) == Some(self.remaining.start) {
+            self.remaining.start = index;
+        }
+    }
+}
+
+/// `LARP_VIEW_CACHE_HOST_KEY`: a list's raw views of constants found again
+/// by what they show ([`RawViews`]); on unless `0` or `off` (vodka
+/// v0.9.0-rc.3 b28b04aae).
+fn view_cache_host_key() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_VIEW_CACHE_HOST_KEY", "a list's raw constant views found again by what they show")
+}
+
+/// What a raw view of constants at a single slot of a list's own shows
+/// ([`Constants::At`]): the view heap, the host buffer, the slice of a
+/// shared buffer the bytes are in (0: none), and the bytes' place and
+/// length in the buffer. A raw view is made of nothing else, so two equal
+/// keys are one view.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct RawViewKey {
+    heap: usize,
+    buffer: usize,
+    lease: usize,
+    offset: u64,
+    len: u64,
+}
+
+impl RawViewKey {
+    fn of(
+        heap: usize,
+        buffer: &ID3D12Resource,
+        lease: Option<&std::sync::Arc<crate::directslab::DirectLease>>,
+        offset: u64,
+        len: u64,
+    ) -> Self {
+        let lease = lease.map_or(0, |lease| std::sync::Arc::as_ptr(lease) as usize);
+        Self { heap, buffer: buffer.as_raw() as usize, lease, offset, len }
+    }
+}
+
+/// The raw views of constants a list made at single slots of its own, by
+/// what they show ([`RawViewKey`]), so that the same constants bound again
+/// in the same list take the slot that shows them instead of a new slot
+/// and a new view (vodka v0.9.0-rc.3 b28b04aae: 2,700 to 3,600 views a
+/// frame at lists' own slots there). The keys' pointers stand: the slot
+/// holds the buffer and the slice (`HostHeap::raw_at`, `keep_shown`) until
+/// the list's dynamic slots are given back, where this is emptied too; a
+/// list's single slot is never written again before that. A view the
+/// runtime refused (a null view at the slot) is kept under no key.
+#[derive(Default)]
+struct RawViews(crate::host::FastMap<RawViewKey, u32>);
+
+impl RawViews {
+    fn get(&self, key: RawViewKey) -> Option<u32> {
+        self.0.get(&key).copied()
+    }
+
+    /// The view at `index` was asked for `key`: kept if it was `made`.
+    fn made(&mut self, key: RawViewKey, index: u32, made: bool) {
+        if made {
+            self.0.insert(key, index);
+        }
+    }
+}
+
+impl crate::host::Reuse for RawViews {
+    fn reuse(&mut self) {
+        self.0.reuse();
+    }
 }
 
 /// The temporaries of a bind, kept with the list's state so that a bind
@@ -921,6 +999,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles = SingleSlots::default();
         self.list_views.clear();
+        crate::host::Reuse::reuse(&mut self.raw_views);
         self.tables_gone = true;
     }
 }
@@ -1450,7 +1529,12 @@ impl Seen {
     }
 
     fn textures_now(&mut self, list: &HostList) {
-        let writes = list.texture_writes();
+        self.sync_textures(list.texture_writes());
+    }
+
+    /// The texture views' bits under `writes`, a list's
+    /// `HostList::texture_writes`: emptied if it moved.
+    fn sync_textures(&mut self, writes: u64) {
         if writes != self.textures {
             self.textures = writes;
             self.texture.clear();
@@ -3279,6 +3363,7 @@ impl State {
             lent,
             singles,
             list_views,
+            raw_views,
             tables_gone,
             upload_blocks,
             part,
@@ -3361,6 +3446,7 @@ impl State {
         }
         *singles = SingleSlots::default();
         list_views.reuse();
+        raw_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -4108,6 +4194,20 @@ impl State {
         ready
     }
 
+    /// Before a dispatch of the hair resolve: the two colour textures its
+    /// first table names, noted for their uploads (`crate::hairtables`).
+    fn note_hair_tables(&self) {
+        if let Some(&Root::Table(first)) = self.compute.first() {
+            crate::hairtables::note_with(|| {
+                crate::hairtables::VIEWS_AT.map(|at| {
+                    let handle = first.checked_add(at)?;
+                    self.heap_of(handle)?;
+                    crate::descriptor::view(handle)
+                })
+            });
+        }
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps
@@ -4348,20 +4448,28 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
-        // set after them.
+        // set after them. A heap whose host heap could not be made (yet)
+        // drops the draw, with the heaps bound before left as they are: the
+        // set replaces both, and its making is tried again at a later bind
+        // (vodka v0.9.0-rc.3 3bf6b1258).
         if self.host_heaps != self.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
             for &h in &self.heaps {
-                if h != 0
-                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
-                {
-                    list.keep(&host_heap.heap);
-                    if n < heaps.len() {
-                        heaps[n] = Some(host_heap.heap.clone());
-                        n += 1;
-                    }
+                if h == 0 {
+                    continue;
                 }
+                let Some(host_heap) = crate::descriptor::heap(h as This).host() else {
+                    once!("draw: dropped, a descriptor heap with no host heap (its making is tried again)");
+                    return false;
+                };
+                if n < heaps.len() {
+                    heaps[n] = Some(host_heap.heap.clone());
+                    n += 1;
+                }
+            }
+            for heap in heaps[..n].iter().flatten() {
+                list.keep(heap);
             }
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
@@ -4383,8 +4491,9 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         if self.host_pipeline != p.pso.as_raw() as usize {
-            // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            // SAFETY: an open list and a live pipeline. Its first bind does
+            // not run on two threads at once (`FirstBind`).
+            p.first_bind.run(p.pso.as_raw() as usize, || unsafe { l.SetPipelineState(&p.pso) });
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
@@ -5406,6 +5515,9 @@ impl State {
         if !p.compute {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
+        }
+        if p.by_program.hair_resolve {
+            self.note_hair_tables();
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -7191,7 +7303,14 @@ impl State {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width, None);
+            // (Refused by the runtime: the slot, nulled, goes back, and the
+            // chunk has no view, as with no slot free; a null view cannot
+            // give a stage its lists.)
+            if !host.raw_at(view, &buffer, 0, width, None) {
+                self.singles.give_back(heap_key, view);
+                once!("draw: dropped, the runtime refused the raw view of a stage's table lists");
+                return None;
+            }
             self.list_views.insert((heap_key, chunk), view);
         }
         Some((chunk, offset, to.cast()))
@@ -7447,10 +7566,26 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset, lease)) => {
-                    let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256), lease.as_ref());
+                    let len = u64::from(size).next_multiple_of(256);
+                    // The slot of the list's own that shows these bytes
+                    // already, if there is one ([`RawViews`]; looked up
+                    // after `table_constants`, whose refresh of the bytes
+                    // this bind still asks for).
+                    let key = view_cache_host_key().then(|| RawViewKey::of(heap_key, &buffer, lease.as_ref(), offset, len));
+                    if let Some(index) = key.and_then(|key| self.raw_views.get(key)) {
+                        count(constant_kind);
+                        return constants(index);
+                    }
+                    let index = self.single(heap_key, host)?;
+                    // (A view the runtime refuses reads zeros for this
+                    // draw, under no key; the place is not carried, so the
+                    // next build tries again.)
+                    let made = host.raw_at(index, &buffer, offset, len, lease.as_ref());
+                    if let Some(key) = key {
+                        self.raw_views.made(key, index, made);
+                    }
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
@@ -8143,6 +8278,9 @@ impl State {
             ));
             return Prepare::Dropped;
         }
+        if kind == DISPATCH && p.by_program.hair_resolve {
+            self.note_hair_tables();
+        }
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
@@ -8175,9 +8313,7 @@ impl State {
         } else {
             None
         };
-        let exempt = based
-            .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+        let exempt = based.and(p.by_program.bound);
         let parts = based
             .filter(|_| exempt.is_none())
             .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
@@ -8646,6 +8782,45 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// gets its refresh step, which stands until the list's refreshes are
 /// emptied. Shaders' writes through a copy whose writes do not stay are
 /// declared at every use.
+/// `LARP_DEPTH_READ_STICKY`: on unless `0` or `off` ([`steady_texture_read`]).
+fn depth_read_sticky() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_DEPTH_READ_STICKY", "depth textures' shader reads stand until a write")
+}
+
+/// Whether a shader's read of a texture, its host side `side` (`placed`: a
+/// view the title placed; `flags`: its host copy's; `rest`: the state a
+/// texture of the layer's own rests in), stands in the list until a texture
+/// of the list is written ([`Steady::Texture`]).
+///
+/// Never a view the title placed or an alias's copy. Without `sticky`
+/// (today's rule) never a depth texture either: a draw between may write
+/// it. With it (vodka v0.9.0-rc.3 4a50ea759, 8b30b1410) a depth texture
+/// stands too: a draw that writes it notes the write (`targets_used`, a
+/// clear, a copy: `HostList::uses`), which counts in
+/// `HostList::texture_writes` and takes the read's note down; a depth
+/// target only read shares the shader reads' class and changes nothing.
+/// What `HostList::uses` does not count is left out then: a texture of
+/// the layer's own whose resting state does not hold both shader reads
+/// (`own_back` takes it there at the end of a segment, uncounted), a cast,
+/// and a depth texture's twin.
+fn steady_texture_read(
+    side: &crate::descriptor::host::TextureSide,
+    placed: bool,
+    flags: u32,
+    rest: Option<u32>,
+    sticky: bool,
+) -> bool {
+    const DEPTH_STENCIL: u32 = 0x2;
+    const SHADER_READ: u32 = 0x40 | 0x80;
+    let counted = if sticky {
+        rest.is_none_or(|state| state & SHADER_READ == SHADER_READ) && !side.cast && side.twin.is_none()
+    } else {
+        flags & DEPTH_STENCIL == 0
+    };
+    !placed && side.alias.is_none() && counted
+}
+
 fn readable(
     list: &HostList,
     kind: ResourceType,
@@ -8827,11 +9002,8 @@ fn readable(
                     list.uses(this, copy, SHADER_READ);
                 }
                 // Read again in the list, the note stands until a texture
-                // of the list is written: but a view placed by the title,
-                // an alias's copy, and a depth texture (a draw between may
-                // write it) are asked at every use.
-                const DEPTH_STENCIL: u32 = 0x2;
-                if placed.is_none() && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
+                // of the list is written ([`steady_texture_read`]).
+                if steady_texture_read(side, placed.is_some(), copy.flags(), copy.rest(), depth_read_sticky()) {
                     steady = Some(Steady::Texture);
                 }
             }
@@ -9335,6 +9507,117 @@ mod tests {
         let mut slots = SingleSlots { heap: 4, remaining: 14..16 };
         assert_eq!(slots.take(5), None);
         assert_eq!(slots.take(4), None);
+    }
+
+    /// vodka v0.9.0-rc.3 529f8084f: the slot of a raw view the runtime
+    /// refused goes back to the list's run and is the next one handed out;
+    /// a slot of another heap, or one taken before the last, does not.
+    #[test]
+    fn a_slot_whose_view_was_refused_is_handed_out_again_next() {
+        let mut slots = SingleSlots { heap: 4, remaining: 12..14 };
+        assert_eq!(slots.take(4), Some(12));
+        slots.give_back(4, 12);
+        assert_eq!(slots.take(4), Some(12));
+        assert_eq!(slots.take(4), Some(13));
+        // Not the last taken (12, then 13 taken), or another heap's: kept.
+        slots.give_back(4, 12);
+        slots.give_back(5, 13);
+        assert_eq!(slots.take(4), None);
+        // The first slot of a new run of one ([`State::single`] hands out
+        // `first` and keeps `first + 1..first + 1`).
+        let mut slots = SingleSlots { heap: 4, remaining: 21..21 };
+        slots.give_back(4, 20);
+        assert_eq!(slots.take(4), Some(20));
+        assert_eq!(slots.take(4), None);
+    }
+
+    /// vodka v0.9.0-rc.3 b28b04aae: a list's raw view of constants is found
+    /// again only for the same heap, buffer, slice, place and length; one
+    /// the runtime refused is not kept; a reset forgets them all.
+    #[test]
+    fn a_raw_constant_view_is_found_again_only_by_everything_it_shows() {
+        let key = RawViewKey { heap: 0x10, buffer: 0x2000, lease: 0, offset: 512, len: 256 };
+        let mut views = RawViews::default();
+        assert_eq!(views.get(key), None);
+        views.made(key, 40, true);
+        assert_eq!(views.get(key), Some(40));
+        // Any other part shown: another view.
+        for other in [
+            RawViewKey { heap: 0x11, ..key },
+            RawViewKey { buffer: 0x3000, ..key },
+            RawViewKey { lease: 0x4000, ..key },
+            RawViewKey { offset: 768, ..key },
+            RawViewKey { len: 512, ..key },
+        ] {
+            assert_eq!(views.get(other), None, "{other:?}");
+        }
+        // Refused at slot 41: a null view there, kept under no key.
+        let refused = RawViewKey { offset: 1024, ..key };
+        views.made(refused, 41, false);
+        assert_eq!(views.get(refused), None);
+        assert_eq!(views.get(key), Some(40));
+        // The list's slots given back: none is found.
+        crate::host::Reuse::reuse(&mut views);
+        assert_eq!(views.get(key), None);
+    }
+
+    /// vodka v0.9.0-rc.3 4a50ea759 and 8b30b1410: which shader reads of a
+    /// texture stand until a write, with `LARP_DEPTH_READ_STICKY` and
+    /// without (today's rule).
+    #[test]
+    fn a_depth_texture_read_stands_only_with_the_sticky_rule() {
+        use crate::descriptor::host::TextureSide;
+        const DEPTH: u32 = 0x2;
+        let plain = TextureSide::default();
+        // Today's rule: a depth texture never stands, another texture does
+        // whatever its resting state.
+        assert!(!steady_texture_read(&plain, false, DEPTH, None, false));
+        assert!(steady_texture_read(&plain, false, 0, None, false));
+        assert!(steady_texture_read(&plain, false, 0, Some(0), false));
+        // Sticky: a depth texture stands as any other does.
+        assert!(steady_texture_read(&plain, false, DEPTH, None, true));
+        assert!(steady_texture_read(&plain, false, 0, None, true));
+        for flags in [0, DEPTH] {
+            // A resting state that holds both shader reads (0x40 | 0x80)
+            // stands; one that holds less, or another use, does not.
+            assert!(steady_texture_read(&plain, false, flags, Some(0x40 | 0x80), true));
+            assert!(steady_texture_read(&plain, false, flags, Some(0x40 | 0x80 | 0x800), true));
+            for rest in [0, 0x40, 0x80, DEPTH_WRITE, DEPTH_READ] {
+                assert!(!steady_texture_read(&plain, false, flags, Some(rest), true), "rest {rest:#x}");
+            }
+            // Never: a view the title placed, a cast, an alias's copy.
+            for sticky in [false, true] {
+                assert!(!steady_texture_read(&plain, true, flags, None, sticky));
+                let alias = TextureSide { alias: Some(1), ..TextureSide::default() };
+                assert!(!steady_texture_read(&alias, false, flags, None, sticky));
+            }
+            let cast = TextureSide { cast: true, ..TextureSide::default() };
+            assert!(!steady_texture_read(&cast, false, flags, None, true));
+        }
+    }
+
+    /// vodka v0.9.0-rc.3 4a50ea759: a depth texture's read stands while it
+    /// is only read, as a depth target too (one use class with shader
+    /// reads), and falls at its write, which `HostList::uses` counts in the
+    /// list's texture writes.
+    #[test]
+    fn a_standing_depth_read_falls_at_the_next_texture_write() {
+        use crate::host::use_class;
+        let shader_read = use_class(0x40 | 0x80);
+        assert_eq!(use_class(DEPTH_READ), shader_read, "a read-only depth target changes no class");
+        assert_ne!(use_class(DEPTH_WRITE), shader_read, "a depth write is another class");
+        let mut seen = Seen::default();
+        let read = |seen: &mut Seen, writes| seen.ready_with(3, ResourceType::Srv, true, |s| s.sync_textures(writes));
+        assert_eq!(read(&mut seen, 0), None, "not made ready yet");
+        seen.texture.set(3);
+        assert_eq!(read(&mut seen, 0), Some(Lasts::Textures));
+        assert_eq!(read(&mut seen, 0), Some(Lasts::Textures));
+        // A write of a texture of the list: asked again, then ready anew.
+        assert_eq!(read(&mut seen, 1), None);
+        seen.texture.set(3);
+        assert_eq!(read(&mut seen, 1), Some(Lasts::Textures));
+        seen.clear();
+        assert_eq!(read(&mut seen, 1), None);
     }
 
     /// A list's entries owed again only by a count of their own kind:

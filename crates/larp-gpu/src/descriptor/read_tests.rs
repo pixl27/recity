@@ -4,12 +4,13 @@ use std::time::Duration;
 
 #[derive(Debug, PartialEq)]
 enum Step {
-    Slept { spins: u32, duration: Duration },
+    Slept { spins: u32, yields: u32, duration: Duration },
     Copied,
 }
 
 thread_local! {
     static SPINS: Cell<u32> = const { Cell::new(0) };
+    static YIELDS: Cell<u32> = const { Cell::new(0) };
     static STEPS: RefCell<Option<Sender<(Step, Sender<()>)>>> = const { RefCell::new(None) };
 }
 
@@ -30,10 +31,16 @@ pub(super) fn spin_loop() {
     SPINS.set(SPINS.get().saturating_add(1));
 }
 
+pub(super) fn yield_now() {
+    std::thread::yield_now();
+    YIELDS.set(YIELDS.get().saturating_add(1));
+}
+
 pub(super) fn sleep(duration: Duration) {
     std::thread::sleep(duration);
     pause_at(Step::Slept {
         spins: SPINS.replace(0),
+        yields: YIELDS.replace(0),
         duration,
     });
 }
@@ -70,10 +77,13 @@ fn contended_reader_retries_until_the_record_is_published() {
         });
 
         let (step, resume) = next();
+        // The spin budget, four of its turns yields (vodka v0.9.0-rc.3
+        // 7a8122238), then the sleep.
         assert_eq!(
             step,
             Step::Slept {
-                spins: super::READ_SPINS,
+                spins: super::READ_SPINS - 4,
+                yields: 4,
                 duration: Duration::from_millis(1)
             }
         );
@@ -97,4 +107,12 @@ fn contended_reader_retries_until_the_record_is_published() {
         drop(resume);
         assert_eq!(reader.join().unwrap(), last);
     });
+}
+
+/// vodka v0.9.0-rc.3 7a8122238: a contended read yields four times, evenly
+/// over the second half of its 2048 spins, and nowhere else.
+#[test]
+fn a_contended_read_yields_four_times_in_the_second_half_of_its_spins() {
+    let at: Vec<u32> = (0..super::READ_SPINS).filter(|&done| super::yield_on_retry(done)).collect();
+    assert_eq!(at, [1024, 1280, 1536, 1792]);
 }

@@ -1846,6 +1846,7 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    sweep_spare(crate::frame::current());
     crate::heaps::trim_idle_card_spare();
     crate::rt::trim_transients();
     crate::copyslab::warm();
@@ -2326,6 +2327,19 @@ fn bury(finished: u64) {
         REAPER_BYTES.fetch_sub(batch_bytes, Ordering::Relaxed);
     }
     drop(release_done);
+}
+
+/// Upload buffers nothing will use again (idle arenas a staging pool
+/// trimmed, with its lock let go), let go on the release thread
+/// ([`reap_now`], by their widths) rather than by the submitting thread
+/// (vodka v0.9.0-rc.3 6f7d9d7b4).
+pub(crate) fn reap_buffers(buffers: Vec<ID3D12Resource>) {
+    if buffers.is_empty() {
+        return;
+    }
+    // SAFETY: live buffers.
+    let bytes = buffers.iter().map(|b| unsafe { b.GetDesc() }.Width).sum::<u64>();
+    reap_now(usize::try_from(bytes).unwrap_or(usize::MAX), buffers);
 }
 
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
@@ -5280,15 +5294,18 @@ fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bo
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
-/// for one of the same size.
+/// for one of the same size; past the cap, parked for a while ([`Surplus`]).
 struct Spare<T> {
     kept: Vec<(T, u64)>,
     bytes: u64,
+    surplus: Surplus<T>,
 }
 
 impl<T> Spare<T> {
-    const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+    /// With `most` bytes parked past the cap (until the card's memory says
+    /// otherwise, [`sweep_spare`]).
+    const fn new(most: u64) -> Self {
+        Spare { kept: Vec::new(), bytes: 0, surplus: Surplus::new(most) }
     }
 
     /// A kept thing of `size` bytes, the one given last.
@@ -5310,13 +5327,138 @@ impl<T> Spare<T> {
     }
 }
 
-/// Scratch chunks no list holds.
-static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+/// Frames a thing a [`Spare`] turned away at its cap stays parked for the
+/// next taker before it is released ([`Surplus`]): long enough to span the
+/// gaps between the heavy frames of one scene (vodka's capture had its
+/// creations in bursts some 0.4 to 0.6 s apart), short enough that a scene
+/// that got lighter gives the memory back within a few seconds. Not
+/// measured in play (nor at vodka's).
+const SURPLUS_GRACE: u64 = 90;
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
+/// A thing parked: its bytes and the frame it was parked on.
+struct Parked<T> {
+    thing: T,
+    size: u64,
+    frame: u64,
+}
+
+/// Things a [`Spare`] turned away at its cap, parked for a while instead of
+/// released at once (vodka v0.9.0-rc.3 6f7d9d7b4, 93d865df5).
+///
+/// The cap bounds what sits idle, but a frame whose lists need more than
+/// it gets the difference made anew by the recording threads and released
+/// again when those lists are reset, every such frame. A buffer's last
+/// release is the driver's destroy, under a driver lock every creation on
+/// any thread takes too: vodka's capture of a heavy flight has the thread
+/// that let a scratch chunk go 64.8 ms in the kernel's destroy while six
+/// recording threads wait 36 ms each in `CreateCommittedResource`, a 79 ms
+/// frame, with no lock of the layer's held. The two calls must not meet.
+///
+/// So what the cap turns away is parked here, within `most`, and a taker
+/// the pool has nothing for takes a parked one before it makes one. What
+/// nobody took for [`SURPLUS_GRACE`] frames leaves at the next return or at
+/// the once-a-second sweep ([`sweep_spare`]), as does what `most` no longer
+/// allows once the card's memory runs short ([`surplus_most`]); it is
+/// released on the release thread ([`reap_now`]), never by the thread that
+/// returned it, and with no lock held.
+struct Surplus<T> {
+    /// Oldest first: their frames never fall (`last`).
+    parked: Vec<Parked<T>>,
+    bytes: u64,
+    /// The most bytes parked now.
+    most: u64,
+    /// The newest frame a thing was parked on.
+    last: u64,
+}
+
+impl<T> Surplus<T> {
+    const fn new(most: u64) -> Self {
+        Surplus { parked: Vec::new(), bytes: 0, most, last: 0 }
+    }
+
+    /// Parks, in return order, each of `turned_away` while the parked bytes
+    /// stay within `most`; the rest stays in the vector.
+    fn park(&mut self, turned_away: &mut Vec<(T, u64)>, frame: u64) {
+        // A returner reads the frame before it has the pool's lock, so it
+        // may come with an older one than a thing parked already: its
+        // things are stamped no older than that, and the order `sweep`
+        // searches stays whole whoever has the lock first.
+        let frame = frame.max(self.last);
+        self.last = frame;
+        let (bytes, most) = (&mut self.bytes, self.most);
+        let kept = turned_away.extract_if(.., |&mut (_, size)| {
+            if size > most.saturating_sub(*bytes) {
+                return false;
+            }
+            *bytes += size;
+            true
+        });
+        self.parked.extend(kept.map(|(thing, size)| Parked { thing, size, frame }));
+    }
+
+    /// The thing of `size` bytes parked last.
+    fn take(&mut self, size: u64) -> Option<T> {
+        let at = self.parked.iter().rposition(|p| p.size == size)?;
+        self.bytes -= size;
+        Some(self.parked.remove(at).thing)
+    }
+
+    /// What leaves now, oldest first, for the caller to release with no
+    /// lock held: what was parked [`SURPLUS_GRACE`] frames before `frame`
+    /// or earlier, then the oldest of the rest until what stays is within
+    /// `most`.
+    fn sweep(&mut self, frame: u64) -> Vec<(T, u64)> {
+        let mut leave = self.parked.partition_point(|p| frame.saturating_sub(p.frame) >= SURPLUS_GRACE);
+        let mut stays = self.bytes - self.parked[..leave].iter().map(|p| p.size).sum::<u64>();
+        while stays > self.most && leave < self.parked.len() {
+            stays -= self.parked[leave].size;
+            leave += 1;
+        }
+        if leave == 0 {
+            return Vec::new();
+        }
+        self.bytes = stays;
+        self.parked.drain(..leave).map(|p| (p.thing, p.size)).collect()
+    }
+}
+
+/// The most bytes parked past a cap of `cap` ([`Surplus`]) under
+/// `pressure` on the card's memory ([`card_pressure`]): the cap again while
+/// there is room, a quarter of it over the target, nothing over the budget.
+/// The parked surplus is the first to go when the card runs short.
+fn surplus_most(cap: u64, pressure: u8) -> u64 {
+    match pressure {
+        0 => cap,
+        1 => cap / 4,
+        _ => 0,
+    }
+}
+
+/// The pressure on the card's memory a sweep goes by: 0 calm; 1 over the
+/// target at this look and the one before (`over_before`, updated); 2 so
+/// and over the budget.
+fn card_pressure(figures: Option<crate::cardmem::Figures>, over_before: &std::sync::atomic::AtomicBool) -> u8 {
+    let over = figures.is_some_and(|f| f.budget != 0 && f.used > f.target());
+    if !over_before.swap(over, Ordering::Relaxed) || !over {
+        0
+    } else if figures.is_some_and(|f| f.used > f.budget) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Scratch chunks no list holds.
+static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new(SPARE_MOST));
+
+/// A scratch chunk of `size` bytes: one kept or parked ([`SPARE`]), or a
+/// new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
+    let taken = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.take(size).or_else(|| spare.surplus.take(size))
+    };
+    if let Some(chunk) = taken {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
@@ -5337,31 +5479,176 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
-/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
-/// without the pool.
+/// or dropped): kept for the next list within [`SPARE_MOST`], parked past
+/// it ([`Surplus`]), and what neither takes, or what was parked too long,
+/// let go on the release thread ([`reap_now`]).
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     if chunks.is_empty() {
         return;
     }
-    let mut freed = Vec::new();
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
-                }
-            }
+    let frame = crate::frame::current();
+    let gone = give_to(&mut SPARE.lock().unwrap_or_else(|e| e.into_inner()), chunks, frame, &ALIVE);
+    reap_spare(gone);
+}
+
+/// [`give_chunks`] into `spare` at frame `frame`, with the counters
+/// `alive` ([`ALIVE`]: chunks alive 1 and 2, held by no list 3 and 4; a
+/// parked one counts as both): what leaves (turned away and not parked,
+/// or parked too long), for the caller to let go with the pool unlocked.
+fn give_to<T>(spare: &mut Spare<T>, things: Vec<(T, u64)>, frame: u64, alive: &[std::sync::atomic::AtomicU64; 8]) -> Vec<(T, u64)> {
+    let bytes = |v: &[(T, u64)]| v.iter().map(|(_, size)| *size).sum::<u64>();
+    let count = |at: usize, n: u64, size: u64, add: bool| {
+        let op = if add { std::sync::atomic::AtomicU64::fetch_add } else { std::sync::atomic::AtomicU64::fetch_sub };
+        op(&alive[at], n, Ordering::Relaxed);
+        op(&alive[at + 1], size, Ordering::Relaxed);
+    };
+    let mut turned_away = Vec::new();
+    for (thing, size) in things {
+        match spare.give(thing, size, SPARE_MOST) {
+            None => count(3, 1, size, true),
+            Some(thing) => turned_away.push((thing, size)),
         }
     }
-    // Freed outside the lock.
-    drop(freed);
+    let offered = (turned_away.len(), bytes(&turned_away));
+    spare.surplus.park(&mut turned_away, frame);
+    count(3, (offered.0 - turned_away.len()) as u64, offered.1 - bytes(&turned_away), true);
+    let mut gone = spare.surplus.sweep(frame);
+    count(3, gone.len() as u64, bytes(&gone), false);
+    gone.append(&mut turned_away);
+    count(1, gone.len() as u64, bytes(&gone), false);
+    gone
+}
+
+/// Once a second ([`sweep`]): the parked chunks within what the card's
+/// memory allows now ([`surplus_most`]) and not parked too long; what
+/// leaves is let go on the release thread. (Parked chunks otherwise leave
+/// only when a list gives chunks back, which a quiet pool may not.)
+fn sweep_spare(frame: u64) {
+    static OVER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let most = surplus_most(SPARE_MOST, card_pressure(crate::cardmem::figures(), &OVER));
+    let gone = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.surplus.most = most;
+        spare.surplus.sweep(frame)
+    };
+    let bytes = gone.iter().map(|(_, size)| *size).sum::<u64>();
+    for at in [3, 1] {
+        ALIVE[at].fetch_sub(gone.len() as u64, Ordering::Relaxed);
+        ALIVE[at + 1].fetch_sub(bytes, Ordering::Relaxed);
+    }
+    reap_spare(gone);
+}
+
+/// Scratch chunks no list holds any more and no pool keeps, let go on the
+/// release thread ([`reap_now`]: by the caller when it is behind).
+fn reap_spare(gone: Vec<(Chunk, u64)>) {
+    if gone.is_empty() {
+        return;
+    }
+    let bytes = gone.iter().map(|(_, size)| *size).sum::<u64>();
+    reap_now(usize::try_from(bytes).unwrap_or(usize::MAX), gone);
+}
+
+#[cfg(test)]
+mod spare_surplus_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    const MIB: u64 = 1 << 20;
+
+    /// vodka v0.9.0-rc.3 6f7d9d7b4: what a full pool turns away is parked
+    /// within `most`, in return order; the rest comes back to the caller.
+    #[test]
+    fn a_surplus_parks_in_order_within_its_most() {
+        let mut surplus = Surplus::new(10 * MIB);
+        let mut turned = vec![(1, 4 * MIB), (2, 4 * MIB), (3, 4 * MIB), (4, MIB)];
+        surplus.park(&mut turned, 100);
+        // 4 + 4 fit, the third 4 would make 12, the 1 makes 9.
+        assert_eq!(turned, [(3, 4 * MIB)]);
+        assert_eq!(surplus.bytes, 9 * MIB);
+        assert_eq!(surplus.parked.iter().map(|p| p.thing).collect::<Vec<_>>(), [1, 2, 4]);
+        // Taken: the last parked of the size asked.
+        assert_eq!(surplus.take(4 * MIB), Some(2));
+        assert_eq!(surplus.take(2 * MIB), None);
+        assert_eq!(surplus.bytes, 5 * MIB);
+    }
+
+    /// vodka v0.9.0-rc.3 6f7d9d7b4 and 93d865df5: what was parked 90
+    /// frames ago leaves, nothing younger; a returner with an older frame
+    /// than the newest parked stamps its things with the newer one.
+    #[test]
+    fn parked_things_leave_after_the_grace_in_frame_order() {
+        let mut surplus = Surplus::new(64 * MIB);
+        surplus.park(&mut vec![(1, MIB)], 100);
+        surplus.park(&mut vec![(2, MIB)], 150);
+        // Late with frame 120: stamped 150.
+        surplus.park(&mut vec![(3, MIB)], 120);
+        assert_eq!(surplus.parked.iter().map(|p| p.frame).collect::<Vec<_>>(), [100, 150, 150]);
+        assert!(surplus.sweep(189).is_empty(), "89 frames: nothing leaves");
+        assert_eq!(surplus.sweep(190), [(1, MIB)]);
+        assert!(surplus.sweep(239).is_empty());
+        assert_eq!(surplus.sweep(240), [(2, MIB), (3, MIB)]);
+        assert_eq!((surplus.bytes, surplus.parked.len()), (0, 0));
+    }
+
+    /// vodka v0.9.0-rc.3 93d865df5: a `most` lowered under pressure makes
+    /// the oldest leave until what stays is within it.
+    #[test]
+    fn a_lower_most_sends_the_oldest_away_first() {
+        let mut surplus = Surplus::new(8 * MIB);
+        surplus.park(&mut vec![(1, 2 * MIB), (2, 2 * MIB), (3, 2 * MIB), (4, 2 * MIB)], 10);
+        surplus.most = 3 * MIB;
+        assert_eq!(surplus.sweep(11), [(1, 2 * MIB), (2, 2 * MIB), (3, 2 * MIB)]);
+        assert_eq!(surplus.bytes, 2 * MIB);
+        surplus.most = 0;
+        assert_eq!(surplus.sweep(11), [(4, 2 * MIB)]);
+    }
+
+    /// The pool's counters stay exact through keep, park, leave and sweep:
+    /// chunks alive ([1], [2]) and held by no list ([3], [4]).
+    #[test]
+    fn giving_back_keeps_parks_and_lets_go_with_exact_counters() {
+        let alive: [AtomicU64; 8] = Default::default();
+        let get = |at: usize| alive[at].load(Ordering::Relaxed);
+        let full = SPARE_MOST / SCRATCH_CHUNK;
+        // As made by lists: full + full + 2 chunks alive, none kept.
+        let made = 2 * full + 2;
+        alive[1].store(made, Ordering::Relaxed);
+        alive[2].store(made * SCRATCH_CHUNK, Ordering::Relaxed);
+        let mut spare = Spare::new(SPARE_MOST);
+        let chunks = |from: u64| (from..from + made).map(|i| (i, SCRATCH_CHUNK)).collect::<Vec<_>>();
+        let gone = give_to(&mut spare, chunks(0), 1000, &alive);
+        // Kept up to the cap, parked up to the cap again, two let go.
+        assert_eq!(gone.len(), 2);
+        assert_eq!((spare.bytes, spare.surplus.bytes), (SPARE_MOST, SPARE_MOST));
+        assert_eq!((get(1), get(2)), (2 * full, 2 * full * SCRATCH_CHUNK));
+        assert_eq!((get(3), get(4)), (2 * full, 2 * full * SCRATCH_CHUNK));
+        // A give back with nothing after the grace: the parked leave.
+        let gone = give_to(&mut spare, Vec::new(), 1000 + SURPLUS_GRACE, &alive);
+        assert_eq!(gone.len() as u64, full);
+        assert_eq!((get(1), get(3)), (full, full));
+        assert_eq!((get(2), get(4)), (full * SCRATCH_CHUNK, full * SCRATCH_CHUNK));
+        assert_eq!(spare.surplus.bytes, 0);
+    }
+
+    /// vodka v0.9.0-rc.3 93d865df5: the cap again while calm, a quarter of
+    /// it over the target at two looks running, nothing over the budget.
+    #[test]
+    fn parked_bytes_shrink_under_pressure_on_the_card() {
+        use crate::cardmem::Figures;
+        let at = |used| Some(Figures { budget: 8 << 30, system: 8 << 30, used });
+        let target = at(0).unwrap().target();
+        let over = std::sync::atomic::AtomicBool::new(false);
+        // Under the target: calm.
+        assert_eq!(card_pressure(at(target), &over), 0);
+        // Over it once: still calm; twice: pressure.
+        assert_eq!(card_pressure(at(target + 1), &over), 0);
+        assert_eq!(card_pressure(at(target + 1), &over), 1);
+        assert_eq!(card_pressure(at((8 << 30) + 1), &over), 2);
+        assert_eq!(card_pressure(at(target), &over), 0);
+        assert_eq!(card_pressure(None, &over), 0);
+        assert_eq!([0, 1, 2].map(|p| surplus_most(64 * MIB, p)), [64 * MIB, 16 * MIB, 0]);
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -6039,7 +6326,12 @@ impl Deferred {
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
-        uploads.reuse();
+        // Let go on the release thread, not under the list's lock by the
+        // thread resetting it (a buffer's destroy holds a driver lock every
+        // creation takes, [`Surplus`]; vodka v0.9.0-rc.3 6f7d9d7b4).
+        if !uploads.is_empty() {
+            reap_now(usize::try_from(*upload_bytes).unwrap_or(usize::MAX), std::mem::take(uploads));
+        }
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
@@ -14123,13 +14415,15 @@ impl HostList {
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
-        {
+        let chunks = {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
-            // Every submission of the list has run: nothing reads its
-            // scratch memory any more, and the next list to ask takes it.
-            give_chunks(std::mem::take(&mut scratch.chunks));
-        }
+            std::mem::take(&mut scratch.chunks)
+        };
+        // Every submission of the list has run: nothing reads its scratch
+        // memory any more, and the next list to ask takes it (given with
+        // the list's lock let go: what leaves is let go off this thread).
+        give_chunks(chunks);
     }
 
     /// Notes that this list recorded a ray-tracing traversal read so cross-queue
@@ -14873,6 +15167,13 @@ impl HostList {
             return;
         }
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
+    }
+
+    /// [`HostList::defer_fill`] done now, on the recording thread: for a
+    /// source the title may write again before the list is submitted
+    /// (`crate::hairtables`). [`fill_at_recording`].
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        fill_at_recording(dst, src, len);
     }
 
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
@@ -15975,6 +16276,19 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// `len` bytes of title memory at `src` into the list's upload memory at
+/// `dst` now, read as a fill step reads them at submission (`Step::Fill`: a
+/// piece's system copy, `crate::safecopy`'s read). The list owns `dst`, so
+/// no write of title memory is told of (vodka v0.9.0-rc.3 31c12b6f7).
+pub(crate) fn fill_at_recording(dst: *mut u8, src: *const u8, len: usize) {
+    let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+    let read = crate::safecopy::step();
+    copy_mapped(dst, src, len, false);
+    #[cfg(feature = "diagnostics")]
+    crate::safecopy::count_step(StepFrom::FillFootprint, read.how(), len);
+    drop(read);
 }
 
 /// Copies title memory at submission. The ranges were checked against their

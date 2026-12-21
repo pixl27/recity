@@ -441,32 +441,10 @@ impl HostHeap {
             // it. Under vkd3d-proton that stopped the card (an MMU fault in
             // the draw of PS_DecorationBlend, whose title heap has 128
             // samplers; its breadcrumbs named the draw). The slots past the
-            // title's hold a plain sampler.
+            // title's hold a plain linear sampler ([`initialize_slots`]).
             let size = count.max(SAMPLERS);
             match make(size) {
-                Ok(heap) => {
-                    // SAFETY: a live heap; slots inside it.
-                    unsafe {
-                        let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-                        let step = host.device.GetDescriptorHandleIncrementSize(kind) as usize;
-                        let plain = D3D12_SAMPLER_DESC {
-                            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-                            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            MaxLOD: f32::MAX,
-                            MaxAnisotropy: 1,
-                            ..Default::default()
-                        };
-                        for i in count..size {
-                            host.device.CreateSampler(
-                                &plain,
-                                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step },
-                            );
-                        }
-                    }
-                    (heap, count, size)
-                }
+                Ok(heap) => (heap, count, size),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
                     return None;
@@ -506,12 +484,6 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
         let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
@@ -601,12 +573,30 @@ impl HostHeap {
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // used-resource entry names) read a wild address. Every view slot
+        // and the title's slots of a sampler heap start null instead; a
+        // sampler heap's slots past the title's keep their linear sampler
+        // (vodka v0.9.0-rc.3 b3f0dd079: the null fill of the whole heap
+        // wrote over them).
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
-            tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
-        }
+        let initialized = initialize_slots(
+            sampler,
+            count,
+            size,
+            // SAFETY: a live sampler heap, indices inside it.
+            |i, desc| unsafe { host.device.CreateSampler(desc, h.cpu(i)) },
+            |total| h.fill_null(kind, total),
+        );
+        // A null fill short of memory fails the making, which is tried
+        // again later (`super::Heap::host`): the heap is registered only
+        // whole (vodka v0.9.0-rc.3 3bf6b1258).
+        initialized.inspect_err(|e| tracing::warn!(error = %e, "host descriptor heap: its slots not made null")).ok()?;
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(size) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
@@ -620,16 +610,20 @@ impl HostHeap {
     }
 
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
-    /// doubled by copies to a block, the block copied over the heap.
+    /// doubled by copies to a block (no larger than the fill), the block
+    /// copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -642,17 +636,12 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
-            let mut done = 0;
-            while done < total {
-                let n = BLOCK.min(total - done);
-                host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
-                done += n;
-            }
+            copy_null_blocks(total, block_size, |i, n| host.device.CopyDescriptorsSimple(n, self.cpu(i), start, kind));
         }
         Ok(())
     }
@@ -664,10 +653,62 @@ impl HostHeap {
     }
 }
 
-/// A plain point sampler at `at`.
-fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    let Some(host) = host() else { return };
-    let desc = D3D12_SAMPLER_DESC {
+/// The first slots of a new heap of `size` slots, `count` of them the
+/// title's: of a view heap all null (`fill_null`); of a sampler heap the
+/// title's null and the rest a linear sampler (`write_sampler`), which a
+/// computed index past the title's samplers reads.
+fn initialize_slots(
+    sampler: bool,
+    count: u32,
+    size: u32,
+    mut write_sampler: impl FnMut(u32, &D3D12_SAMPLER_DESC),
+    fill_null: impl FnOnce(u32) -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    if sampler {
+        let desc = fallback_sampler();
+        for i in count..size {
+            write_sampler(i, &desc);
+        }
+        fill_null(count)
+    } else {
+        fill_null(size)
+    }
+}
+
+/// `copy(first, n)` over `[0, total)` in runs of at most `block_size`.
+fn copy_null_blocks(total: u32, block_size: u32, mut copy: impl FnMut(u32, u32)) {
+    debug_assert!(block_size > 0 || total == 0);
+    let mut done = 0;
+    while done < total {
+        let n = block_size.min(total - done);
+        copy(done, n);
+        done += n;
+    }
+}
+
+/// The null block a fill of `total` slots copies from: no larger than the
+/// fill (none for none), at most 65,536 slots.
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
+}
+
+/// The linear clamp sampler past the title's sampler slots.
+fn fallback_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        ..Default::default()
+    }
+}
+
+/// A plain point sampler.
+fn point_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -675,9 +716,42 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         MaxAnisotropy: 1,
         ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
         ..Default::default()
-    };
+    }
+}
+
+/// A raw view made by `create`, which says whether the runtime made it; on
+/// a refusal `null_raw` writes a null raw view in its place, so the slot
+/// never goes on showing what it showed before. Returns whether it was made.
+fn write_raw_srv(create: impl FnOnce() -> bool, null_raw: impl FnOnce()) -> bool {
+    if create() {
+        return true;
+    }
+    null_raw();
+    false
+}
+
+/// The heap view's range made public, under its lock, once its view at the
+/// first dynamic slot was tried: `[from, from + len)` if it was `made` (the
+/// end stored last: a reader that sees it sees the start), its end; else
+/// "tried and not made" (start `u64::MAX`, end 0), and no offset in a slot
+/// that reads zeros.
+fn publish_heap_view(range: &[std::sync::atomic::AtomicU64; 2], from: u64, len: u64, made: bool) -> Option<u64> {
+    use std::sync::atomic::Ordering::Release;
+    if !made {
+        range[0].store(u64::MAX, Release);
+        return None;
+    }
+    let end = from + len;
+    range[0].store(from, Release);
+    range[1].store(end, Release);
+    Some(end)
+}
+
+/// A plain point sampler at `at`.
+fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
     // SAFETY: a slot of a sampler heap of ours.
-    unsafe { host.device.CreateSampler(&desc, at) };
+    unsafe { host.device.CreateSampler(&point_sampler(), at) };
 }
 
 /// Diagnostics: what recording a draw's table entries costs, per frame
@@ -1104,7 +1178,7 @@ impl HostHeap {
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::Acquire;
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
             (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
@@ -1149,15 +1223,17 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len, None);
+        let made = self.raw_at(self.dynamic_base, &buffer, 0, len, None);
+        // (A view the runtime refused: its slot reads zeros, and no list may
+        // name an offset in it; their constants are read through views made
+        // at each bind.)
+        let end = publish_heap_view(range, from, len, made)?;
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
             self.dynamic_base
         );
-        range[0].store(from, Release);
-        range[1].store(from + len, Release);
-        within(from, from + len)
+        within(from, end)
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -1587,7 +1663,10 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer. `lease`: the slice of `buffer` the
-    /// bytes are in (`crate::directslab`), held by the slot.
+    /// bytes are in (`crate::directslab`), held by the slot. Returns whether
+    /// the view was made: one the runtime refuses (`crate::byteviews::srv`)
+    /// leaves a null raw view at the slot instead of what it showed before,
+    /// and holds nothing; the caller keeps the slot under no key of the view.
     pub(crate) fn raw_at(
         &self,
         index: u32,
@@ -1595,8 +1674,8 @@ impl HostHeap {
         offset: u64,
         len: u64,
         lease: Option<&std::sync::Arc<crate::directslab::DirectLease>>,
-    ) {
-        let Some(host) = host() else { return };
+    ) -> bool {
+        let Some(host) = host() else { return false };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1611,9 +1690,15 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
-        self.set_shift(index, 0);
-        self.keep_shown(index, buffer, lease);
+        let made = write_raw_srv(
+            || crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index)),
+            || self.null_raw_at(index),
+        );
+        if made {
+            self.set_shift(index, 0);
+            self.keep_shown(index, buffer, lease);
+        }
+        made
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3366,7 +3451,11 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    // (Refused by byte offset: a null view, as for the refusals above.)
+    if !crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at) {
+        null_buffer(w::REFUSED);
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -5031,6 +5120,103 @@ impl DynamicSlots {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// vodka v0.9.0-rc.3 b3f0dd079: the slots past the title's samplers keep
+    /// their linear clamp sampler; only the title's are made null (point).
+    #[test]
+    fn sampler_initialization_keeps_linear_clamp_after_the_last_title_slot() {
+        use std::cell::Cell;
+        for count in [0, 1, 127, 128, SAMPLERS - 1, SAMPLERS] {
+            let slots = vec![Cell::new(None); SAMPLERS as usize];
+            let mut filled = None;
+            initialize_slots(
+                true,
+                count,
+                SAMPLERS,
+                |i, desc| slots[i as usize].set(Some(*desc)),
+                |total| {
+                    filled = Some(total);
+                    for slot in &slots[..total as usize] {
+                        slot.set(Some(point_sampler()));
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(filled, Some(count), "only the title's slots are filled null");
+            for (i, slot) in slots.iter().enumerate() {
+                let desc = slot.get().expect("every slot written");
+                let linear = i >= count as usize;
+                let filter = if linear { D3D12_FILTER_MIN_MAG_MIP_LINEAR } else { D3D12_FILTER_MIN_MAG_MIP_POINT };
+                assert_eq!(desc.Filter, filter, "slot {i} of {count}");
+                if linear {
+                    assert_eq!((desc.MinLOD, desc.MaxLOD), (0.0, f32::MAX));
+                }
+                for mode in [desc.AddressU, desc.AddressV, desc.AddressW] {
+                    assert_eq!(mode, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+                }
+                // A valid comparison, not the zero of the enum.
+                assert_eq!(desc.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+                assert_eq!(desc.MaxAnisotropy, 1);
+            }
+        }
+    }
+
+    /// vodka v0.9.0-rc.3 529f8084f: a raw view the runtime refuses leaves a
+    /// null raw view at its slot, not the view the slot showed before; one it
+    /// makes is left alone.
+    #[test]
+    fn a_refused_raw_view_leaves_a_null_view_at_its_slot() {
+        use std::cell::Cell;
+        // The slot shows an older view (1); the view asked for is 2; null 0.
+        for runtime_makes in [true, false] {
+            let slot = Cell::new(1);
+            let made = write_raw_srv(
+                || {
+                    if runtime_makes {
+                        slot.set(2);
+                    }
+                    runtime_makes
+                },
+                || slot.set(0),
+            );
+            assert_eq!(made, runtime_makes);
+            assert_eq!(slot.get(), if runtime_makes { 2 } else { 0 });
+        }
+    }
+
+    /// vodka v0.9.0-rc.3 446fc3848: a heap view the runtime refused names no
+    /// offset (start `u64::MAX`, end 0: "tried and not made", which
+    /// `HostHeap::heap_view` answers with none from then on); one it made
+    /// names `[from, from + len)`.
+    #[test]
+    fn a_refused_heap_view_publishes_no_range() {
+        use std::sync::atomic::Ordering::Acquire;
+        let refused: [std::sync::atomic::AtomicU64; 2] = Default::default();
+        assert_eq!(publish_heap_view(&refused, 0x1000, 0x200, false), None);
+        assert_eq!((refused[0].load(Acquire), refused[1].load(Acquire)), (u64::MAX, 0));
+        let made: [std::sync::atomic::AtomicU64; 2] = Default::default();
+        assert_eq!(publish_heap_view(&made, 0x1000, 0x200, true), Some(0x1200));
+        assert_eq!((made[0].load(Acquire), made[1].load(Acquire)), (0x1000, 0x1200));
+    }
+
+    #[test]
+    fn view_initialization_fills_every_slot_in_blocks_no_larger_than_the_fill() {
+        let mut runs = Vec::new();
+        initialize_slots(false, 1024, 131_073, |_, _| panic!("a sampler in a view heap"), |total| {
+            assert_eq!(total, 131_073);
+            copy_null_blocks(total, null_fill_block_size(total), |i, n| runs.push((i, n)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(runs, [(0, 65_536), (65_536, 65_536), (131_072, 1)]);
+        // A small fill takes a block of its own size, none for none.
+        assert_eq!(null_fill_block_size(128), 128);
+        assert_eq!(null_fill_block_size(0), 0);
+        let mut none = Vec::new();
+        copy_null_blocks(0, 0, |i, n| none.push((i, n)));
+        assert!(none.is_empty());
+    }
 
     #[test]
     fn typed_views_reach_the_ray_tile_lists_overflow_within_their_copy() {
