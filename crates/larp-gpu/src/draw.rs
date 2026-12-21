@@ -3515,7 +3515,9 @@ impl State {
     }
 
     /// Warm fast-path check for [`State::is_masked_out`] without blocking or
-    /// queuing a cold pipeline. When `self.pipeline` is still cold, `prepare_for`
+    /// queuing a cold pipeline (a draw at one pixel of four asks for its quad
+    /// mask variant, which is queued and, unless `LARP_QUAD_VARIANT_WAIT=1`,
+    /// not waited for: `make::budgeted_wait`). When `self.pipeline` is still cold, `prepare_for`
     /// and `execute_indirect` re-check `is_masked_out(p)` right after
     /// `host_pipeline` resolves it so masked-out draws never leak into
     /// `quad_pipeline` or draw whole pixels.
