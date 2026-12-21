@@ -174,6 +174,10 @@ fn spares_asked(value: Option<&str>) -> bool {
     !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
 }
 
+/// Outputs decoded into a spare since the start (`LARP_INFLATE_STATS=1`'s
+/// line "dstorage: zlib reuse").
+static SPARES_TAKEN: AtomicU64 = AtomicU64::new(0);
+
 /// A buffer of `size` zeroed bytes for an output: a spare of this worker's
 /// (`spares`) whose capacity the cache would accept under `limit`, else a
 /// new one.
@@ -184,6 +188,7 @@ fn output_buffer(size: usize, limit: usize, spares: bool) -> Vec<u8> {
         .filter(|data| data.capacity() <= limit);
     match spare {
         Some(mut data) => {
+            SPARES_TAKEN.fetch_add(1, Relaxed);
             data.resize(size, 0);
             data
         }
@@ -304,6 +309,7 @@ fn count(hit: bool, size: usize, memory: bool) {
             memory = MEMORY.load(Relaxed),
             hits = HITS.load(Relaxed),
             reused_mb = BYTES.load(Relaxed) >> 20,
+            spares_taken = SPARES_TAKEN.load(Relaxed),
             "dstorage: zlib reuse"
         );
     }
