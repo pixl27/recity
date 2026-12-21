@@ -383,13 +383,83 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: as above.
     if FATAL.contains(&unsafe { (*(*info).ExceptionRecord).ExceptionCode }) {
         // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
+        let (code, at) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode, (*(*info).ExceptionRecord).ExceptionAddress as usize) };
+        match first_chance_verdict(&FIRST_CHANCE_SITES, code, at) {
+            // SAFETY: as above.
+            FirstChance::Report => unsafe { report("first-chance exception", info, false) },
+            FirstChance::Quiet => {}
+            FirstChance::Repeated(n) => eprintln!(
+                "larp: repeated first-chance exception {:#010x} at {} seen {n} times; reports after the first {FIRST_CHANCE_REPORTS_PER_SITE} left out",
+                code as u32,
+                locate(at)
+            ),
+        }
         // SAFETY: as above.
         if unsafe { writes_zero(&*(*info).ExceptionRecord) } && stacks_at_kill() {
             crate::stacks::dump_stacks();
         }
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// The faulting instructions whose first-chance access violations are
+/// counted. Code that catches its own access violations (a loaded mod,
+/// vodka #4772) can raise thousands a second, and a full report for each
+/// costs the frame more than the fault. Past the table's size every site is
+/// reported in full.
+const FIRST_CHANCE_SITE_COUNT: usize = 64;
+/// Full reports for one faulting instruction; later ones are only counted,
+/// with one line at each power of two.
+const FIRST_CHANCE_REPORTS_PER_SITE: u32 = 8;
+
+struct FirstChanceSite {
+    at: std::sync::atomic::AtomicUsize,
+    seen: std::sync::atomic::AtomicU32,
+}
+
+impl FirstChanceSite {
+    const fn new() -> Self {
+        Self { at: std::sync::atomic::AtomicUsize::new(0), seen: std::sync::atomic::AtomicU32::new(0) }
+    }
+}
+
+static FIRST_CHANCE_SITES: [FirstChanceSite; FIRST_CHANCE_SITE_COUNT] =
+    [const { FirstChanceSite::new() }; FIRST_CHANCE_SITE_COUNT];
+
+#[derive(Debug, PartialEq, Eq)]
+enum FirstChance {
+    /// The full report.
+    Report,
+    /// Counted only.
+    Quiet,
+    /// One line: the site has been seen this many times.
+    Repeated(u32),
+}
+
+/// What a first-chance exception `code` at `at` gets; lock-free, for the
+/// vectored handler on any thread. Only access violations are limited: every
+/// other fatal code (a stack overflow, a heap corruption) keeps its full
+/// report.
+fn first_chance_verdict(sites: &[FirstChanceSite], code: i32, at: usize) -> FirstChance {
+    use std::sync::atomic::Ordering;
+    if code != EXCEPTION_ACCESS_VIOLATION || at == 0 {
+        return FirstChance::Report;
+    }
+    for site in sites {
+        let owner = site.at.compare_exchange(0, at, Ordering::AcqRel, Ordering::Acquire).unwrap_or_else(|current| current);
+        if owner != at {
+            continue;
+        }
+        let n = site.seen.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        return if n <= FIRST_CHANCE_REPORTS_PER_SITE {
+            FirstChance::Report
+        } else if n.is_power_of_two() {
+            FirstChance::Repeated(n)
+        } else {
+            FirstChance::Quiet
+        };
+    }
+    FirstChance::Report
 }
 
 /// A write to address 0: how the title kills itself on purpose. Its
@@ -1247,6 +1317,49 @@ mod record_tests {
             assert!(time.parse::<u64>().is_ok() && process.parse::<u32>().is_ok(), "{header:?}");
         }
         assert_eq!(text.matches(body).count(), 8 * 50);
+    }
+}
+
+#[cfg(test)]
+mod first_chance_tests {
+    use super::{
+        EXCEPTION_ACCESS_VIOLATION as AV, EXCEPTION_STACK_OVERFLOW, FIRST_CHANCE_REPORTS_PER_SITE, FirstChance,
+        FirstChanceSite, first_chance_verdict,
+    };
+
+    #[test]
+    fn a_repeating_access_violation_is_reported_eight_times_then_at_powers_of_two() {
+        let sites = [const { FirstChanceSite::new() }; 4];
+        let verdicts: Vec<FirstChance> = (0..40).map(|_| first_chance_verdict(&sites, AV, 0x1000)).collect();
+        for (i, v) in verdicts.iter().enumerate() {
+            let n = i as u32 + 1;
+            let expected = match n {
+                1..=8 => FirstChance::Report,
+                16 | 32 => FirstChance::Repeated(n),
+                _ => FirstChance::Quiet,
+            };
+            assert_eq!(*v, expected, "occurrence {n}");
+        }
+        // Another site keeps its own count.
+        assert_eq!(first_chance_verdict(&sites, AV, 0x2000), FirstChance::Report);
+    }
+
+    #[test]
+    fn other_codes_a_null_address_and_a_full_table_are_reported_in_full() {
+        let sites = [const { FirstChanceSite::new() }; 2];
+        for _ in 0..=FIRST_CHANCE_REPORTS_PER_SITE * 4 {
+            first_chance_verdict(&sites, AV, 0x1000);
+        }
+        assert_ne!(first_chance_verdict(&sites, AV, 0x1000), FirstChance::Report);
+        assert_eq!(first_chance_verdict(&sites, EXCEPTION_STACK_OVERFLOW, 0x1000), FirstChance::Report);
+        for _ in 0..20 {
+            assert_eq!(first_chance_verdict(&sites, AV, 0), FirstChance::Report);
+        }
+        // The second slot taken, a third site finds none: reported every time.
+        first_chance_verdict(&sites, AV, 0x2000);
+        for _ in 0..20 {
+            assert_eq!(first_chance_verdict(&sites, AV, 0x3000), FirstChance::Report);
+        }
     }
 }
 
