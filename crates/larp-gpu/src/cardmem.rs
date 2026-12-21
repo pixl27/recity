@@ -291,9 +291,10 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 }
 
 /// [`may_grow`] given the look (figures, the heaps' bytes at it, the copies
-/// admitted since) and the heaps' bytes now.
+/// admitted since) and the heaps' bytes now. A budget of zero is no budget
+/// ([`pressure_figures`]): the heaps may grow, as with no figures.
 fn may_grow_after((figures, at_look, placed): (Option<Figures>, u64, u64), heaps: Option<u64>, bytes: u64) -> bool {
-    let Some(f) = figures else { return true };
+    let Some(f) = pressure_figures(figures) else { return true };
     let grown = heaps.map_or(0, |heaps| heaps.saturating_sub(at_look));
     fits_growth(f.target(), f.used, placed, grown, bytes)
 }
@@ -308,15 +309,24 @@ fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, bytes: u64) -> b
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
 /// under four fifths of the budget. Copies are made as the world loads,
 /// before its textures and targets are on the card: the fifth is theirs.
-/// With no figures, it may. What was allowed since the frame's look is
-/// counted with the use: a load makes many copies between two looks.
+/// With no figures, or a budget of zero, it may. What was allowed since the
+/// frame's look is counted with the use: a load makes many copies between
+/// two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(host) = crate::host::host_if_initialized() else { return true };
     // The look and what was allowed since are one lock's: two copies made
     // at once cannot both take the last room (vodka 64253c86).
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(host, &mut look);
-    let Some(f) = look.figures else { return true };
+    admit_copy(&mut look, bytes)
+}
+
+/// [`may_place`] given the frame's look: whether `bytes` fit the room left
+/// since it, counted with it where they do. A budget of zero is no budget
+/// ([`pressure_figures`]): the copy may, as with no figures, and is not
+/// counted.
+fn admit_copy(look: &mut Look, bytes: u64) -> bool {
+    let Some(f) = pressure_figures(look.figures) else { return true };
     if bytes > placement_room_since(f, look.placed) {
         return false;
     }
@@ -492,7 +502,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, cached_tight_budget, fits_growth, may_grow_after, over_target, packs_on};
+    use super::{Figures, Look, admit_copy, cached_tight_budget, fits_growth, may_grow_after, over_target, packs_on};
 
     const MIB: u64 = 1 << 20;
 
@@ -521,6 +531,29 @@ mod tests {
         assert!(may_grow_after((Some(f), at_look, MIB), heaps, 1471 * MIB));
         // No figures: the system reports none, so the heaps may grow.
         assert!(may_grow_after((None, at_look, u64::MAX), heaps, u64::MAX));
+    }
+
+    #[test]
+    fn a_zero_budget_bounds_neither_heap_growth_nor_card_copies() {
+        // A zero budget would make a target of zero: every heap and every
+        // card copy refused. It is no budget, as no figures.
+        let zero = Figures { budget: 0, system: 0, used: 4096 * MIB };
+        assert!(may_grow_after((Some(zero), 0, 0), Some(64 * MIB), MIB));
+        let mut look = Look { frame: 0, at: None, figures: Some(zero), heaps: 0, placed: 0 };
+        assert!(admit_copy(&mut look, 64 * MIB));
+        // Not counted: nothing goes by it.
+        assert_eq!(look.placed, 0);
+        // A budget of 8 GiB with 6144 MiB used: four fifths of the budget
+        // is 6871947672 bytes (8 GiB / 10, rounded down, times 8), so the
+        // room is 429496728 bytes, about 409.6 MiB.
+        let f = Figures { budget: 8192 * MIB, system: 8192 * MIB, used: 6144 * MIB };
+        let room = (8192 * MIB / 10 * 8) - 6144 * MIB;
+        look.figures = Some(f);
+        assert!(admit_copy(&mut look, room - MIB));
+        assert_eq!(look.placed, room - MIB);
+        assert!(!admit_copy(&mut look, MIB + 1));
+        assert!(admit_copy(&mut look, MIB));
+        assert_eq!(look.placed, room);
     }
 
     #[test]
