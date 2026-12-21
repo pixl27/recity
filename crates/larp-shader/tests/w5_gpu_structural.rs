@@ -183,10 +183,12 @@ fn lds_nothing_reads_is_stripped_by_default_and_read_lds_is_left_whole() {
     validate_with_dxv(&stripped, "dead_lds_cs_default");
     assert_ne!(stripped, kept(dead_cs));
     assert_eq!(stripped, emit::with_rayquery_dead_lds(true, || emit::translate(dead_cs).unwrap()).dxil);
-    let ll = disassemble_bitcode_ll(&stripped).expect("dxc -dumpbin");
-    assert!(!ll.contains("addrspace(3)"), "LDS nothing reads is still there:\n{ll}");
-    let whole = disassemble_bitcode_ll(&kept(dead_cs)).expect("dxc -dumpbin");
-    assert!(whole.contains("[512 x i32]"), "the strip's switch does not bring the LDS back:\n{whole}");
+    // Like the tests above, the disassembly needs dxc (`LARP_TOOLS` or `PATH`); without it the
+    // translations are still compared.
+    if let (Some(ll), Some(whole)) = (disassemble_bitcode_ll(&stripped), disassemble_bitcode_ll(&kept(dead_cs))) {
+        assert!(!ll.contains("addrspace(3)"), "LDS nothing reads is still there:\n{ll}");
+        assert!(whole.contains("[512 x i32]"), "the strip's switch does not bring the LDS back:\n{whole}");
+    }
     for read in [
         &include_bytes!("rayquery-dead-lds/sparse_lds_cs.bin")[..],
         &include_bytes!("rayquery-dead-lds/bounded_or_lds_cs.bin")[..],

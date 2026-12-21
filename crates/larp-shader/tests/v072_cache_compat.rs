@@ -46,12 +46,10 @@ fn default_on_switches_match_unset_for_1_on_true_yes_and_differ_for_0_off() {
         "LARP_F16_NATIVE",
         "LARP_NATIVE_F16",
         "LARP_SHADER_SINK_LCA",
-        "LARP_GFX_STATIC_SAMPLER_ROOT",
         "LARP_E3_FMAD_CONTRACT",
         "LARP_E3_MESH_FOLD_DYN",
         "LARP_E3_NATIVE_F16_EXT",
         "LARP_W32_PRESSURE_V2",
-        "LARP_GFX_ULDC_S3",
     ];
 
     for sw in default_on_switches {
@@ -105,6 +103,9 @@ fn default_off_and_special_switches_normalize_without_under_keying() {
         "LARP_W4_CLIFF",
         "LARP_BLACKWELL_REG_OPT",
         "LARP_QUAD_BRANCHES",
+        // On by default in larp-more-better, off in this engine (it has no such bindings).
+        "LARP_GFX_STATIC_SAMPLER_ROOT",
+        "LARP_GFX_ULDC_S3",
     ] {
         for off in ["0", "off", "false", "no"] {
             assert_eq!(
