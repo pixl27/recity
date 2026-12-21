@@ -180,19 +180,19 @@ pub(crate) fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
     card.filter(|f| f.budget != 0)
 }
 
-/// The figures of this frame and the streamed textures' heaps' bytes at the
-/// look that gave them; the system is asked at the first call of a frame
-/// (and after [`HELD`] where none begins). `None`: the system reports none,
-/// or no host is made yet (the frame line's telemetry asks too, and must
-/// not make one).
-fn look() -> (Option<Figures>, u64) {
+/// The figures of this frame, the streamed textures' heaps' bytes at the
+/// look that gave them, and the copies [`may_place`] admitted since that
+/// look; the system is asked at the first call of a frame (and after
+/// [`HELD`] where none begins). `None`: the system reports none, or no host
+/// is made yet (the frame line's telemetry asks too, and must not make one).
+fn look() -> (Option<Figures>, u64, u64) {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        return (None, 0, 0);
     };
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(host, &mut l);
-    (l.figures, l.heaps)
+    (l.figures, l.heaps, l.placed)
 }
 
 /// The look of this frame in `l`, asked of the system again where it is
@@ -213,9 +213,16 @@ fn refresh_look(host: &crate::host::Host, l: &mut Look) {
     (l.frame, l.at) = (frame, Some(Instant::now()));
     SAMPLE.fetch_add(1, Relaxed);
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    if over_target(l.figures) {
         add(LOOKS_OVER, 1);
     }
+}
+
+/// Whether a look counts as over the target ([`LOOKS_OVER`]): a budget of
+/// zero gives no pressure signal, so it is not counted (vodka v0.9.0-rc.3
+/// 19c68e65a).
+fn over_target(card: Option<Figures>) -> bool {
+    pressure_figures(card).is_some_and(|f| f.used > f.target())
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -275,12 +282,26 @@ pub fn texture_drop_status() -> String {
 }
 
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
+/// what those heaps grew by and the copies [`may_place`] admitted since
+/// the frame's look, stays at or under the target. With no figures, they
+/// may. (vodka v0.9.0-rc.3 19c68e65a: the copies of a load made between two
+/// looks were not counted, so a heap could be made into room they took.)
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    may_grow_after(look(), crate::texheap::bytes().map(|[heaps, _]| heaps), bytes)
+}
+
+/// [`may_grow`] given the look (figures, the heaps' bytes at it, the copies
+/// admitted since) and the heaps' bytes now.
+fn may_grow_after((figures, at_look, placed): (Option<Figures>, u64, u64), heaps: Option<u64>, bytes: u64) -> bool {
+    let Some(f) = figures else { return true };
+    let grown = heaps.map_or(0, |heaps| heaps.saturating_sub(at_look));
+    fits_growth(f.target(), f.used, placed, grown, bytes)
+}
+
+/// Whether `used + placed + grown + bytes` stays at or under `target`, with
+/// no sum wrapping.
+fn fits_growth(target: u64, used: u64, placed: u64, grown: u64, bytes: u64) -> bool {
+    u128::from(used) + u128::from(placed) + u128::from(grown) + u128::from(bytes) <= u128::from(target)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -471,7 +492,46 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Figures, cached_tight_budget, packs_on};
+    use super::{Figures, cached_tight_budget, fits_growth, may_grow_after, over_target, packs_on};
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn growth_counts_the_copies_admitted_since_the_look_and_never_wraps() {
+        // 70 used + 10 placed + 15 grown + 5 asked = 100: at the target.
+        assert!(fits_growth(100, 70, 10, 15, 5));
+        assert!(!fits_growth(100, 70, 10, 15, 6));
+        // The same ask without the copies fits.
+        assert!(fits_growth(100, 70, 0, 15, 6));
+        assert!(!fits_growth(u64::MAX, u64::MAX, 1, 0, 1));
+    }
+
+    #[test]
+    fn heap_growth_counts_copies_admitted_since_the_look() {
+        // A budget of 8 GiB: the target is 8192 - 8192 / 16 = 7680 MiB, so
+        // with 6144 MiB used the room is 1536 MiB.
+        let f = Figures { budget: 8192 * MIB, system: 8192 * MIB, used: 6144 * MIB };
+        let at_look = 1024 * MIB;
+        // The heaps grew by 64 MiB since the look: 1472 MiB are left.
+        let heaps = Some(at_look + 64 * MIB);
+        assert!(may_grow_after((Some(f), at_look, 0), heaps, 1472 * MIB));
+        assert!(!may_grow_after((Some(f), at_look, 0), heaps, 1473 * MIB));
+        // One MiB of copies admitted since the look takes one MiB of it.
+        assert!(!may_grow_after((Some(f), at_look, MIB), heaps, 1472 * MIB));
+        assert!(may_grow_after((Some(f), at_look, MIB), heaps, 1471 * MIB));
+        // No figures: the system reports none, so the heaps may grow.
+        assert!(may_grow_after((None, at_look, u64::MAX), heaps, u64::MAX));
+    }
+
+    #[test]
+    fn a_look_with_a_zero_budget_is_not_counted_over_the_target() {
+        assert!(!over_target(Some(Figures { budget: 0, system: 0, used: 4096 * MIB })));
+        assert!(!over_target(None));
+        // A budget of 8 GiB: the target is 7680 MiB; at it is not over.
+        let f = Figures { budget: 8192 * MIB, system: 8192 * MIB, used: 7680 * MIB };
+        assert!(!over_target(Some(f)));
+        assert!(over_target(Some(Figures { used: 7680 * MIB + 1, ..f })));
+    }
 
     #[test]
     fn only_the_first_known_budget_is_kept() {
