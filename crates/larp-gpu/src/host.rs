@@ -6364,9 +6364,34 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// has reached `completed` on each queue's fence: everything ahead of the
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
-/// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// bottom-of-pipe writes, signals) never before the flight. None if a
+/// fence reads `u64::MAX`, what a removed device answers: that proves no
+/// flight ran, and taking it for "all ran" would land them all (vodka
+/// v0.9.0-rc.3 d0ac26fc1).
+fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Option<usize> {
+    if completed.contains(&u64::MAX) {
+        return None;
+    }
+    Some(line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len()))
+}
+
+#[cfg(test)]
+mod landable_tests {
+    use super::landable;
+
+    /// A flight on queue 0 at 2, a write, a flight on queue 1 at 5, a
+    /// flight on queue 0 at 2: the line lands up to its first flight not
+    /// run, and not at all on a removed device's `u64::MAX`.
+    #[test]
+    fn the_line_lands_up_to_its_first_flight_not_run_and_never_on_a_removed_device() {
+        let line = [Some((0, 2)), None, Some((1, 5)), Some((0, 2))];
+        assert_eq!(landable(&line, [1, 9]), Some(0));
+        assert_eq!(landable(&line, [2, 4]), Some(2));
+        assert_eq!(landable(&line, [2, 5]), Some(4));
+        assert_eq!(landable(&[], [0, 0]), Some(0));
+        assert_eq!(landable(&line, [u64::MAX, 5]), None);
+        assert_eq!(landable(&line, [2, u64::MAX]), None);
+    }
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -8508,7 +8533,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let Some(n) = landable(&fences, completed) else {
+                    drop(line);
+                    fail(format_args!("the device was removed while the relay looked at its fences ({completed:?})"));
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
