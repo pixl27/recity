@@ -135,15 +135,16 @@ mod tests {
     /// exactly the declared size: no step past it.
     #[test]
     fn an_unpacked_record_holds_exactly_its_declared_size() {
-        // 300 000 bytes repeating a 7-byte pattern: compressed to a few
-        // hundred, so the output starts at 4096 bytes and doubles.
+        // 300 000 bytes repeating a 7-byte pattern: compressed to about a
+        // thousand, so the output starts at four times that (or 4096) and
+        // doubles several times before the declared size.
         let bytes: Vec<u8> = (0..300_000u32).map(|i| b"recordx"[(i % 7) as usize]).collect();
         let mut packed = vec![0u8; bytes.len() + 1024];
         let mut deflate = zlib_rs::Deflate::new(6, false, 15);
         let status = deflate.compress(&bytes, &mut packed, zlib_rs::DeflateFlush::Finish).unwrap();
         assert_eq!(status, zlib_rs::Status::StreamEnd);
         packed.truncate(deflate.total_out() as usize);
-        assert!(packed.len() * 4 < 4096, "compressed to {} bytes", packed.len());
+        assert!(packed.len().max(1024) * 4 * 8 < bytes.len(), "compressed to {} bytes", packed.len());
         let record = Record { offset: 0, name: None, kind: 0x32, packed: &packed, unpacked_size: bytes.len() };
         let out = record.unpack().expect("a whole stream");
         assert_eq!(out, bytes);
