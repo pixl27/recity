@@ -11351,10 +11351,10 @@ impl Host {
         total: u64,
     ) -> Option<Vec<u8>> {
         struct Own {
-            list: Prelude,
+            list: Option<Prelude>,
             fence: ID3D12Fence,
             event: HANDLE,
-            sent: u64,
+            copy: ReadNow<ID3D12Resource>,
         }
         // SAFETY: D3D12 objects and an event handle, used under the lock.
         unsafe impl Send for Own {}
@@ -11362,23 +11362,26 @@ impl Host {
         let _zone = larp_tracy::zone!("mips: a level read back");
         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
         if own.is_none() {
-            let list = self.own_pair()?;
             // SAFETY: plain objects of our own.
             *own = unsafe {
                 let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Own { list, fence, event, sent: 0 })
+                Some(Own { list: None, fence, event, copy: ReadNow::default() })
             };
         }
         let o = own.as_mut()?;
-        let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
-        o.sent += 1;
-        let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
-        // SAFETY: the list's last run was waited for under this lock; a live
-        // texture and buffer, footprints inside the buffer, subresources of
-        // the texture; the fence and the event are ours.
+        if o.list.is_none() {
+            o.list = self.own_pair();
+        }
+        let ((allocator, list), fence, event) = (o.list.as_ref()?, &o.fence, o.event);
+        // SAFETY: the slot (`ReadNow`) resets the allocator and the list only
+        // once the private fence has passed the last copy, and keeps that
+        // copy's texture and buffer until then; footprints inside the buffer,
+        // subresources of the texture; the fence and the event are ours.
         let ran = unsafe {
-            (|| -> windows::core::Result<()> {
+            let record = || -> windows::core::Result<(ID3D12CommandList, ID3D12Resource, ID3D12Resource)> {
+                let buffer =
+                    self.read_back_buffer(Pool::ReadBack, total).ok_or_else(windows::core::Error::empty)?;
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
                 for (sub, footprint) in parts {
@@ -11395,20 +11398,35 @@ impl Host {
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
                 list.Close()?;
+                Ok((list.cast::<ID3D12CommandList>()?, texture.clone(), buffer))
+            };
+            o.copy.run(|| fence.GetCompletedValue(), record, |list, sent| {
                 let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                graphics.ExecuteCommandLists(&[Some(list)]);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back");
                 Ok(())
-            })()
+            })
         };
-        if let Err(e) = ran {
-            tracing::warn!(error = %e, "mips: a level could not be read back from the card");
-            return None;
-        }
+        let buffer = match ran {
+            Ok(Some(buffer)) => buffer,
+            // The last copy has not reached its fence (a signal or an event
+            // that failed after it was sent): nothing is reset under it.
+            Ok(None) => return None,
+            Err(e) => {
+                // A failed recording (a Close that failed spoils the list)
+                // sent nothing: the list is made anew next time. One that
+                // was sent keeps its list until its fence has passed.
+                if !o.copy.pending() {
+                    o.list = None;
+                }
+                tracing::warn!(error = %e, "mips: a level could not be read back from the card");
+                return None;
+            }
+        };
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
         let written = D3D12_RANGE::default();
@@ -16203,6 +16221,128 @@ fn wait_long(event: HANDLE, what: &str) {
         {
             fail(format_args!("host GPU device removed while {what} waited for the card"));
         }
+    }
+}
+
+/// The one copy in flight of [`Host::read_now`] (vodka v0.9.0-rc.3
+/// 2757e8ca0, its #4841): the copy's source and destination stay here until
+/// the private fence has passed the copy, and nothing is recorded again
+/// (the allocator and the list reset) before that. A `Signal` or an event
+/// that failed after the copy was sent, or a wake before the value, would
+/// otherwise drop the read-back buffer under the card's copy and reset the
+/// allocator the card still reads.
+struct ReadNow<T> {
+    /// The fence value of the last copy sent (0: none yet).
+    sent: u64,
+    /// That copy's source and destination, until the fence passes it.
+    pending: Option<(T, T)>,
+}
+
+impl<T> Default for ReadNow<T> {
+    fn default() -> Self {
+        ReadNow { sent: 0, pending: None }
+    }
+}
+
+impl<T> ReadNow<T> {
+    /// Whether a sent copy has not been seen finished yet.
+    fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// The last copy's destination, once the fence's completed value `done`
+    /// has reached it (`u64::MAX`: the device was removed, never).
+    fn take_completed(&mut self, done: u64) -> Option<T> {
+        if done == u64::MAX || done < self.sent {
+            return None;
+        }
+        self.pending.take().map(|(_, to)| to)
+    }
+
+    /// One read: none while the last copy has not passed the fence
+    /// (`completed` reads it); else `record` makes the list and names the
+    /// copy's source and destination, `send_and_wait` sends the list
+    /// signalling the fence value it is given and waits, and the destination
+    /// comes back only if the fence is seen at that value afterwards.
+    fn run<L, E>(
+        &mut self,
+        completed: impl Fn() -> u64,
+        record: impl FnOnce() -> Result<(L, T, T), E>,
+        send_and_wait: impl FnOnce(L, u64) -> Result<(), E>,
+    ) -> Result<Option<T>, E> {
+        if self.pending.is_some() && self.take_completed(completed()).is_none() {
+            return Ok(None);
+        }
+        let (list, from, to) = record()?;
+        self.sent += 1;
+        self.pending = Some((from, to));
+        send_and_wait(list, self.sent)?;
+        Ok(self.take_completed(completed()))
+    }
+}
+
+#[cfg(test)]
+mod read_now_tests {
+    use super::ReadNow;
+    use std::rc::Rc;
+
+    #[test]
+    fn a_copy_whose_signal_failed_keeps_its_resources_and_blocks_the_next_recording() {
+        let (from, to) = (Rc::new('t'), Rc::new('b'));
+        let mut read = ReadNow::default();
+        // Sent as value 1, then the signal failed: an error, and both
+        // resources are still held by the slot (count 2 = ours + the slot's).
+        let sent = read.run(|| 0, || Ok(((), from.clone(), to.clone())), |(), value| Err(value));
+        assert_eq!(sent, Err(1));
+        assert!(read.pending());
+        assert_eq!((Rc::strong_count(&from), Rc::strong_count(&to)), (2, 2));
+        // While the fence reads 0, or the device is gone (u64::MAX), nothing
+        // is recorded or sent.
+        for done in [0, u64::MAX] {
+            let next = read.run(
+                || done,
+                || -> Result<((), Rc<char>, Rc<char>), u64> { panic!("recorded over a copy in flight") },
+                |(), _| panic!("sent over a copy in flight"),
+            );
+            assert_eq!(next, Ok(None));
+            assert_eq!((Rc::strong_count(&from), Rc::strong_count(&to)), (2, 2));
+        }
+        // The fence reaches 1: the old copy goes, a new one is value 2.
+        let (from2, to2) = (Rc::new('u'), Rc::new('c'));
+        let got = read.run(|| 2, || Ok::<_, u64>(((), from2.clone(), to2.clone())), |(), value| {
+            assert_eq!(value, 2);
+            Ok(())
+        });
+        assert!(Rc::ptr_eq(&got.unwrap().unwrap(), &to2));
+        assert_eq!((Rc::strong_count(&from), Rc::strong_count(&to)), (1, 1));
+        assert_eq!(Rc::strong_count(&from2), 1);
+        assert!(!read.pending());
+    }
+
+    #[test]
+    fn a_wake_before_the_value_hands_nothing_back() {
+        let mut read = ReadNow::default();
+        // Sent as value 1, the wait returned, the fence still reads 0.
+        assert_eq!(read.run(|| 0, || Ok::<_, ()>(((), 10, 20)), |(), _| Ok(())), Ok(None));
+        assert!(read.pending());
+        // Later the fence reads 1: the old destination is let go, and the
+        // next read (value 2) records again.
+        assert_eq!(read.run(|| 2, || Ok::<_, ()>(((), 11, 21)), |(), value| {
+            assert_eq!(value, 2);
+            Ok(())
+        }), Ok(Some(21)));
+    }
+
+    #[test]
+    fn a_failed_recording_sends_nothing_and_leaves_the_slot_free() {
+        let mut read: ReadNow<u8> = ReadNow::default();
+        assert_eq!(read.run(|| 0, || Err("close"), |(), _| panic!("sent")), Err("close"));
+        assert!(!read.pending());
+        // The value is not used up by a recording that failed.
+        assert_eq!(read.run(|| 1, || Ok::<_, &str>(((), 1, 2)), |(), value| {
+            assert_eq!(value, 1);
+            Ok(())
+        }), Ok(Some(2)));
     }
 }
 
