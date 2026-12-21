@@ -503,6 +503,9 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// The raw views of constants made at the list's single slots, by what
+    /// they show ([`RawViews`]); emptied with `list_views`.
+    raw_views: RawViews,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -809,6 +812,72 @@ impl SingleSlots {
     }
 }
 
+/// `LARP_VIEW_CACHE_HOST_KEY`: a list's raw views of constants found again
+/// by what they show ([`RawViews`]); on unless `0` or `off` (vodka
+/// v0.9.0-rc.3 b28b04aae).
+fn view_cache_host_key() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_VIEW_CACHE_HOST_KEY", "a list's raw constant views found again by what they show")
+}
+
+/// What a raw view of constants at a single slot of a list's own shows
+/// ([`Constants::At`]): the view heap, the host buffer, the slice of a
+/// shared buffer the bytes are in (0: none), and the bytes' place and
+/// length in the buffer. A raw view is made of nothing else, so two equal
+/// keys are one view.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct RawViewKey {
+    heap: usize,
+    buffer: usize,
+    lease: usize,
+    offset: u64,
+    len: u64,
+}
+
+impl RawViewKey {
+    fn of(
+        heap: usize,
+        buffer: &ID3D12Resource,
+        lease: Option<&std::sync::Arc<crate::directslab::DirectLease>>,
+        offset: u64,
+        len: u64,
+    ) -> Self {
+        let lease = lease.map_or(0, |lease| std::sync::Arc::as_ptr(lease) as usize);
+        Self { heap, buffer: buffer.as_raw() as usize, lease, offset, len }
+    }
+}
+
+/// The raw views of constants a list made at single slots of its own, by
+/// what they show ([`RawViewKey`]), so that the same constants bound again
+/// in the same list take the slot that shows them instead of a new slot
+/// and a new view (vodka v0.9.0-rc.3 b28b04aae: 2,700 to 3,600 views a
+/// frame at lists' own slots there). The keys' pointers stand: the slot
+/// holds the buffer and the slice (`HostHeap::raw_at`, `keep_shown`) until
+/// the list's dynamic slots are given back, where this is emptied too; a
+/// list's single slot is never written again before that. A view the
+/// runtime refused (a null view at the slot) is kept under no key.
+#[derive(Default)]
+struct RawViews(crate::host::FastMap<RawViewKey, u32>);
+
+impl RawViews {
+    fn get(&self, key: RawViewKey) -> Option<u32> {
+        self.0.get(&key).copied()
+    }
+
+    /// The view at `index` was asked for `key`: kept if it was `made`.
+    fn made(&mut self, key: RawViewKey, index: u32, made: bool) {
+        if made {
+            self.0.insert(key, index);
+        }
+    }
+}
+
+impl crate::host::Reuse for RawViews {
+    fn reuse(&mut self) {
+        self.0.reuse();
+    }
+}
+
 /// The temporaries of a bind, kept with the list's state so that a bind
 /// allocates none (a run's profile: heap allocation 6% of the recording
 /// threads' samples). Each is emptied where it is filled; what one holds
@@ -930,6 +999,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles = SingleSlots::default();
         self.list_views.clear();
+        crate::host::Reuse::reuse(&mut self.raw_views);
         self.tables_gone = true;
     }
 }
@@ -3293,6 +3363,7 @@ impl State {
             lent,
             singles,
             list_views,
+            raw_views,
             tables_gone,
             upload_blocks,
             part,
@@ -3375,6 +3446,7 @@ impl State {
         }
         *singles = SingleSlots::default();
         list_views.reuse();
+        raw_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -7494,12 +7566,26 @@ impl State {
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
                 Some(Constants::At(buffer, offset, lease)) => {
-                    let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes. A view the
-                    // runtime refuses reads zeros for this draw; the place
-                    // is not carried, so the next build tries again.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256), lease.as_ref());
+                    // each source holds them on 256 bytes.)
+                    let len = u64::from(size).next_multiple_of(256);
+                    // The slot of the list's own that shows these bytes
+                    // already, if there is one ([`RawViews`]; looked up
+                    // after `table_constants`, whose refresh of the bytes
+                    // this bind still asks for).
+                    let key = view_cache_host_key().then(|| RawViewKey::of(heap_key, &buffer, lease.as_ref(), offset, len));
+                    if let Some(index) = key.and_then(|key| self.raw_views.get(key)) {
+                        count(constant_kind);
+                        return constants(index);
+                    }
+                    let index = self.single(heap_key, host)?;
+                    // (A view the runtime refuses reads zeros for this
+                    // draw, under no key; the place is not carried, so the
+                    // next build tries again.)
+                    let made = host.raw_at(index, &buffer, offset, len, lease.as_ref());
+                    if let Some(key) = key {
+                        self.raw_views.made(key, index, made);
+                    }
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
@@ -9443,6 +9529,36 @@ mod tests {
         slots.give_back(4, 20);
         assert_eq!(slots.take(4), Some(20));
         assert_eq!(slots.take(4), None);
+    }
+
+    /// vodka v0.9.0-rc.3 b28b04aae: a list's raw view of constants is found
+    /// again only for the same heap, buffer, slice, place and length; one
+    /// the runtime refused is not kept; a reset forgets them all.
+    #[test]
+    fn a_raw_constant_view_is_found_again_only_by_everything_it_shows() {
+        let key = RawViewKey { heap: 0x10, buffer: 0x2000, lease: 0, offset: 512, len: 256 };
+        let mut views = RawViews::default();
+        assert_eq!(views.get(key), None);
+        views.made(key, 40, true);
+        assert_eq!(views.get(key), Some(40));
+        // Any other part shown: another view.
+        for other in [
+            RawViewKey { heap: 0x11, ..key },
+            RawViewKey { buffer: 0x3000, ..key },
+            RawViewKey { lease: 0x4000, ..key },
+            RawViewKey { offset: 768, ..key },
+            RawViewKey { len: 512, ..key },
+        ] {
+            assert_eq!(views.get(other), None, "{other:?}");
+        }
+        // Refused at slot 41: a null view there, kept under no key.
+        let refused = RawViewKey { offset: 1024, ..key };
+        views.made(refused, 41, false);
+        assert_eq!(views.get(refused), None);
+        assert_eq!(views.get(key), Some(40));
+        // The list's slots given back: none is found.
+        crate::host::Reuse::reuse(&mut views);
+        assert_eq!(views.get(key), None);
     }
 
     /// vodka v0.9.0-rc.3 4a50ea759 and 8b30b1410: which shader reads of a
