@@ -62,6 +62,57 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+/// Whether an explicit `taa` off is to be kept from the title's block now:
+/// DLSS, FSR or DittoSR is asked for ([`larp_gpu::dlss::external_requested`])
+/// and `LARP_ALLOW_TAA_OFF=1` does not allow it.
+fn protect_jitter() -> bool {
+    static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let allow = *ALLOW.get_or_init(|| {
+        let allow = taa_off_allowed(std::env::var("LARP_ALLOW_TAA_OFF").ok().as_deref());
+        tracing::info!(
+            on = !allow,
+            "settings: an explicit taa = 0 is not given to the title while DLSS, FSR or DittoSR upscales, its jitter kept (LARP_ALLOW_TAA_OFF=1 gives it)"
+        );
+        allow
+    });
+    !allow && larp_gpu::dlss::external_requested()
+}
+
+fn taa_off_allowed(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// The value of option `key` for the title's block: `value`, except an
+/// explicit `taa` off while `protect` ([`protect_jitter`]): without TAA the
+/// title gives no jitter, and the upscaler's picture loses its detail. Then
+/// the title's own positive choice, or 1 (its default). Adapted from vodka
+/// v0.9.0-rc.3 8c0a147c9 (after larp-more-better v0.8.0).
+fn jitter_safe(key: &str, value: Option<f64>, protect: bool, title: Option<f64>) -> Option<f64> {
+    if protect && key == "taa" && value == Some(0.0) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!("settings: taa = 0 not given to the title, to keep the upscaler's jitter (LARP_ALLOW_TAA_OFF=1 gives it)");
+        });
+        return Some(title.filter(|&v| v > 0.0).unwrap_or(1.0));
+    }
+    value
+}
+
+/// After the upscaler changed in the menu: an explicit `taa` off is given to
+/// the title again at its next update, so that it goes in or stays out as
+/// [`jitter_safe`] now says (the upscaler does not go through the title's
+/// settings manager). Not over a change already waiting.
+fn queue_taa_for_switch(opts: &mut [Opt]) -> bool {
+    if let Some(o) = opts.iter_mut().find(|o| o.def.key == "taa")
+        && o.queued.is_none()
+        && o.written() == Some(0.0)
+    {
+        o.queued = Some(o.running);
+        return true;
+    }
+    false
+}
+
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -1373,6 +1424,7 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let protect = protect_jitter();
     let mut ours = Vec::new();
     let mut own = Vec::new();
     for o in &mut s.opts {
@@ -1386,7 +1438,7 @@ pub unsafe fn applying(block: *mut u8) {
         if first {
             own.push((o.def.key, o.number(was)));
         }
-        match o.written() {
+        match jitter_safe(o.def.key, o.written(), protect, o.title.or(Some(was))) {
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1516,6 +1568,7 @@ unsafe fn hand_over(manager: usize) {
     unsafe {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
+    let protect = protect_jitter();
     let mut given = Vec::new();
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
@@ -1530,7 +1583,8 @@ unsafe fn hand_over(manager: usize) {
             lod_want(o.written());
         }
         if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            && let Some(v) =
+                jitter_safe(o.def.key, pick.map(|i| o.def.choices[i].value), protect, o.title).or(o.title)
         {
             // SAFETY: our copy, BLOCK_SIZE bytes.
             unsafe { put(block, o.def.target, v) };
@@ -1590,8 +1644,8 @@ mod tests {
 
     use super::{
         LOD_KEY, LOD_SCALE_AT, LOD_TITLE, LOD_WANT, Opt, Pick, QUEUED, State, applying, asking, env,
-        env_values, file, get, legacy_ui_size, lod_hold, lod_say, lod_scale_once, lod_want, menu, parse,
-        put, state, test_globals,
+        env_values, file, get, jitter_safe, legacy_ui_size, lod_hold, lod_say, lod_scale_once, lod_want, menu,
+        parse, put, queue_taa_for_switch, state, taa_off_allowed, test_globals,
     };
 
     /// A state with one option, `def` at `pick`, the title not applied yet.
@@ -1924,6 +1978,43 @@ mod tests {
         scale.store(0.25f32.to_bits(), Ordering::Relaxed);
         frame();
         assert_eq!(held(), 0.25);
+    }
+
+    #[test]
+    fn an_explicit_taa_off_is_kept_from_the_title_only_while_an_upscaler_needs_its_jitter() {
+        // Off while protected: the title's own positive value, or 1.
+        assert_eq!(jitter_safe("taa", Some(0.0), true, Some(2.0)), Some(2.0));
+        assert_eq!(jitter_safe("taa", Some(0.0), true, Some(0.0)), Some(1.0));
+        assert_eq!(jitter_safe("taa", Some(0.0), true, None), Some(1.0));
+        // Not protected, not off, not taa, or the title's own: as it is.
+        assert_eq!(jitter_safe("taa", Some(0.0), false, Some(2.0)), Some(0.0));
+        for v in [None, Some(1.0), Some(2.0)] {
+            assert_eq!(jitter_safe("taa", v, true, Some(2.0)), v);
+        }
+        assert_eq!(jitter_safe("texture_detail", Some(0.0), true, Some(2.0)), Some(0.0));
+        // LARP_ALLOW_TAA_OFF: only `1` lets it through.
+        for (value, allowed) in [(None, false), (Some("1"), true), (Some(" 1 "), true), (Some("0"), false), (Some("on"), false)] {
+            assert_eq!(taa_off_allowed(value), allowed, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn an_upscaler_switch_gives_an_explicit_taa_off_again_but_no_other_and_not_over_a_waiting_change() {
+        let taa = SETTINGS.iter().find(|s| s.key == "taa").expect("setting exists");
+        let off = taa.choices.iter().position(|c| c.value == 0.0);
+        let mut s = one_option(taa, off);
+        assert!(queue_taa_for_switch(&mut s.opts));
+        assert_eq!(s.opts[0].queued, Some(off), "the running choice, again");
+        // A change already waiting stays as it is.
+        s.opts[0].queued = Some(None);
+        assert!(!queue_taa_for_switch(&mut s.opts));
+        assert_eq!(s.opts[0].queued, Some(None));
+        // Not off, or the title's own: nothing to give again.
+        for pick in [None, taa.choices.iter().position(|c| c.value == 1.0)] {
+            let mut s = one_option(taa, pick);
+            assert!(!queue_taa_for_switch(&mut s.opts), "{pick:?}");
+            assert_eq!(s.opts[0].queued, None);
+        }
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:

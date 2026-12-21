@@ -447,7 +447,10 @@ fn drain(
                         let _ = file.flush();
                     }
                     let _ = stderr.write_all(&buf);
-                    break;
+                    // Keep draining: a flush queued behind this error is
+                    // acked in this pass, and the dropped-count notice is
+                    // written after the batch, not in its middle.
+                    continue;
                 }
                 LogMsg::Flush(done) => {
                     ack = Some(done);
@@ -631,6 +634,42 @@ mod tests {
         assert_eq!(log.matches("urgent failure").count(), 4);
         assert_eq!(log.matches("queued").count(), QUEUE_CAP);
         assert!(!log.contains('\x1b'));
+    }
+
+    #[test]
+    fn a_flush_behind_an_error_is_acked_in_the_same_pass() {
+        /// Notes at each flush of stderr whether the ack has arrived.
+        struct Probe<'a> {
+            acked: Receiver<()>,
+            seen: &'a mut Vec<bool>,
+            out: &'a mut Vec<u8>,
+        }
+        impl Write for Probe<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.out.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.seen.push(self.acked.try_recv().is_ok());
+                Ok(())
+            }
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let (ack, acked) = mpsc::sync_channel(1);
+        tx.send(LogMsg::Error(Arc::new(Mutex::new(Some(b"error\n".to_vec()))))).unwrap();
+        tx.send(LogMsg::Line(b"after it\n".to_vec())).unwrap();
+        tx.send(LogMsg::Flush(ack)).unwrap();
+        drop(tx);
+        let (mut seen, mut out) = (Vec::new(), Vec::new());
+        let written = AtomicU64::new(0);
+        drain(rx, &AtomicU64::new(2), &written, Probe { acked, seen: &mut seen, out: &mut out }, None);
+        // One pass for the three, its ack sent after its flush; then the
+        // pass that finds the channel closed sees it. (Before: the error
+        // ended the first pass, and the ack came a pass later.)
+        assert_eq!(seen, [false, true]);
+        // The dropped-count notice follows the whole batch.
+        assert_eq!(out, b"error\nafter it\n[logging: dropped 2 events while output was slow]\n");
+        assert_eq!(written.load(Ordering::Relaxed), 2);
     }
 
     #[test]

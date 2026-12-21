@@ -174,28 +174,63 @@ impl Marks {
     }
 }
 
+/// `LARP_SKIP_TITLE_CLWB` (on unless `0`, `off`, `false` or `no`): while the
+/// heap is fed, [`written_back`] does not run the title's write-back loop.
+/// Read once.
+fn skip_title_clwb() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| skip_title_clwb_asked(std::env::var("LARP_SKIP_TITLE_CLWB").ok().as_deref()))
+}
+
+fn skip_title_clwb_asked(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| ["0", "off", "false", "no"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
+}
+
+/// What `xmem_cache_writeback_range(address, len)` returns: its first
+/// instruction, checked when the hook goes in (`lea rax, [rdx + rcx - 1]`,
+/// `larp_game::hooks` `HeapEvents::writeback`), and nothing after it writes
+/// `rax` (vodka's reading of 1.0.2.1: `and rcx, -64`, then `clwb [rcx]`,
+/// `add rcx, 64`, `cmp rcx, rax`, `jbe`, `ret`): the address of the range's
+/// last byte, wrapping as the `lea` does.
+const fn writeback_result(address: usize, len: usize) -> u64 {
+    address.wrapping_add(len).wrapping_sub(1) as u64
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless the heap is fed and [`skip_title_clwb`]:
+/// all it does is `clwb` each cache line of the range, which on the console
+/// hands CPU-written lines to the GPU. Here the range is ordinary memory
+/// whose bytes the feed has just been told of: the instruction changes
+/// nothing a later read returns and orders no store, while the loop is a
+/// pass over frame heaps 1 to 3 and the gpupool region each frame (vodka
+/// measured 0.27 CPU-ms a frame on the job workers). With the feed off, or
+/// before the table is set, the function runs as it was.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
     if !heapfeed::on() {
         return original(address, len);
     }
-    if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
-            heapfeed::written(address, len, Event::WriteBack);
+    let Some((t, image)) = TABLE.get() else {
+        return original(address, len);
+    };
+    if len > 0 {
+        heapfeed::written(address, len, Event::WriteBack);
+    }
+    let f = &t.frame_heaps;
+    for (i, &heap) in f.written_back.iter().enumerate() {
+        // SAFETY: the title's global, eight bytes per heap.
+        let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
+        if base != 0 && base == address {
+            MARKS.job_wrote(i, base, address + len);
         }
-        let f = &t.frame_heaps;
-        for (i, &heap) in f.written_back.iter().enumerate() {
-            // SAFETY: the title's global, eight bytes per heap.
-            let base: usize = unsafe { global(image + f.base + size_of::<u64>() * heap) };
-            if base != 0 && base == address {
-                MARKS.job_wrote(i, base, address + len);
-            }
-        }
+    }
+    // The feed asked again: an announcement that found the heap cannot be
+    // fed turns it off for good, and from then on the function runs.
+    if skip_title_clwb() && heapfeed::on() {
+        return writeback_result(address, len);
     }
     original(address, len)
 }
@@ -1606,6 +1641,37 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { view_guard::install(blake3_hex, base) };
     tracing::debug!("hook: heap events: all 17 hooks in; the title's statements that a range of the graphics heap is written are heard");
+    tracing::info!(
+        on = skip_title_clwb(),
+        "perf: xmem_cache_writeback_range's clwb loop left out while the heap is fed (LARP_SKIP_TITLE_CLWB, 0 runs it)"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{skip_title_clwb_asked, writeback_result};
+
+    #[test]
+    fn a_skipped_writeback_returns_what_the_lea_leaves_in_rax() {
+        // rcx the address, rdx the length: rax = rcx + rdx - 1.
+        assert_eq!(writeback_result(0x2_4000_0000, 0x1000), 0x2_4000_0fff);
+        assert_eq!(writeback_result(0x2_4000_003f, 2), 0x2_4000_0040);
+        // A length of 0: the byte before the address.
+        assert_eq!(writeback_result(0x2_4000_0040, 0), 0x2_4000_003f);
+        // Wrapping as the instruction does, never a panic on a title thread.
+        assert_eq!(writeback_result(0, 0), u64::MAX);
+        assert_eq!(writeback_result(usize::MAX, 2), 0);
+    }
+
+    #[test]
+    fn the_loop_is_left_out_unless_asked_not_to_be() {
+        for on in [None, Some(""), Some("1"), Some("on"), Some("yes"), Some("anything")] {
+            assert!(skip_title_clwb_asked(on), "{on:?}");
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "No"] {
+            assert!(!skip_title_clwb_asked(Some(off)), "{off:?}");
+        }
+    }
 }
 
 #[cfg(test)]

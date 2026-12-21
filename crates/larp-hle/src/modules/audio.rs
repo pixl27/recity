@@ -1267,6 +1267,20 @@ fn raise_for_audio() {
         }
     });
     tracing::info!(critical, mmcss, "XMA decoder: time-critical, Pro Audio task");
+    if let Some(hint) = mmcss_failure_hint(mmcss) {
+        tracing::warn!("XMA decoder: {hint}");
+    }
+}
+
+/// What to say when the "Pro Audio" registration failed: without it the
+/// decoder can crackle on a busy CPU (vodka #365), and a stopped or broken
+/// Multimedia Class Scheduler service is the usual cause.
+#[cfg(any(windows, test))]
+fn mmcss_failure_hint(registered: bool) -> Option<&'static str> {
+    (!registered).then_some(concat!(
+        "the Pro Audio task registration failed; sound may crackle while the CPU is busy. ",
+        "Check the Multimedia Class Scheduler service (PowerShell: Get-Service MMCSS) and repair it if it is stopped.",
+    ))
 }
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
@@ -2723,6 +2737,17 @@ mod tests {
 }
 
 /// Sizes and offsets as the console lays them out.
+#[cfg(test)]
+mod mmcss_tests {
+    use super::mmcss_failure_hint;
+
+    #[test]
+    fn the_repair_hint_comes_only_when_the_registration_failed() {
+        assert!(mmcss_failure_hint(false).is_some_and(|hint| hint.contains("Get-Service MMCSS")));
+        assert!(mmcss_failure_hint(true).is_none());
+    }
+}
+
 #[cfg(test)]
 mod abi {
     use super::*;

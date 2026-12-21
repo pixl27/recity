@@ -173,6 +173,14 @@ pub fn ask_upscaler(which: Option<u32>) {
     ASKED_UPSCALER.store(which, Relaxed);
 }
 
+/// Whether the next frame reset hands the title's upscaling to DLSS, FSR or
+/// DittoSR, which need the title's jitter: what is asked now, as it can
+/// answer, not what the last reset took (`larp_hle::settings` keeps the
+/// title's TAA on for them).
+pub fn external_requested() -> bool {
+    wanted() && NOT_USED.get().is_none() && asked_upscaler() != OWN
+}
+
 /// `upscaler` ([`DLSS`] or [`FSR`]) cannot answer in this run: why, for
 /// [`status`].
 pub fn missing(upscaler: u32, why: &str) {

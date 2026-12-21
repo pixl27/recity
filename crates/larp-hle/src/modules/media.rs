@@ -108,8 +108,10 @@ fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
+        // Two hex digits: `from_str_radix` also takes a sign (`%+4`).
         let hex = b
             .get(i + 1..i + 3)
+            .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
             .and_then(|h| std::str::from_utf8(h).ok());
         match (b[i], hex.and_then(|h| u8::from_str_radix(h, 16).ok())) {
             (b'%', Some(v)) => {
@@ -473,7 +475,21 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::local;
+    use super::{local, percent_decode};
+
+    #[test]
+    fn a_percent_escape_takes_two_hex_digits_and_no_sign() {
+        assert_eq!(percent_decode("a%20b%41"), "a bA");
+        assert_eq!(percent_decode("%e2%82%AC"), "\u{20ac}");
+        // A sign is no hex digit: the text is kept as it is.
+        assert_eq!(percent_decode("a%+4b"), "a%+4b");
+        assert_eq!(percent_decode("%-1"), "%-1");
+        assert_eq!(percent_decode("%+F"), "%+F");
+        // Too short or not hex.
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%4"), "%4");
+        assert_eq!(percent_decode("%g0"), "%g0");
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()

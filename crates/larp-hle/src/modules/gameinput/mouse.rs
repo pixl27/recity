@@ -2949,7 +2949,9 @@ pub fn handle_window_message(
                 } else {
                     i32::from(delta)
                 };
-                WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                let _ = WHEEL_ACCUM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
+                    Some(wheel_scrolled(acc, signed))
+                });
             }
             false
         }
@@ -3578,6 +3580,18 @@ fn wheel_press() -> i32 {
 
 /// Wheel notches kept for later presses: a quick spin's, not a long scroll's.
 const WHEEL_BACKLOG: i32 = 8;
+
+/// The wheel's waiting amount after a scroll of `delta`: added to it, except
+/// that a scroll the other way drops what waits for the way just left (a
+/// spin up then a notch down goes down at once, not after the spin's
+/// presses). From vodka v0.9.0-rc.3 c9d12afba (vodka #3589).
+fn wheel_scrolled(waiting: i32, delta: i32) -> i32 {
+    if delta != 0 && waiting != 0 && (delta < 0) != (waiting < 0) {
+        delta
+    } else {
+        waiting.saturating_add(delta)
+    }
+}
 
 /// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
 /// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
@@ -4388,6 +4402,20 @@ mod tests {
         ARMED_AIMING.store(true, Ordering::Relaxed);
         discard_motion();
         assert!(!ARMED_AIMING.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_scroll_the_other_way_drops_what_waits_for_the_way_just_left() {
+        // Same way, or nothing waiting: added.
+        assert_eq!(wheel_scrolled(0, 120), 120);
+        assert_eq!(wheel_scrolled(240, 120), 360);
+        assert_eq!(wheel_scrolled(-240, -120), -360);
+        // The other way: only the new scroll waits, a part notch included.
+        assert_eq!(wheel_scrolled(3 * 120, -120), -120);
+        assert_eq!(wheel_scrolled(-30, 120), 120);
+        // No scroll leaves it as it is.
+        assert_eq!(wheel_scrolled(360, 0), 360);
+        assert_eq!(wheel_scrolled(i32::MAX, 120), i32::MAX);
     }
 
     #[test]

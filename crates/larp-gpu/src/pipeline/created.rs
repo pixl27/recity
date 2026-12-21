@@ -842,6 +842,9 @@ fn try_read_key_file(dir: &Path, file: &str) -> io::Result<HashSet<String>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
+    // A text editor's UTF-8 signature, at the start only: it is not white
+    // space to `trim`, and would hide the first key.
+    let listed = listed.strip_prefix('\u{feff}').unwrap_or(&listed);
     Ok(listed.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect())
 }
 
@@ -1653,6 +1656,32 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join(DRAWN_FILE)).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines, vec!["aaa", "bbb", "ccc"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_key_file_keeps_its_first_key_after_a_utf8_signature() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-key-signature-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = ("0123456789abcdef0123456789abcdef", "fedcba9876543210fedcba9876543210");
+        for (text, case) in [
+            (format!("\u{feff}{a}\n{b}\n"), "LF"),
+            (format!("\u{feff}{a}\r\n{b}\r\n"), "CRLF"),
+            (format!("\u{feff}{a}\r\n{b}"), "no final line end"),
+        ] {
+            std::fs::write(dir.join(DRAWN_FILE), text).unwrap();
+            assert_eq!(read_key_file(&dir, DRAWN_FILE), HashSet::from([a.to_owned(), b.to_owned()]), "{case}");
+        }
+        // Only at the start: one later in the file stays part of its line.
+        std::fs::write(dir.join(DRAWN_FILE), format!("{a}\r\n\u{feff}{b}\r\n")).unwrap();
+        assert_eq!(read_key_file(&dir, DRAWN_FILE), HashSet::from([a.to_owned(), format!("\u{feff}{b}")]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

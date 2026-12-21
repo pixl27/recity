@@ -105,7 +105,10 @@ impl Title {
                 .find(|(p, _)| p == path)
                 .map(|(_, text)| text.as_str())
         };
-        let id = get("Game/TitleId").and_then(|v| u32::from_str_radix(v, 16).ok());
+        // Hex digits only: `from_str_radix` also takes a sign (`+1F`).
+        let id = get("Game/TitleId")
+            .filter(|v| v.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|v| u32::from_str_radix(v, 16).ok());
         let storage_mb = get("Game/PersistentLocalStorage/SizeMB").and_then(|v| v.parse().ok());
         Title {
             id: id.unwrap_or(0),
@@ -227,5 +230,27 @@ pub fn use_console_timers() {
     // SAFETY: the process's timer resolution, for the whole run.
     unsafe {
         timeBeginPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod title_id_tests {
+    use super::Title;
+
+    fn id(text: &str) -> u32 {
+        Title::from_manifest(&format!("<Game><TitleId>{text}</TitleId></Game>")).id
+    }
+
+    #[test]
+    fn a_title_id_is_hex_digits_with_no_sign() {
+        assert_eq!(id("4D5307E6"), 0x4D53_07E6);
+        assert_eq!(id("1f"), 31);
+        assert_eq!(id(" 1F "), 31);
+        // A sign is no hex digit: no id.
+        assert_eq!(id("+1F"), 0);
+        assert_eq!(id("+"), 0);
+        assert_eq!(id("-0"), 0);
+        assert_eq!(id("0x1F"), 0);
+        assert_eq!(id(""), 0);
     }
 }
