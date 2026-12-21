@@ -50,6 +50,11 @@ pub(crate) fn counts() -> (u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
+        // Once at start (the host is made): the state of each translator switch new with
+        // larp-more-better v0.8.0, as this host reads it.
+        for (name, state) in larp_shader::emit::new_switch_states() {
+            tracing::info!("translator switch {name}: {state}");
+        }
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -105,11 +110,15 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 }
 
 /// `s`, unless it binds what this layer does not give: descriptor tables or constants as root
-/// constant buffers, the title's samplers at registers of their own, user data packed
-/// (all off here: `larp_shader::emit` `set_cs_bank0` is never called).
+/// constant buffers, the title's samplers at registers of their own, user data packed, views
+/// promoted to a static table in `space4` (all off here: `larp_shader::emit` `set_cs_bank0` is
+/// never called, `LARP_STATIC_VIEW_PROMO` is off by default).
 fn bound_as_ours(s: HostShader) -> Result<HostShader, String> {
     if !s.flat_tables.is_empty() || !s.promo_cbvs.is_empty() {
         return Err("the translation reads root constant buffers this layer does not bind".into());
+    }
+    if !s.static_views.is_empty() {
+        return Err("the translation reads views from a static table this layer does not bind".into());
     }
     if s.global_sampler_regs || s.user_data.iter().any(|u| u.sparse != u.index) {
         return Err("the translation names samplers or user data at places this layer does not give".into());
@@ -445,6 +454,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         global_sampler_regs: false,
         flat_tables: Vec::new(),
         promo_cbvs: Vec::new(),
+        static_views: Vec::new(),
     })
 }
 
@@ -525,6 +535,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             global_sampler_regs: false,
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
             store_provenance: larp_shader::emit::StoreProvenance::unknown(),
         }
     };

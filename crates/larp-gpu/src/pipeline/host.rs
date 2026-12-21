@@ -2108,6 +2108,7 @@ mod replacement_fallback_tests {
             global_sampler_regs: false,
             flat_tables: Vec::new(),
             promo_cbvs: Vec::new(),
+            static_views: Vec::new(),
             store_provenance: larp_shader::emit::StoreProvenance::unknown(),
         }
     }

@@ -1165,6 +1165,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
         global_sampler_regs: false,
         flat_tables: Vec::new(),
         promo_cbvs: Vec::new(),
+        static_views: Vec::new(),
         stage: native.stage,
         dxil: Vec::new(),
         user_data: Vec::new(),
