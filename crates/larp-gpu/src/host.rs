@@ -6320,8 +6320,8 @@ pub(crate) fn inflight_raise(landed: u32, k: u32) -> u32 {
 /// 0xffff_ffff reads as [`INFLIGHT_NONE`]; a flagged piece that draws it
 /// copies nothing and its landing goes the old way, once every 2^32.
 fn inflight_tickets_landed(plans: &[&CardPlan]) {
-    let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(work) = work.as_mut() else {
+    let mut guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(work) = guard.as_mut() else {
         return;
     };
     let dwords = (work.differs.2 / 4) as usize;
@@ -6342,9 +6342,14 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
         }
     }
     // Every flight still to land was sent after these: what fetches the old
-    // way brought up to them concerns none of them.
+    // way brought up to them concerns none of them. Their copies may be the
+    // last references: let go once the lock is (vodka v0.9.0-rc.3
+    // 48490e350), so a copy's release never runs under `CARD_WORK`, which
+    // the submitting thread's compares take.
     if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
-        inflight.brought.retain(|b| b.3 > last);
+        let done: Vec<_> = inflight.brought.extract_if(.., |b| b.3 <= last).collect();
+        drop(guard);
+        drop(done);
     }
 }
 
@@ -11351,10 +11356,10 @@ impl Host {
         total: u64,
     ) -> Option<Vec<u8>> {
         struct Own {
-            list: Prelude,
+            list: Option<Prelude>,
             fence: ID3D12Fence,
             event: HANDLE,
-            sent: u64,
+            copy: ReadNow<ID3D12Resource>,
         }
         // SAFETY: D3D12 objects and an event handle, used under the lock.
         unsafe impl Send for Own {}
@@ -11362,23 +11367,26 @@ impl Host {
         let _zone = larp_tracy::zone!("mips: a level read back");
         let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
         if own.is_none() {
-            let list = self.own_pair()?;
             // SAFETY: plain objects of our own.
             *own = unsafe {
                 let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                Some(Own { list, fence, event, sent: 0 })
+                Some(Own { list: None, fence, event, copy: ReadNow::default() })
             };
         }
         let o = own.as_mut()?;
-        let buffer = self.read_back_buffer(Pool::ReadBack, total)?;
-        o.sent += 1;
-        let ((allocator, list), fence, event, sent) = (&o.list, &o.fence, o.event, o.sent);
-        // SAFETY: the list's last run was waited for under this lock; a live
-        // texture and buffer, footprints inside the buffer, subresources of
-        // the texture; the fence and the event are ours.
+        if o.list.is_none() {
+            o.list = self.own_pair();
+        }
+        let ((allocator, list), fence, event) = (o.list.as_ref()?, &o.fence, o.event);
+        // SAFETY: the slot (`ReadNow`) resets the allocator and the list only
+        // once the private fence has passed the last copy, and keeps that
+        // copy's texture and buffer until then; footprints inside the buffer,
+        // subresources of the texture; the fence and the event are ours.
         let ran = unsafe {
-            (|| -> windows::core::Result<()> {
+            let record = || -> windows::core::Result<(ID3D12CommandList, ID3D12Resource, ID3D12Resource)> {
+                let buffer =
+                    self.read_back_buffer(Pool::ReadBack, total).ok_or_else(windows::core::Error::empty)?;
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
                 for (sub, footprint) in parts {
@@ -11395,20 +11403,35 @@ impl Host {
                     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 }
                 list.Close()?;
+                Ok((list.cast::<ID3D12CommandList>()?, texture.clone(), buffer))
+            };
+            o.copy.run(|| fence.GetCompletedValue(), record, |list, sent| {
                 let graphics = &self.queues[crate::queues::GRAPHICS];
-                graphics.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>()?)]);
+                graphics.ExecuteCommandLists(&[Some(list)]);
                 graphics.Signal(fence, sent)?;
                 self.card_sent(crate::queues::GRAPHICS);
                 fence.SetEventOnCompletion(sent, event)?;
                 let _waiting = larp_tracy::zone!("wait: the card (a level read back)");
                 wait_card(event, "a mip level read back");
                 Ok(())
-            })()
+            })
         };
-        if let Err(e) = ran {
-            tracing::warn!(error = %e, "mips: a level could not be read back from the card");
-            return None;
-        }
+        let buffer = match ran {
+            Ok(Some(buffer)) => buffer,
+            // The last copy has not reached its fence (a signal or an event
+            // that failed after it was sent): nothing is reset under it.
+            Ok(None) => return None,
+            Err(e) => {
+                // A failed recording (a Close that failed spoils the list)
+                // sent nothing: the list is made anew next time. One that
+                // was sent keeps its list until its fence has passed.
+                if !o.copy.pending() {
+                    o.list = None;
+                }
+                tracing::warn!(error = %e, "mips: a level could not be read back from the card");
+                return None;
+            }
+        };
         let mut data = std::ptr::null_mut();
         let read = D3D12_RANGE { Begin: 0, End: total as usize };
         let written = D3D12_RANGE::default();
@@ -16206,6 +16229,128 @@ fn wait_long(event: HANDLE, what: &str) {
     }
 }
 
+/// The one copy in flight of [`Host::read_now`] (vodka v0.9.0-rc.3
+/// 2757e8ca0, its #4841): the copy's source and destination stay here until
+/// the private fence has passed the copy, and nothing is recorded again
+/// (the allocator and the list reset) before that. A `Signal` or an event
+/// that failed after the copy was sent, or a wake before the value, would
+/// otherwise drop the read-back buffer under the card's copy and reset the
+/// allocator the card still reads.
+struct ReadNow<T> {
+    /// The fence value of the last copy sent (0: none yet).
+    sent: u64,
+    /// That copy's source and destination, until the fence passes it.
+    pending: Option<(T, T)>,
+}
+
+impl<T> Default for ReadNow<T> {
+    fn default() -> Self {
+        ReadNow { sent: 0, pending: None }
+    }
+}
+
+impl<T> ReadNow<T> {
+    /// Whether a sent copy has not been seen finished yet.
+    fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// The last copy's destination, once the fence's completed value `done`
+    /// has reached it (`u64::MAX`: the device was removed, never).
+    fn take_completed(&mut self, done: u64) -> Option<T> {
+        if done == u64::MAX || done < self.sent {
+            return None;
+        }
+        self.pending.take().map(|(_, to)| to)
+    }
+
+    /// One read: none while the last copy has not passed the fence
+    /// (`completed` reads it); else `record` makes the list and names the
+    /// copy's source and destination, `send_and_wait` sends the list
+    /// signalling the fence value it is given and waits, and the destination
+    /// comes back only if the fence is seen at that value afterwards.
+    fn run<L, E>(
+        &mut self,
+        completed: impl Fn() -> u64,
+        record: impl FnOnce() -> Result<(L, T, T), E>,
+        send_and_wait: impl FnOnce(L, u64) -> Result<(), E>,
+    ) -> Result<Option<T>, E> {
+        if self.pending.is_some() && self.take_completed(completed()).is_none() {
+            return Ok(None);
+        }
+        let (list, from, to) = record()?;
+        self.sent += 1;
+        self.pending = Some((from, to));
+        send_and_wait(list, self.sent)?;
+        Ok(self.take_completed(completed()))
+    }
+}
+
+#[cfg(test)]
+mod read_now_tests {
+    use super::ReadNow;
+    use std::rc::Rc;
+
+    #[test]
+    fn a_copy_whose_signal_failed_keeps_its_resources_and_blocks_the_next_recording() {
+        let (from, to) = (Rc::new('t'), Rc::new('b'));
+        let mut read = ReadNow::default();
+        // Sent as value 1, then the signal failed: an error, and both
+        // resources are still held by the slot (count 2 = ours + the slot's).
+        let sent = read.run(|| 0, || Ok(((), from.clone(), to.clone())), |(), value| Err(value));
+        assert_eq!(sent, Err(1));
+        assert!(read.pending());
+        assert_eq!((Rc::strong_count(&from), Rc::strong_count(&to)), (2, 2));
+        // While the fence reads 0, or the device is gone (u64::MAX), nothing
+        // is recorded or sent.
+        for done in [0, u64::MAX] {
+            let next = read.run(
+                || done,
+                || -> Result<((), Rc<char>, Rc<char>), u64> { panic!("recorded over a copy in flight") },
+                |(), _| panic!("sent over a copy in flight"),
+            );
+            assert_eq!(next, Ok(None));
+            assert_eq!((Rc::strong_count(&from), Rc::strong_count(&to)), (2, 2));
+        }
+        // The fence reaches 1: the old copy goes, a new one is value 2.
+        let (from2, to2) = (Rc::new('u'), Rc::new('c'));
+        let got = read.run(|| 2, || Ok::<_, u64>(((), from2.clone(), to2.clone())), |(), value| {
+            assert_eq!(value, 2);
+            Ok(())
+        });
+        assert!(Rc::ptr_eq(&got.unwrap().unwrap(), &to2));
+        assert_eq!((Rc::strong_count(&from), Rc::strong_count(&to)), (1, 1));
+        assert_eq!(Rc::strong_count(&from2), 1);
+        assert!(!read.pending());
+    }
+
+    #[test]
+    fn a_wake_before_the_value_hands_nothing_back() {
+        let mut read = ReadNow::default();
+        // Sent as value 1, the wait returned, the fence still reads 0.
+        assert_eq!(read.run(|| 0, || Ok::<_, ()>(((), 10, 20)), |(), _| Ok(())), Ok(None));
+        assert!(read.pending());
+        // Later the fence reads 1: the old destination is let go, and the
+        // next read (value 2) records again.
+        assert_eq!(read.run(|| 2, || Ok::<_, ()>(((), 11, 21)), |(), value| {
+            assert_eq!(value, 2);
+            Ok(())
+        }), Ok(Some(21)));
+    }
+
+    #[test]
+    fn a_failed_recording_sends_nothing_and_leaves_the_slot_free() {
+        let mut read: ReadNow<u8> = ReadNow::default();
+        assert_eq!(read.run(|| 0, || Err("close"), |(), _| panic!("sent")), Err("close"));
+        assert!(!read.pending());
+        // The value is not used up by a recording that failed.
+        assert_eq!(read.run(|| 1, || Ok::<_, &str>(((), 1, 2)), |(), value| {
+            assert_eq!(value, 1);
+            Ok(())
+        }), Ok(Some(2)));
+    }
+}
+
 /// Waits for `event`, which the card sets at a fence value. With the
 /// debugging aids, a wait of more than 10 s is said (once per wait, and
 /// again when it ends): a title that stops making frames with no other
@@ -16534,12 +16679,39 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+/// The native swap chain's back buffers when `LARP_SWAPCHAIN_BUFFERS` is
+/// not set.
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// `LARP_SWAPCHAIN_BUFFERS` (2 to 4, clamped; unset or not a number:
+/// [`BUFFERS`]): the native swap chain's back buffers (vodka v0.9.0-rc.3
+/// f189c6638, after lmb v0.8.0). vodka makes three by default; here two
+/// stay the default, on purpose: our frame generation's pacer and its
+/// latency work were measured with two, and a third buffer is a present
+/// pacing change the coordinator benches first.
+fn parse_swapchain_buffers(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).map_or(BUFFERS, |n| n.clamp(2, 4))
+}
+
+/// [`parse_swapchain_buffers`] of the variable, read and said once.
+fn native_buffers() -> u32 {
+    static NATIVE: OnceLock<u32> = OnceLock::new();
+    *NATIVE.get_or_init(|| {
+        let asked = std::env::var("LARP_SWAPCHAIN_BUFFERS").ok();
+        let buffers = parse_swapchain_buffers(asked.as_deref());
+        tracing::info!(
+            buffers,
+            asked = asked.as_deref().unwrap_or("unset"),
+            "swap chain: native back buffers (LARP_SWAPCHAIN_BUFFERS; 2 unless asked)"
+        );
+        buffers
+    })
+}
+
+/// The swap chain's back buffers: [`native_buffers`], or Streamline's count
+/// where its frame generation owns the swap chain (`crate::slfg::buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() { crate::slfg::buffers() } else { native_buffers() }
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -16720,10 +16892,32 @@ fn parse_present_max_inflight(value: &str) -> usize {
 }
 
 fn present_max_inflight() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var_os("LARP_PRESENT_MAX_INFLIGHT").map_or(0, |value| parse_present_max_inflight(&value.to_string_lossy()))
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    let explicit = *LIMIT.get_or_init(|| {
+        std::env::var_os("LARP_PRESENT_MAX_INFLIGHT").map(|value| parse_present_max_inflight(&value.to_string_lossy()))
+    });
+    paced_in_flight(explicit, buffers(), || {
+        crate::slfg::ready()
+            || crate::dlssfg::running().is_some()
+            || crate::dlssfg::asked_on()
+            || crate::reflex::presenting() != 0
     })
+}
+
+/// The most present copies ahead: `LARP_PRESENT_MAX_INFLIGHT` where it is
+/// set (0: no limit); else, with more back buffers than two
+/// (`LARP_SWAPCHAIN_BUFFERS`) and nothing else pacing the presents
+/// (`paced`: Streamline, larp's frame generation running or asked for, or
+/// Reflex), the buffers beyond two (vodka v0.9.0-rc.3 f189c6638), so a
+/// third buffer does not let one more frame queue up; else none. With the
+/// default two buffers: no limit, as before.
+fn paced_in_flight(explicit: Option<usize>, buffers: u32, paced: impl FnOnce() -> bool) -> usize {
+    match explicit {
+        Some(limit) => limit,
+        None if buffers <= 2 => 0,
+        None if paced() => 0,
+        None => (buffers - 2) as usize,
+    }
 }
 
 /// The flight to wait for before one more present copy goes ahead: the
@@ -16746,7 +16940,37 @@ fn oldest_excess_flight<T>(ahead: &[(T, u64)], finished: u64, limit: usize) -> O
 
 #[cfg(test)]
 mod present_inflight_tests {
-    use super::{oldest_excess_flight, parse_present_max_inflight};
+    use super::{oldest_excess_flight, paced_in_flight, parse_present_max_inflight, parse_swapchain_buffers};
+
+    #[test]
+    fn two_back_buffers_unless_two_to_four_are_asked() {
+        // Unset or not a number: today's two.
+        for raw in [None, Some(""), Some("three"), Some("-3"), Some("2.5")] {
+            assert_eq!(parse_swapchain_buffers(raw), 2, "{raw:?}");
+        }
+        // Within 2..=4 as asked; below and above clamped.
+        let asked = [("0", 2), ("1", 2), ("2", 2), (" 3 ", 3), ("4", 4), ("5", 4), ("16", 4)];
+        for (raw, buffers) in asked {
+            assert_eq!(parse_swapchain_buffers(Some(raw)), buffers, "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_third_buffer_holds_one_copy_ahead_only_when_nothing_else_paces() {
+        let never = || -> bool { panic!("asked whether something paces") };
+        // Two buffers, no explicit limit: no limit, and nothing is asked.
+        assert_eq!(paced_in_flight(None, 2, never), 0);
+        // Three or four, nothing else pacing: one or two copies ahead.
+        assert_eq!(paced_in_flight(None, 3, || false), 1);
+        assert_eq!(paced_in_flight(None, 4, || false), 2);
+        // Frame generation, Streamline or Reflex pace them: no limit.
+        assert_eq!(paced_in_flight(None, 3, || true), 0);
+        // An explicit limit wins, 0 included, whatever paces.
+        for buffers in 2..=4 {
+            assert_eq!(paced_in_flight(Some(0), buffers, never), 0);
+            assert_eq!(paced_in_flight(Some(5), buffers, never), 5);
+        }
+    }
 
     #[test]
     fn the_limit_is_none_or_one_to_eight() {
@@ -20311,8 +20535,8 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
-    if result.0 == 0 {
+    if accepted_present(result) {
+        crate::overlay::perf::presented();
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -20324,6 +20548,33 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             message = %result.message(),
             "swap chain: Present did not plainly succeed (said once per result)"
         );
+    }
+}
+
+/// Whether a Present's result is a picture the swap chain took, for F9's
+/// count (vodka v0.9.0-rc.3 11ccdabb0, its #4376 by justlacia): only
+/// `S_OK`. A status such as `DXGI_STATUS_OCCLUDED` is a success code to
+/// `HRESULT::is_ok` but shows nothing, and an error shows nothing either.
+fn accepted_present(result: windows::core::HRESULT) -> bool {
+    result.0 == 0
+}
+
+#[cfg(test)]
+mod accepted_present_tests {
+    use super::accepted_present;
+    use windows::core::HRESULT;
+
+    #[test]
+    fn only_a_plain_success_is_a_shown_present() {
+        assert!(accepted_present(HRESULT(0)));
+        // DXGI_STATUS_OCCLUDED (0x087A0001), DXGI_STATUS_MODE_CHANGED
+        // (0x087A0007): success codes that show nothing.
+        assert!(!accepted_present(HRESULT(0x087A_0001)));
+        assert!(!accepted_present(HRESULT(0x087A_0007)));
+        // DXGI_ERROR_DEVICE_REMOVED (0x887A0005), DXGI_ERROR_DEVICE_RESET
+        // (0x887A0007).
+        assert!(!accepted_present(HRESULT(0x887A_0005_u32 as i32)));
+        assert!(!accepted_present(HRESULT(0x887A_0007_u32 as i32)));
     }
 }
 
