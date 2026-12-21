@@ -2209,6 +2209,21 @@ impl Store {
         }
     }
 
+    /// `bytes` dropped at `frame` with `started` submissions started go:
+    /// added to the last entry when it has the same two, as only their
+    /// total is read; else a new entry. A drop of many textures at once
+    /// stays one entry, not one each (vodka v0.9.0-rc.3 a99e7d958).
+    fn note_drop(&mut self, started: u64, frame: u64, bytes: u64) {
+        if let Some((last, at, total)) = self.going.back_mut()
+            && (*last, *at) == (started, frame)
+            && let Some(sum) = total.checked_add(bytes)
+        {
+            *total = sum;
+            return;
+        }
+        self.going.push_back((started, frame, bytes));
+    }
+
     fn trim_to_limit(&mut self, frame: u64) {
         while self.limit == 0 || self.kept_bytes > self.limit {
             if self.drop_oldest(frame).is_none() {
@@ -2223,7 +2238,7 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.note_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -2316,6 +2331,29 @@ mod kept_cap_tests {
         assert!(store.kept.is_empty() && store.by_name.is_empty());
         assert_eq!(store.kept_bytes, 0);
         assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), 2 * mb);
+    }
+
+    /// Drops at the same submissions started and frame share one entry,
+    /// in order: 1024 drops of 64 bytes are one of 65 536; a later pair
+    /// starts its own, and so does another frame. What a trim still counts
+    /// as going is what it counted with one entry per drop.
+    #[test]
+    fn drops_at_one_point_share_an_entry() {
+        let mut store = super::Store::default();
+        for _ in 0..1024 {
+            store.note_drop(7, 10, 64);
+        }
+        store.note_drop(8, 10, 32);
+        store.note_drop(8, 11, 16);
+        assert_eq!(store.going, [(7, 10, 65_536), (8, 10, 32), (8, 11, 16)]);
+        // finished, frame: with GOING_FRAMES 3, an entry still goes while
+        // its submissions have not finished or under 3 frames passed.
+        assert_eq!(super::GOING_FRAMES, 3);
+        for (finished, frame, still) in [(6, 14, 65_584), (7, 13, 48), (8, 13, 16), (8, 14, 0)] {
+            let mut s = super::Store { going: store.going.clone(), ..Default::default() };
+            s.going.retain(|&(started, at, _)| finished < started || frame < at + super::GOING_FRAMES);
+            assert_eq!(s.going.iter().map(|g| g.2).sum::<u64>(), still, "{finished} {frame}");
+        }
     }
 
     /// vodka v0.9.0-rc.3 7b6aca298: the shared look at the card is taken
