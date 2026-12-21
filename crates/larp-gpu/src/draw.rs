@@ -798,6 +798,15 @@ impl SingleSlots {
         }
         self.remaining.next()
     }
+
+    /// `index`, the slot of `heap` just taken ([`SingleSlots::take`] or the
+    /// first of a new run, [`State::single`]), handed out again next: its
+    /// view was not made. Any other slot stays taken until the list's reset.
+    fn give_back(&mut self, heap: usize, index: u32) {
+        if self.heap == heap && index.checked_add(1) == Some(self.remaining.start) {
+            self.remaining.start = index;
+        }
+    }
 }
 
 /// The temporaries of a bind, kept with the list's state so that a bind
@@ -7199,7 +7208,14 @@ impl State {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
             let width = unsafe { buffer.GetDesc() }.Width;
-            host.raw_at(view, &buffer, 0, width, None);
+            // (Refused by the runtime: the slot, nulled, goes back, and the
+            // chunk has no view, as with no slot free; a null view cannot
+            // give a stage its lists.)
+            if !host.raw_at(view, &buffer, 0, width, None) {
+                self.singles.give_back(heap_key, view);
+                once!("draw: dropped, the runtime refused the raw view of a stage's table lists");
+                return None;
+            }
             self.list_views.insert((heap_key, chunk), view);
         }
         Some((chunk, offset, to.cast()))
@@ -7457,7 +7473,9 @@ impl State {
                 Some(Constants::At(buffer, offset, lease)) => {
                     let index = self.single(heap_key, host)?;
                     // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
+                    // each source holds them on 256 bytes. A view the
+                    // runtime refuses reads zeros for this draw; the place
+                    // is not carried, so the next build tries again.)
                     host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256), lease.as_ref());
                     count(constant_kind);
                     count(constant_made_kind);
@@ -9342,6 +9360,28 @@ mod tests {
         // Another heap's slots are dropped, not handed out.
         let mut slots = SingleSlots { heap: 4, remaining: 14..16 };
         assert_eq!(slots.take(5), None);
+        assert_eq!(slots.take(4), None);
+    }
+
+    /// vodka v0.9.0-rc.3 529f8084f: the slot of a raw view the runtime
+    /// refused goes back to the list's run and is the next one handed out;
+    /// a slot of another heap, or one taken before the last, does not.
+    #[test]
+    fn a_slot_whose_view_was_refused_is_handed_out_again_next() {
+        let mut slots = SingleSlots { heap: 4, remaining: 12..14 };
+        assert_eq!(slots.take(4), Some(12));
+        slots.give_back(4, 12);
+        assert_eq!(slots.take(4), Some(12));
+        assert_eq!(slots.take(4), Some(13));
+        // Not the last taken (12, then 13 taken), or another heap's: kept.
+        slots.give_back(4, 12);
+        slots.give_back(5, 13);
+        assert_eq!(slots.take(4), None);
+        // The first slot of a new run of one ([`State::single`] hands out
+        // `first` and keeps `first + 1..first + 1`).
+        let mut slots = SingleSlots { heap: 4, remaining: 21..21 };
+        slots.give_back(4, 20);
+        assert_eq!(slots.take(4), Some(20));
         assert_eq!(slots.take(4), None);
     }
 

@@ -719,6 +719,34 @@ fn point_sampler() -> D3D12_SAMPLER_DESC {
     }
 }
 
+/// A raw view made by `create`, which says whether the runtime made it; on
+/// a refusal `null_raw` writes a null raw view in its place, so the slot
+/// never goes on showing what it showed before. Returns whether it was made.
+fn write_raw_srv(create: impl FnOnce() -> bool, null_raw: impl FnOnce()) -> bool {
+    if create() {
+        return true;
+    }
+    null_raw();
+    false
+}
+
+/// The heap view's range made public, under its lock, once its view at the
+/// first dynamic slot was tried: `[from, from + len)` if it was `made` (the
+/// end stored last: a reader that sees it sees the start), its end; else
+/// "tried and not made" (start `u64::MAX`, end 0), and no offset in a slot
+/// that reads zeros.
+fn publish_heap_view(range: &[std::sync::atomic::AtomicU64; 2], from: u64, len: u64, made: bool) -> Option<u64> {
+    use std::sync::atomic::Ordering::Release;
+    if !made {
+        range[0].store(u64::MAX, Release);
+        return None;
+    }
+    let end = from + len;
+    range[0].store(from, Release);
+    range[1].store(end, Release);
+    Some(end)
+}
+
 /// A plain point sampler at `at`.
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
@@ -1150,7 +1178,7 @@ impl HostHeap {
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::Acquire;
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
             (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
@@ -1195,15 +1223,17 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len, None);
+        let made = self.raw_at(self.dynamic_base, &buffer, 0, len, None);
+        // (A view the runtime refused: its slot reads zeros, and no list may
+        // name an offset in it; their constants are read through views made
+        // at each bind.)
+        let end = publish_heap_view(range, from, len, made)?;
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
             self.dynamic_base
         );
-        range[0].store(from, Release);
-        range[1].store(from + len, Release);
-        within(from, from + len)
+        within(from, end)
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -1633,7 +1663,10 @@ impl HostHeap {
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer. `lease`: the slice of `buffer` the
-    /// bytes are in (`crate::directslab`), held by the slot.
+    /// bytes are in (`crate::directslab`), held by the slot. Returns whether
+    /// the view was made: one the runtime refuses (`crate::byteviews::srv`)
+    /// leaves a null raw view at the slot instead of what it showed before,
+    /// and holds nothing; the caller keeps the slot under no key of the view.
     pub(crate) fn raw_at(
         &self,
         index: u32,
@@ -1641,8 +1674,8 @@ impl HostHeap {
         offset: u64,
         len: u64,
         lease: Option<&std::sync::Arc<crate::directslab::DirectLease>>,
-    ) {
-        let Some(host) = host() else { return };
+    ) -> bool {
+        let Some(host) = host() else { return false };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -1657,9 +1690,15 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
-        self.set_shift(index, 0);
-        self.keep_shown(index, buffer, lease);
+        let made = write_raw_srv(
+            || crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index)),
+            || self.null_raw_at(index),
+        );
+        if made {
+            self.set_shift(index, 0);
+            self.keep_shown(index, buffer, lease);
+        }
+        made
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3412,7 +3451,11 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    // (Refused by byte offset: a null view, as for the refusals above.)
+    if !crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at) {
+        null_buffer(w::REFUSED);
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -5117,6 +5160,44 @@ mod tests {
                 assert_eq!(desc.MaxAnisotropy, 1);
             }
         }
+    }
+
+    /// vodka v0.9.0-rc.3 529f8084f: a raw view the runtime refuses leaves a
+    /// null raw view at its slot, not the view the slot showed before; one it
+    /// makes is left alone.
+    #[test]
+    fn a_refused_raw_view_leaves_a_null_view_at_its_slot() {
+        use std::cell::Cell;
+        // The slot shows an older view (1); the view asked for is 2; null 0.
+        for runtime_makes in [true, false] {
+            let slot = Cell::new(1);
+            let made = write_raw_srv(
+                || {
+                    if runtime_makes {
+                        slot.set(2);
+                    }
+                    runtime_makes
+                },
+                || slot.set(0),
+            );
+            assert_eq!(made, runtime_makes);
+            assert_eq!(slot.get(), if runtime_makes { 2 } else { 0 });
+        }
+    }
+
+    /// vodka v0.9.0-rc.3 446fc3848: a heap view the runtime refused names no
+    /// offset (start `u64::MAX`, end 0: "tried and not made", which
+    /// `HostHeap::heap_view` answers with none from then on); one it made
+    /// names `[from, from + len)`.
+    #[test]
+    fn a_refused_heap_view_publishes_no_range() {
+        use std::sync::atomic::Ordering::Acquire;
+        let refused: [std::sync::atomic::AtomicU64; 2] = Default::default();
+        assert_eq!(publish_heap_view(&refused, 0x1000, 0x200, false), None);
+        assert_eq!((refused[0].load(Acquire), refused[1].load(Acquire)), (u64::MAX, 0));
+        let made: [std::sync::atomic::AtomicU64; 2] = Default::default();
+        assert_eq!(publish_heap_view(&made, 0x1000, 0x200, true), Some(0x1200));
+        assert_eq!((made[0].load(Acquire), made[1].load(Acquire)), (0x1000, 0x1200));
     }
 
     #[test]
