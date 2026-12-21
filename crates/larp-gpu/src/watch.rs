@@ -1218,44 +1218,48 @@ enum BlockStripeGuard {
     Many(Vec<std::sync::MutexGuard<'static, ()>>),
 }
 
-fn lock_block_stripes(start: usize, end: usize) -> BlockStripeGuard {
+// One bit of a u64 per stripe lock ([`block_stripe_mask`]).
+const _: () = assert!(BLOCK_STRIPES == u64::BITS as usize);
+
+/// The stripe locks the byte range `[start, end)` needs, one bit each: its
+/// stripes in a row, from the last lock back round to the first; all of
+/// them for a range over as many stripes as there are locks; none for an
+/// empty range. A mask, where a sorted list of indices was made at each
+/// write and opening (vodka v0.9.0-rc.3 a99e7d958).
+fn block_stripe_mask(start: usize, end: usize) -> u64 {
     if start >= end {
-        return BlockStripeGuard::Many(Vec::new());
+        return 0;
     }
-    let b0 = start / BLOCK;
-    let b1 = (end - 1) / BLOCK;
-    let s0 = b0 / STRIPE_BLOCKS;
-    let s1 = b1 / STRIPE_BLOCKS;
-    if s0 == s1 {
-        let stripe = s0 & (BLOCK_STRIPES - 1);
-        return BlockStripeGuard::One(BLOCK_LOCKS[stripe].lock().unwrap_or_else(|e| e.into_inner()));
+    let first = start / BLOCK / STRIPE_BLOCKS;
+    let last = (end - 1) / BLOCK / STRIPE_BLOCKS;
+    let count = last - first + 1;
+    if count >= BLOCK_STRIPES {
+        return u64::MAX;
     }
-    if s1 - s0 + 1 >= BLOCK_STRIPES {
-        return BlockStripeGuard::Many(
-            BLOCK_LOCKS
-                .iter()
-                .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
-                .collect(),
-        );
-    }
-    let mut stripes: Vec<usize> = (s0..=s1).map(|s| s & (BLOCK_STRIPES - 1)).collect();
-    stripes.sort_unstable();
-    stripes.dedup();
-    BlockStripeGuard::Many(
-        stripes
-            .into_iter()
-            .map(|s| BLOCK_LOCKS[s].lock().unwrap_or_else(|e| e.into_inner()))
-            .collect(),
-    )
+    ((1u64 << count) - 1).rotate_left((first % BLOCK_STRIPES) as u32)
 }
 
-fn lock_block_stripe_list(stripes: &mut Vec<usize>) -> Vec<std::sync::MutexGuard<'static, ()>> {
-    stripes.sort_unstable();
-    stripes.dedup();
-    stripes
-        .iter()
-        .map(|&s| BLOCK_LOCKS[s].lock().unwrap_or_else(|e| e.into_inner()))
-        .collect()
+/// The locks of `mask`, each once, taken in ascending order whatever the
+/// range's wrap (the one order every taker keeps).
+fn lock_block_mask(mut mask: u64) -> BlockStripeGuard {
+    let lock = |i: usize| BLOCK_LOCKS[i].lock().unwrap_or_else(|e| e.into_inner());
+    if mask.is_power_of_two() {
+        return BlockStripeGuard::One(lock(mask.trailing_zeros() as usize));
+    }
+    let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+    while mask != 0 {
+        guards.push(lock(mask.trailing_zeros() as usize));
+        mask &= mask - 1;
+    }
+    BlockStripeGuard::Many(guards)
+}
+
+fn lock_block_stripes(start: usize, end: usize) -> BlockStripeGuard {
+    // The common write within one stripe takes its lock straight away.
+    if start < end && start / BLOCK / STRIPE_BLOCKS == (end - 1) / BLOCK / STRIPE_BLOCKS {
+        return BlockStripeGuard::One(BLOCK_LOCKS[block_stripe(start / BLOCK)].lock().unwrap_or_else(|e| e.into_inner()));
+    }
+    lock_block_mask(block_stripe_mask(start, end))
 }
 
 struct Guards {
@@ -2483,24 +2487,16 @@ pub(crate) fn opening(ranges: impl Iterator<Item = (usize, usize)>) {
     for &(at, len) in &ranges {
         crate::finals::written(at, len, true);
     }
-    let ranges = ranges.into_iter();
-    // The byte ranges whose guarded blocks are opened.
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    let mut stripes: Vec<usize> = Vec::new();
-    for (at, len) in ranges {
-        let end = at.saturating_add(len);
-        if at < end {
-            let s0 = (at / BLOCK) / STRIPE_BLOCKS;
-            let s1 = ((end - 1) / BLOCK) / STRIPE_BLOCKS;
-            if s1 - s0 + 1 >= BLOCK_STRIPES {
-                stripes.extend(0..BLOCK_STRIPES);
-            } else {
-                stripes.extend((s0..=s1).map(|s| s & (BLOCK_STRIPES - 1)));
-            }
-        }
-        spans.push((at, end));
+    // The byte ranges whose guarded blocks are opened, in the ranges' own
+    // storage, and the stripe locks they need.
+    let mut spans = ranges;
+    let mut stripes = 0;
+    for span in &mut spans {
+        let end = span.0.saturating_add(span.1);
+        stripes |= block_stripe_mask(span.0, end);
+        span.1 = end;
     }
-    let _stripes = lock_block_stripe_list(&mut stripes);
+    let _stripes = lock_block_mask(stripes);
     let mut g = guards_mut();
     // Every opening under one hold (a block taken off the guards here is
     // read-only until `open_blocks` below, and a write to it meanwhile must
@@ -3485,6 +3481,36 @@ mod watch_tests {
 
     /// Serializes tests that touch `AHEAD` state or install/exercise `MEM_MAPPED` views.
     static WATCH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A range's mask holds the bit of every stripe a block of it is in
+    /// ([`block_stripe`]) and no other, a run past the last lock wrapping
+    /// to the first; 64 stripes or more is every lock, an empty range none.
+    /// The locks are then taken each once, a lone one as `One`.
+    #[test]
+    fn a_stripe_mask_holds_the_stripes_of_the_range_blocks() {
+        let stripe = STRIPE_BLOCKS * BLOCK;
+        let by_blocks = |start: usize, end: usize| {
+            (start / BLOCK..=(end - 1) / BLOCK).fold(0u64, |m, b| m | 1 << block_stripe(b))
+        };
+        for (start, end) in [
+            (0, 1),
+            (stripe - 1, stripe + 1),
+            (5 * stripe + 7, 9 * stripe),
+            (62 * stripe, 66 * stripe + 3),
+            (63 * stripe + BLOCK, 64 * stripe + 1),
+            (130 * stripe, 133 * stripe),
+            (3 * stripe, 66 * stripe),
+        ] {
+            assert_eq!(block_stripe_mask(start, end), by_blocks(start, end), "{start:#x}..{end:#x}");
+        }
+        assert_eq!(block_stripe_mask(62 * stripe, 66 * stripe), 0b11 | 0b11 << 62);
+        assert_eq!(block_stripe_mask(stripe, 65 * stripe), u64::MAX);
+        assert_eq!(block_stripe_mask(stripe, stripe), 0);
+        assert_eq!(block_stripe_mask(9, 3), 0);
+        assert!(matches!(lock_block_mask(1 << 5), BlockStripeGuard::One(_)));
+        assert!(matches!(lock_block_mask(0b11 | 0b11 << 62), BlockStripeGuard::Many(g) if g.len() == 4));
+        assert!(matches!(lock_block_mask(0), BlockStripeGuard::Many(g) if g.is_empty()));
+    }
 
     #[test]
     fn a_wait_spins_then_yields_then_sleeps_unless_the_backoff_is_off() {
