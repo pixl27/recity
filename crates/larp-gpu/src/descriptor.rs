@@ -1422,11 +1422,58 @@ static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64:
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
-/// The stripe of the record at `handle`: by its 32-byte slot, the slot's
+/// The stripe of the record at `handle`: by its 32-byte slot (or with
+/// coarse stripes its 256-byte group, [`stripe_shift`]), the slot's
 /// 4096-slot page and the page's 4096-page group mixed in.
+#[inline]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    let slot = (handle >> 5) as usize;
+    let slot = (handle >> (5 + stripe_shift())) as usize;
     &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
+}
+
+/// With coarse stripes, eight 32-byte view slots (sixteen samplers) in a
+/// row share one stripe, and a copy of a run of them counts one write per
+/// group ([`copy_simple`]) instead of one per slot.
+const COARSE_STRIPE_SHIFT: u32 = 3;
+
+/// `LARP_DESCRIPTOR_COARSE_STRIPES`: on unless `0` or `off` (vodka
+/// v0.9.0-rc.3 e0a93bd43, its default from c4a876352); off, a stripe per
+/// 32-byte slot as before. One answer for the run (a `OnceLock`, asked
+/// first at the first heap's making for its line at start): every writer
+/// and reader takes the same stripes. Safe to share since no writer reads
+/// or waits for a record while its guard is held ([`writing`]'s callers:
+/// `write_words`, [`copy_simple`], `crate::slotfree::defer`).
+#[inline]
+fn stripe_shift() -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if crate::perf_flags::env_bool(&ON, "LARP_DESCRIPTOR_COARSE_STRIPES", "descriptor stripes by groups of 256 bytes") {
+        COARSE_STRIPE_SHIFT
+    } else {
+        0
+    }
+}
+
+/// The runs of a copy of `count` slots of `step` bytes to `dst` that lie
+/// in one group of `group` bytes (a power of two: a stripe's span), as
+/// (first slot, slots), in the copy's order: from the last slot back with
+/// `back`, a run then being its first slot and the ones below it. A slot's
+/// group is its first byte's, as for [`stripe`].
+fn stripe_runs(dst: u64, count: u32, step: u64, back: bool, group: u64) -> impl Iterator<Item = (u32, u32)> {
+    debug_assert!(group.is_power_of_two() && step != 0);
+    let mut left = count;
+    std::iter::from_fn(move || {
+        if left == 0 {
+            return None;
+        }
+        let first = if back { left - 1 } else { count - left };
+        let handle = dst + u64::from(first) * step;
+        let start = handle & !(group - 1);
+        // The slots of the group from `first` on in the copy's direction.
+        let n = if back { (handle - start) / step + 1 } else { (start + group - handle).div_ceil(step) };
+        let n = left.min(n.min(u64::from(u32::MAX)) as u32);
+        left -= n;
+        Some((first, n))
+    })
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -2018,11 +2065,27 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // the last slot back where the destination overlaps the source past
         // its start, as a copy of the whole range would.
         let back = dst > src && dst < src + len;
-        for k in 0..u64::from(count) {
-            let at = (if back { u64::from(count) - 1 - k } else { k }) * step;
-            let _writing = writing(dst + at);
+        let copy_slot = |i: u32| {
+            let at = u64::from(i) * step;
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
+        };
+        if stripe_shift() != 0 && matches!(kind, VIEWS_KIND | SAMPLERS) && count > 1 && step != 0 {
+            // With coarse stripes, one write counted per group of slots
+            // that share a stripe, in the same order (the guard ends
+            // before the next group's; nothing in it reads a record).
+            for (first, n) in stripe_runs(dst, count, step, back, 32 << stripe_shift()) {
+                let _writing = writing(dst + u64::from(first) * step);
+                for k in 0..n {
+                    copy_slot(if back { first - k } else { first + k });
+                }
+            }
+        } else {
+            for k in 0..count {
+                let i = if back { count - 1 - k } else { k };
+                let _writing = writing(dst + u64::from(i) * step);
+                copy_slot(i);
+            }
         }
         // One heap lookup for the run where one heap holds all of it, not
         // one per slot (vodka v0.8.0 ed4d78beb).
@@ -2146,9 +2209,11 @@ pub(crate) extern "system" fn create_heap(
     // trips over this.
     let placed = placement.address != 0 && placement.size == size;
     tracing::debug!(?desc, placed, "descriptor heap: created");
-    // (Read at the first heap for its line at start; asked again only by
-    // contended reads.)
+    // (Read at the first heap for their lines at start; the yield asked
+    // again only by contended reads, the stripes' span at every record's
+    // read and write.)
     read_yield();
+    stripe_shift();
     let (start, memory) = if placed {
         (placement.address, None)
     } else {
@@ -2205,7 +2270,10 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{ENDED_LOG, SHAPES, due, ended_from, fill_text, increment, increment_shift, log_ended, normalize_placed_desc, shape_of, stripe};
+    use super::{
+        ENDED_LOG, SAMPLERS, SHAPES, VIEWS_KIND, copy_simple, due, ended_from, fill_text, increment, increment_shift, log_ended,
+        normalize_placed_desc, shape_of, stripe, stripe_runs, stripe_shift,
+    };
 
     /// A run is one heap's from its first slot only when the first heap
     /// that meets it holds all of it, of the run's kind, from a slot's
@@ -2322,14 +2390,78 @@ mod tests {
     }
 
     /// Slots 2 KiB (and a heap's page) apart no longer share a stripe;
-    /// the two halves of one 32-byte slot still do (vodka v0.6.2).
+    /// the two halves of one 32-byte slot still do (vodka v0.6.2). With
+    /// coarse stripes (`LARP_DESCRIPTOR_COARSE_STRIPES`, vodka v0.9.0-rc.3
+    /// e0a93bd43) the eight slots of a 256-byte group share one, the next
+    /// group does not.
     #[test]
     fn heap_offsets_and_old_two_kib_aliases_use_independent_stripes() {
         let base = 0x1234_0000;
-        for step in [32, 2048, 4096, 131_072, 1_048_576] {
+        let coarse = !std::env::var("LARP_DESCRIPTOR_COARSE_STRIPES")
+            .is_ok_and(|v| v.trim() == "0" || v.trim().eq_ignore_ascii_case("off"));
+        assert_eq!(stripe_shift(), if coarse { 3 } else { 0 });
+        for slot in 1..8 {
+            assert_eq!(std::ptr::eq(stripe(base), stripe(base + slot * 32)), coarse, "slot {slot}");
+        }
+        for step in [256, 2048, 4096, 131_072, 1_048_576] {
             assert!(!std::ptr::eq(stripe(base), stripe(base + step)), "step {step}");
         }
         assert!(std::ptr::eq(stripe(base), stripe(base + 16)));
+    }
+
+    /// vodka v0.9.0-rc.3 e0a93bd43 and 28f8fffc8: a copy's runs of slots
+    /// in one stripe group cover each slot once, in the copy's order, and
+    /// each lies in one group, whatever the destination's alignment, the
+    /// slot size (views 32 bytes, samplers 16) and the direction.
+    #[test]
+    fn a_copys_stripe_runs_cover_each_slot_once_in_order_one_group_each() {
+        const GROUP: u64 = 256;
+        for step in [16u64, 32] {
+            for back in [false, true] {
+                for offset in [0u64, 7, 16, 100, 249, 255] {
+                    let dst = 0x5000_0000 + offset;
+                    for count in 0..=40u32 {
+                        let mut order = Vec::new();
+                        let mut runs = 0;
+                        for (first, n) in stripe_runs(dst, count, step, back, GROUP) {
+                            assert!(n > 0);
+                            runs += 1;
+                            let slots: Vec<u32> = (0..n).map(|k| if back { first - k } else { first + k }).collect();
+                            let groups: Vec<u64> = slots.iter().map(|&i| (dst + u64::from(i) * step) / GROUP).collect();
+                            assert!(groups.iter().all(|&g| g == groups[0]), "{step} {back} {offset} {count}: {slots:?}");
+                            order.extend(slots);
+                        }
+                        let expected: Vec<u32> = if back { (0..count).rev().collect() } else { (0..count).collect() };
+                        assert_eq!(order, expected, "{step} {back} {offset} {count}");
+                        // As few runs as groups met: a run ends only at a
+                        // group's edge.
+                        let mut met: Vec<u64> = (0..count).map(|i| (dst + u64::from(i) * step) / GROUP).collect();
+                        met.dedup();
+                        assert_eq!(runs, met.len(), "{step} {back} {offset} {count}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The copy itself with runs (the default) moves the bytes as a
+    /// `memmove` would, for views and samplers, overlapping either way
+    /// and off the groups' edges.
+    #[test]
+    fn a_grouped_descriptor_copy_moves_the_bytes_as_memmove_does() {
+        #[repr(align(256))]
+        struct Slots([u8; 64 * 32]);
+        for (kind, step) in [(VIEWS_KIND, 32usize), (SAMPLERS, 16)] {
+            for (from, to) in [(13usize, 14usize), (14, 13), (15, 15), (3, 30)] {
+                let mut data = Slots(std::array::from_fn(|i| (i ^ (i >> 8)) as u8));
+                let base = data.0.as_mut_ptr() as u64;
+                let (src, dst, count) = (from * step + 7, to * step + 7, 21);
+                let mut expected = data.0;
+                expected.copy_within(src..src + count * step, dst);
+                copy_simple(std::ptr::null(), count as u32, base + dst as u64, base + src as u64, kind);
+                assert!(data.0 == expected, "kind {kind} from {from} to {to}");
+            }
+        }
     }
 
     /// A frame of a streaming burst ends more entries than the old log's
