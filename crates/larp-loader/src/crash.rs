@@ -446,7 +446,11 @@ fn first_chance_verdict(sites: &[FirstChanceSite], code: i32, at: usize) -> Firs
         return FirstChance::Report;
     }
     for site in sites {
-        let owner = site.at.compare_exchange(0, at, Ordering::AcqRel, Ordering::Acquire).unwrap_or_else(|current| current);
+        // A free slot taken now is `at`'s; a taken one is its owner's.
+        let owner = match site.at.compare_exchange(0, at, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => at,
+            Err(current) => current,
+        };
         if owner != at {
             continue;
         }
@@ -1340,8 +1344,16 @@ mod first_chance_tests {
             };
             assert_eq!(*v, expected, "occurrence {n}");
         }
-        // Another site keeps its own count.
-        assert_eq!(first_chance_verdict(&sites, AV, 0x2000), FirstChance::Report);
+        // The first occurrence took one slot, not every free one.
+        let owners: Vec<usize> = sites.iter().map(|s| s.at.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        assert_eq!(owners, [0x1000, 0, 0, 0]);
+        // Another site keeps its own count, limited the same way.
+        for n in 1..=8 {
+            assert_eq!(first_chance_verdict(&sites, AV, 0x2000), FirstChance::Report, "second site, occurrence {n}");
+        }
+        assert_eq!(first_chance_verdict(&sites, AV, 0x2000), FirstChance::Quiet, "second site, occurrence 9");
+        let owners: Vec<usize> = sites.iter().map(|s| s.at.load(std::sync::atomic::Ordering::Relaxed)).collect();
+        assert_eq!(owners, [0x1000, 0x2000, 0, 0]);
     }
 
     #[test]
