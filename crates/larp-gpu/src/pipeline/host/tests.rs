@@ -409,3 +409,25 @@ fn a_pipelines_indirect_bound_is_its_first_programs_with_a_group_base() {
     assert_eq!(super::ByProgram::of(Some("0184869d6e47e5fa"), None), super::ByProgram::default());
     assert_eq!(super::ByProgram::of(None, base), super::ByProgram::default());
 }
+
+/// vodka v0.9.0-rc.3 31c12b6f7: a pipeline whose first program is one of
+/// the hair resolve's eight is known as one, with a group base or not.
+#[test]
+fn a_hair_resolve_pipeline_is_known_by_its_first_program() {
+    for hash in [
+        "1c8165626a581de4",
+        "0ccc14877cbec21e",
+        "a83a0864ccef9b67",
+        "738350c1a01b713a",
+        "d240837d597ce9d1",
+        "f7fecc64e2b98ed5",
+        "0c0380d9ec648626",
+        "54bcc8478432ba15",
+    ] {
+        assert!(super::ByProgram::of(Some(hash), None).hair_resolve, "{hash}");
+        assert!(super::ByProgram::of(Some(hash), Some((0, 0))).hair_resolve, "{hash}");
+    }
+    // The water resolve, or no stage: not.
+    assert!(!super::ByProgram::of(Some("9a33a94e28209a2f"), None).hair_resolve);
+    assert!(!super::ByProgram::of(None, None).hair_resolve);
+}

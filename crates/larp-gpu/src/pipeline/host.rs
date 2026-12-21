@@ -678,13 +678,18 @@ pub(crate) struct ByProgram {
     /// ([`HostPipeline::group_base`]): what [`crate::indirect::bounded`]
     /// says of it, which an indirect dispatch asks; none without one.
     pub(crate) bound: Option<crate::indirect::Bound>,
+    /// The program is one of the hair resolve's (`crate::hairtables`).
+    pub(crate) hair_resolve: bool,
 }
 
 impl ByProgram {
     /// Of a compute pipeline whose first stage runs the program `hash`,
     /// with `group_base`.
     fn of(hash: Option<&str>, group_base: Option<(u32, u32)>) -> Self {
-        ByProgram { bound: group_base.and(hash).and_then(crate::indirect::bounded) }
+        ByProgram {
+            bound: group_base.and(hash).and_then(crate::indirect::bounded),
+            hair_resolve: hash.is_some_and(crate::hairtables::resolves),
+        }
     }
 }
 

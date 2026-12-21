@@ -14852,6 +14852,13 @@ impl HostList {
         deferred.copies.push(Step::Fill(dst as usize, src as usize, len, from));
     }
 
+    /// [`HostList::defer_fill`] done now, on the recording thread: for a
+    /// source the title may write again before the list is submitted
+    /// (`crate::hairtables`). [`fill_at_recording`].
+    pub(crate) fn fill_now(&self, dst: *mut u8, src: *const u8, len: usize) {
+        fill_at_recording(dst, src, len);
+    }
+
     /// Diagnostics: a bind of `pipeline` names `size` bytes of constants at
     /// title address `address` that the card reads in the heap view
     /// (`crate::constcheck`).
@@ -15952,6 +15959,19 @@ impl Batch {
             crate::watch::ask_ahead_done();
         }
     }
+}
+
+/// `len` bytes of title memory at `src` into the list's upload memory at
+/// `dst` now, read as a fill step reads them at submission (`Step::Fill`: a
+/// piece's system copy, `crate::safecopy`'s read). The list owns `dst`, so
+/// no write of title memory is told of (vodka v0.9.0-rc.3 31c12b6f7).
+pub(crate) fn fill_at_recording(dst: *mut u8, src: *const u8, len: usize) {
+    let src = crate::pieces::readable(src as u64, len as u64, crate::pieces::Reader::Fill) as *const u8;
+    let read = crate::safecopy::step();
+    copy_mapped(dst, src, len, false);
+    #[cfg(feature = "diagnostics")]
+    crate::safecopy::count_step(StepFrom::FillFootprint, read.how(), len);
+    drop(read);
 }
 
 /// Copies title memory at submission. The ranges were checked against their
