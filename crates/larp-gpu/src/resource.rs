@@ -1616,6 +1616,79 @@ struct Layouts {
     each: Vec<u32>,
 }
 
+/// [`HostTexture::stated`] on `layouts` of a texture of `shape` (mips,
+/// slices, planes). A range's counts may be `u32::MAX`, "to the end",
+/// from any start: its ends are held there rather than wrapping, as the
+/// barriers count a subresource in a range (`crate::barriers::subresource_in_range`;
+/// vodka v0.9.0-rc.3 0baee1c63). A wrapped end left a range of nothing
+/// with the layouts unchanged, or overflowed in a debug build.
+fn state_layouts(layouts: &mut Layouts, shape: [u32; 3], sub: [u32; 6], layout: u32) {
+    let [mips, slices, planes] = shape;
+    if sub[1] == 0 && sub[0] == u32::MAX {
+        layouts.all = layout;
+        layouts.each.clear();
+        return;
+    }
+    if layouts.each.is_empty() {
+        if layouts.all == layout {
+            return;
+        }
+        layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
+    }
+    if sub[1] == 0 {
+        if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+            *l = layout;
+        }
+    } else {
+        for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
+            for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
+                for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
+                    layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
+                }
+            }
+        }
+    }
+    if layouts.each.iter().all(|&l| l == layout) {
+        layouts.all = layout;
+        layouts.each.clear();
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::{Layouts, state_layouts};
+    use crate::barriers::subresource_in_range;
+
+    /// After a range is stated on a texture of 4 mips, 3 slices and 2
+    /// planes all in layout 1, a subresource is in layout 2 exactly when
+    /// the barriers count it in the range, counts of `u32::MAX` from any
+    /// start included.
+    #[test]
+    fn a_stated_range_holds_what_the_barriers_count_in_it() {
+        const M: u32 = u32::MAX;
+        let shape = [4, 3, 2];
+        for sub in [
+            [2, M, 1, M, 1, M],
+            [2, M, 0, 1, 0, 1],
+            [0, 1, 1, M, 0, 1],
+            [0, 1, 0, 1, 1, M],
+            [3, M - 1, 2, M - 1, 0, 2],
+            [1, 2, 0, 3, 0, 2],
+            [0, 4, 0, 3, 0, 2],
+            [5, 0, 0, 0, 0, 0],
+            [M, 0, 0, 0, 0, 0],
+        ] {
+            let mut layouts = Layouts { all: 1, each: Vec::new() };
+            state_layouts(&mut layouts, shape, sub, 2);
+            for s in 0..24 {
+                let got = if layouts.each.is_empty() { layouts.all } else { layouts.each[s as usize] };
+                let want = if subresource_in_range(shape, sub, s) { 2 } else { 1 };
+                assert_eq!(got, want, "range {sub:?}, subresource {s}");
+            }
+        }
+    }
+}
+
 /// What a title texture has on the host: its host copy and, for a depth
 /// texture shaders also write, the colour twin.
 pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
@@ -2415,36 +2488,8 @@ impl HostTexture {
     /// A barrier of the title's in a list now submitted leaves the
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
-        let [mips, slices, planes] = self.shape;
         let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
-        if sub[1] == 0 && sub[0] == u32::MAX {
-            layouts.all = layout;
-            layouts.each.clear();
-            return;
-        }
-        if layouts.each.is_empty() {
-            if layouts.all == layout {
-                return;
-            }
-            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
-        }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
-                *l = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
-            }
-        }
-        if layouts.each.iter().all(|&l| l == layout) {
-            layouts.all = layout;
-            layouts.each.clear();
-        }
+        state_layouts(&mut layouts, self.shape, sub, layout);
     }
 
     /// Its mips, array slices and planes.
