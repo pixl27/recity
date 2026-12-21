@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 92] = [
+const RUNTIME_ONLY: [&str; 112] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -214,6 +214,45 @@ const RUNTIME_ONLY: [&str; 92] = [
     "LARP_LAZY_DEPTH_TWINS",
     // Small copies as slices of shared buffers (`crate::directslab`).
     "LARP_FED_DIRECT",
+    // vodka 0.9.0-rc.3 port, 21/12. Which slab a slice goes to and how far they grow
+    // (`crate::directslab`).
+    "LARP_FED_DIRECT_PACK",
+    // The native swap chain's back buffer count (`crate::host`).
+    "LARP_SWAPCHAIN_BUFFERS",
+    // The placed-texture allocator's retry delay (`crate::texheap`).
+    "LARP_TEXHEAP_RETRY_MS",
+    // The water disturbers' order patch in the title's code (`larp_hle::water_order`).
+    "LARP_WATER_DISTURBER_ORDER",
+    // Reverb work skipped on silent blocks (`larp_hle` `dsp::convolution`).
+    "LARP_DSP_SILENCE_SKIP",
+    "LARP_DSP_FAST",
+    // zlib blocks decoded into buffers the cache evicted (`larp_hle` `dstorage::inflate_cache`).
+    "LARP_INFLATE_SPARES",
+    // A pipeline's first bind on one thread at a time (`crate::pipeline::host`).
+    "LARP_PSO_FIRST_BIND_LOCK",
+    // How a contended descriptor record read waits, and the record locks' striping
+    // (`crate::descriptor`).
+    "LARP_DESC_READ_YIELD",
+    "LARP_DESCRIPTOR_COARSE_STRIPES",
+    // A depth texture's shader read kept until a write; a list's raw constant views found
+    // again by what they show (`crate::draw`).
+    "LARP_DEPTH_READ_STICKY",
+    "LARP_VIEW_CACHE_HOST_KEY",
+    // The title's clwb loop left out while its heap is fed (`heap_events` in the app).
+    "LARP_SKIP_TITLE_CLWB",
+    // The title's system copies of streamed pieces read in place (`crate::pieces`).
+    "LARP_PIECES_READ_IN_PLACE",
+    // A barrier before the distant windows' indirect draws (`crate::draw`, `crate::barriers`).
+    "LARP_WINDOW_FENCE",
+    // An explicit taa off kept from the title while DLSS or FSR upscales (`larp_hle::settings`).
+    "LARP_ALLOW_TAA_OFF",
+    // The rain fix's atmosphere sync and precipitation tag floor (`larp_hle` `weather::rain`).
+    "LARP_RAIN_ATMOSPHERE",
+    "LARP_RAIN_TAGS",
+    // Streamline's frame generation buffer count (`crate::slfg`) and how lists are sent
+    // (`crate::host`, `crate::cardzones`).
+    "LARP_SL_BUFFERS",
+    "LARP_COALESCE_SENDS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
