@@ -697,6 +697,27 @@ impl Hosted {
         Some(Arc::new(hosted))
     }
 
+    /// A mip handle's texture that is never made, for the kept textures'
+    /// tests (`crate::mips`), which read only its reference.
+    #[cfg(test)]
+    pub(crate) fn never_made() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            early: Early::new(),
+            early_state: Default::default(),
+            rest: SHADER_READ,
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+        })
+    }
+
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest
@@ -1096,20 +1117,21 @@ fn read_late(late: &Late, by_drain: bool) {
         return;
     }
     let footprints = late.shape.footprints(&late.hosted.desc);
+    // (The queue's lock, then the read's: the order of `release`.) A read
+    // released before its memory is cut takes none.
     let memory = footprints.and_then(|f| {
         upload_then(
             f.total,
-            |q| by_drain || q.bytes == 0 || q.bytes + f.total <= BOUND,
-            |q, cut| {
-                if !by_drain {
-                    q.bytes += f.total;
-                }
-                cut
+            |q| {
+                (by_drain || q.bytes == 0 || q.bytes.saturating_add(f.total) <= BOUND)
+                    && matches!(*late.state(), Bytes::Reading)
             },
+            |q, cut| (cut, (!by_drain).then(|| q.charge(f.total))),
         )
     });
-    let (Some(f), Some((buffer, offset, at))) = (footprints, memory) else {
+    let (Some(f), Some(((buffer, offset, at), charge))) = (footprints, memory) else {
         // No upload memory: the drain's turn, which goes without the copy.
+        // (Released meanwhile: `settle` keeps the release's state.)
         settle(if by_drain { Bytes::Read(None, 0) } else { Bytes::Waiting });
         return;
     };
@@ -1121,9 +1143,14 @@ fn read_late(late: &Late, by_drain: bool) {
         }
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
-    let counted = if by_drain { 0 } else { f.total };
+    let counted = charge.as_ref().map_or(0, |c| c.bytes);
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
-        // Released while it was read: the bytes may be anything.
+        // Released while it was read: the bytes may be anything. The
+        // release found no published bytes to give back: the charge goes
+        // back here (`settle` let the read's lock go first).
+        if let Some(charge) = charge {
+            with_queue(|q| q.refund(charge));
+        }
         add(READ_RELEASED, 1);
         return;
     }
@@ -1202,8 +1229,11 @@ struct Queue {
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
     unbind: Vec<(u64, Arc<Hosted>)>,
-    /// Upload bytes waiting.
+    /// Upload bytes waiting, with those of a texture thread's read not
+    /// published yet ([`UploadCharge`]).
     bytes: u64,
+    /// Which drain's count [`Queue::bytes`] is: [`take`] starts a new one.
+    bytes_epoch: u64,
     arena: Option<Arena>,
     /// Uploads into title texture objects' host copies (the video planes),
     /// in event order, their bytes taken at the event ([`take_objects`]).
@@ -1247,7 +1277,38 @@ fn make_upload(want: Want) -> Option<Made> {
     })
 }
 
+/// Upload bytes a texture thread's read counted against [`BOUND`] and has
+/// not published yet: published with the read ([`Bytes::Read`]), or given
+/// back by the reader when a release threw the read away meanwhile, unless
+/// a drain started a new count since (its epoch). vodka v0.9.0-rc.3
+/// 9606f0725 and 3245c5dcd (from #4678).
+struct UploadCharge {
+    bytes: u64,
+    epoch: u64,
+}
+
 impl Queue {
+    /// `bytes` counted for a read that is not published yet.
+    fn charge(&mut self, bytes: u64) -> UploadCharge {
+        self.bytes += bytes;
+        UploadCharge { bytes, epoch: self.bytes_epoch }
+    }
+
+    /// A charge whose read was thrown away goes back, unless [`take`]
+    /// started a new count since: never past zero.
+    fn refund(&mut self, charge: UploadCharge) {
+        if charge.epoch == self.bytes_epoch {
+            debug_assert!(self.bytes >= charge.bytes, "upload refund exceeds the queued bytes");
+            self.bytes = self.bytes.saturating_sub(charge.bytes);
+        }
+    }
+
+    /// A drain took the uploads: a new count.
+    fn clear_bytes(&mut self) {
+        self.bytes = 0;
+        self.bytes_epoch = self.bytes_epoch.wrapping_add(1);
+    }
+
     /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
     /// what must be made first. `made`, memory made for an earlier `Want` of
     /// the same `len`: a buffer of its own is taken; an arena replaces the
@@ -4047,7 +4108,7 @@ pub(crate) fn take() -> Option<Drained> {
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() && q.remakes.is_empty() {
                 return Ok(None);
             }
-            q.bytes = 0;
+            q.clear_bytes();
             Ok(Some((
                 std::mem::take(&mut q.uploads),
                 std::mem::take(&mut q.mirrors),
@@ -5451,5 +5512,43 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod upload_charge_tests {
+    use super::{BOUND, Queue};
+
+    /// vodka v0.9.0-rc.3 9606f0725 and 3245c5dcd: a texture thread's read
+    /// counts its upload bytes when its memory is cut; a release that
+    /// throws the read away before it is published leaves the count to the
+    /// reader, which gives it back once, and not to the count a drain's
+    /// take started since.
+    #[test]
+    fn a_thrown_away_read_gives_its_charge_back_once_and_never_to_the_next_drains_count() {
+        let mut q = Queue::default();
+        let _published = q.charge(128);
+        let thrown = q.charge(64);
+        assert_eq!(q.bytes, 192);
+        q.refund(thrown);
+        assert_eq!(q.bytes, 128, "the published read keeps its bytes counted");
+        let before_take = q.charge(64);
+        q.clear_bytes();
+        assert_eq!(q.bytes, 0);
+        let next = q.charge(BOUND);
+        q.refund(before_take);
+        assert_eq!(q.bytes, BOUND, "a charge of the count before the take is not this count's");
+        q.refund(next);
+        assert_eq!(q.bytes, 0);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "upload refund exceeds the queued bytes"))]
+    fn an_excessive_refund_asserts_in_debug_and_stops_at_zero_in_release() {
+        let mut q = Queue::default();
+        let charge = q.charge(64);
+        q.bytes = 32;
+        q.refund(charge);
+        assert_eq!(q.bytes, 0);
     }
 }

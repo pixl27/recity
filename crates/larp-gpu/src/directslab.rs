@@ -33,6 +33,14 @@
 //!   (a spare); another one goes at once, released with no lock held. Copies
 //!   that come and go at a slab's edge then do not make and release a 4 MiB
 //!   buffer each time (vodka releases every empty slab at once).
+//! - `LARP_FED_DIRECT_PACK` (on by default; vodka v0.9.0-rc.3 c68d37df1,
+//!   with 2d2073bad's removal of its over-budget refusal): a slice goes in
+//!   the fullest slab that has one free run it fits, so that the sparser
+//!   slabs empty out; and a new slab is made only while the slabs of both
+//!   pools together, it included, stay within a sixteenth of the card's
+//!   budget (64 to 256 MiB) and within twice the live slices' bytes plus
+//!   32 MiB. A copy refused a slab is made as before. `=0`: the oldest
+//!   slab with room, and no bound.
 //!
 //! The copies hold their slice's lease, and so do the host descriptors made
 //! on it (`crate::descriptor::host::KeptResource`, by
@@ -186,6 +194,56 @@ struct Slab<B> {
     data: usize,
     gpu: u64,
     ranges: SlabRanges,
+    /// Its bytes in [`BACKING`], given back after the buffer (dropped
+    /// last); none in tests of the pool alone.
+    _charge: Option<SlabCharge>,
+}
+
+/// The bytes of the slabs of both pools, those being made included.
+static BACKING: AtomicU64 = AtomicU64::new(0);
+
+/// A slab's bytes counted in a total of slabs ([`BACKING`]) from before its
+/// buffer is made until it is released: two threads that make one at once
+/// cannot both take the last place.
+struct SlabCharge(&'static AtomicU64);
+
+impl SlabCharge {
+    /// A slab's bytes counted in `backing`, if `may` lets a slab be added
+    /// to the bytes counted now.
+    fn reserve(backing: &'static AtomicU64, may: impl Fn(u64) -> bool) -> Option<SlabCharge> {
+        backing.fetch_update(Relaxed, Relaxed, |now| may(now).then(|| now + SLAB_SIZE)).ok()?;
+        Some(SlabCharge(backing))
+    }
+}
+
+impl Drop for SlabCharge {
+    fn drop(&mut self) {
+        self.0.fetch_sub(SLAB_SIZE, Relaxed);
+    }
+}
+
+/// Whether one more slab may be made ([`pack`]): the slabs' bytes with it
+/// (`backing` now) within a sixteenth of the card's `budget` (0 unknown),
+/// 64 to 256 MiB, and within twice the `live` slices' bytes plus 32 MiB.
+fn may_grow(live: u64, backing: u64, budget: u64) -> bool {
+    let cap = (budget / 16).clamp(64 << 20, 256 << 20);
+    let next = backing.saturating_add(SLAB_SIZE);
+    next <= cap && next <= live.saturating_mul(2).saturating_add(32 << 20)
+}
+
+/// The slab ([`pack`]) a slice of `len` bytes goes in: the one with the
+/// least room that has a free run of `len` or its never-used end, the lower
+/// number where two have as much. Room alone is not enough: the free ranges
+/// may all be shorter.
+fn fullest<'a>(slabs: impl Iterator<Item = (u64, &'a SlabRanges)>, len: u64) -> Option<u64> {
+    slabs
+        .filter_map(|(slab, r)| {
+            let end = USABLE - r.bump;
+            let fits = end >= len || (r.free.bytes >= len && r.free.spans.values().any(|&n| n >= len));
+            fits.then_some((end + r.free.bytes, slab))
+        })
+        .min()
+        .map(|(_, slab)| slab)
 }
 
 // SAFETY: a D3D12 resource is free-threaded; `data` is the slab's mapping,
@@ -223,13 +281,22 @@ impl<B: Clone> SlabPool<B> {
         })
     }
 
-    /// A new slab, with its first slice of `len` bytes cut.
-    fn add(&mut self, buffer: B, data: usize, gpu: u64, len: u64) -> Cut<B> {
+    /// A slice of `len` bytes in the fullest slab it fits ([`fullest`]).
+    fn take_fullest(&mut self, len: u64) -> Option<Cut<B>> {
+        let slab = fullest(self.slabs.iter().map(|(&n, s)| (n, &s.ranges)), len)?;
+        let s = self.slabs.get_mut(&slab)?;
+        let (at, used) = s.ranges.take(len)?;
+        Some(Cut { slab, at, buffer: s.buffer.clone(), data: s.data, gpu: s.gpu + at, used })
+    }
+
+    /// A new slab, with its first slice of `len` bytes cut, its bytes
+    /// counted by `charge` while it lives.
+    fn add(&mut self, buffer: B, data: usize, gpu: u64, len: u64, charge: Option<SlabCharge>) -> Cut<B> {
         let slab = self.next;
         self.next += 1;
         let mut ranges = SlabRanges::default();
         let (at, used) = ranges.take(len).expect("a slice fits a new slab");
-        self.slabs.insert(slab, Slab { buffer: buffer.clone(), data, gpu, ranges });
+        self.slabs.insert(slab, Slab { buffer: buffer.clone(), data, gpu, ranges, _charge: charge });
         Cut { slab, at, buffer, data, gpu: gpu + at, used }
     }
 
@@ -281,6 +348,8 @@ mod count {
     pub(super) static AGAIN: AtomicU64 = AtomicU64::new(0);
     pub(super) static LET_GO: AtomicU64 = AtomicU64::new(0);
     pub(super) static NOT_MADE: AtomicU64 = AtomicU64::new(0);
+    /// Slabs not made for the bound of `LARP_FED_DIRECT_PACK`.
+    pub(super) static BOUNDED: AtomicU64 = AtomicU64::new(0);
     pub(super) static LIVE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     pub(super) static SLICE_BYTES: AtomicU64 = AtomicU64::new(0);
     pub(super) static COPY_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -377,6 +446,15 @@ fn on(host: &crate::host::Host) -> bool {
         let dedicated = host.adapter_memory();
         let can = host.direct_slabs_possible();
         let on = wanted(asked, dedicated) && can;
+        let pack_value = std::env::var("LARP_FED_DIRECT_PACK").ok();
+        let pack = *PACK.get_or_init(|| pack_asked(pack_value.as_deref()));
+        tracing::info!(
+            pack,
+            asked = pack_value.as_deref().unwrap_or("(unset)"),
+            "direct slabs pack (LARP_FED_DIRECT_PACK): a slice goes in the fullest slab it fits, and slabs are made \
+             only within a 16th of the card's budget (64 to 256 MiB) and twice the live slices plus 32 MiB; =0: the \
+             oldest slab with room, no bound"
+        );
         tracing::info!(
             on,
             asked = value.as_deref().unwrap_or("(unset)"),
@@ -389,6 +467,19 @@ fn on(host: &crate::host::Host) -> bool {
         );
         on
     })
+}
+
+/// `LARP_FED_DIRECT_PACK` (module comment): decided with [`ON`].
+static PACK: OnceLock<bool> = OnceLock::new();
+
+/// `LARP_FED_DIRECT_PACK` read: on unless `0`, `off`, `false` or `no`.
+fn pack_asked(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "off" | "false" | "no"))
+}
+
+/// Whether slices go in the fullest slab and slabs are bounded.
+fn pack() -> bool {
+    PACK.get() != Some(&false)
 }
 
 /// Whether slices are off this run, once that is decided (at the first
@@ -422,10 +513,20 @@ pub(crate) fn alloc(kind: PoolKind, len: u64, readback: impl FnOnce() -> bool) -
         return None;
     }
     let alloc_len = eligible(len, readback())?;
-    let cut = pool(kind).take(alloc_len);
+    let pack = pack();
+    let take = |p: &mut SlabPool<ID3D12Resource>| if pack { p.take_fullest(alloc_len) } else { p.take(alloc_len) };
+    let cut = take(&mut pool(kind));
     let cut = match cut {
         Some(cut) => cut,
         None => {
+            // Counted before it is made, so that two threads cannot both
+            // take the last place; given back if it is not kept.
+            let live = count::SLICE_BYTES.load(Relaxed);
+            let budget = if pack { crate::cardmem::figures().map_or(0, |f| f.budget) } else { 0 };
+            let Some(charge) = SlabCharge::reserve(&BACKING, |backing| !pack || may_grow(live, backing, budget)) else {
+                count::BOUNDED.fetch_add(1, Relaxed);
+                return None;
+            };
             // A new slab, made with no lock held.
             let Some((buffer, data)) = host.direct_slab_buffer(SLAB_SIZE).filter(|(_, data)| !data.is_null()) else {
                 if count::NOT_MADE.fetch_add(1, Relaxed) == 0 {
@@ -442,15 +543,16 @@ pub(crate) fn alloc(kind: PoolKind, len: u64, readback: impl FnOnce() -> bool) -
             let mut p = pool(kind);
             // Another thread may have made a slab meanwhile: this one is
             // released (with the lock let go) rather than held for one slice.
-            match p.take(alloc_len) {
+            match take(&mut p) {
                 Some(cut) => {
                     drop(p);
                     drop(buffer);
+                    drop(charge);
                     cut
                 }
                 None => {
                     count::SLABS_MADE.fetch_add(1, Relaxed);
-                    p.add(buffer, data as usize, gpu, alloc_len)
+                    p.add(buffer, data as usize, gpu, alloc_len, Some(charge))
                 }
             }
         }
@@ -578,7 +680,7 @@ pub(crate) fn tick() {
         "direct slabs (LARP_FED_DIRECT): {alive} slabs of 4 MiB alive ({:.0} MB; {made} made, {} released since the \
          start), {} small copies in them ({uploaded} buffer objects', {taken} taken buffers'; {:.1} MB of their \
          bytes in {:.1} MB of slices): {saved:.1} MB less than at 64 KiB each; slices new {}, used again {}, let go {}, \
-         waiting for the card {}; slabs not made {}",
+         waiting for the card {}; slabs not made {}, not made for the bound (LARP_FED_DIRECT_PACK) {}",
         mb(held),
         count::SLABS_GONE.load(Relaxed),
         uploaded + taken,
@@ -589,6 +691,7 @@ pub(crate) fn tick() {
         count::LET_GO.load(Relaxed),
         count::WAITING.load(Relaxed),
         count::NOT_MADE.load(Relaxed),
+        count::BOUNDED.load(Relaxed),
     );
 }
 
@@ -694,12 +797,12 @@ pub(crate) mod tests {
     #[test]
     fn a_pool_keeps_one_unused_slab_and_lets_a_second_go() {
         let mut p = SlabPool::<u32>::new();
-        let a = p.add(1, 0, 0x1000_0000, ALIGN);
+        let a = p.add(1, 0, 0x1000_0000, ALIGN, None);
         assert_eq!((a.slab, a.at, a.gpu, a.used), (1, 0, 0x1000_0000, false));
         // Next slice: the oldest slab, after the first.
         let b = p.take(ALIGN).unwrap();
         assert_eq!((b.slab, b.at, b.gpu), (1, ALIGN, 0x1000_0000 + ALIGN));
-        let c = p.add(2, 0, 0x2000_0000, USABLE);
+        let c = p.add(2, 0, 0x2000_0000, USABLE, None);
         assert_eq!(c.slab, 2);
         assert!(p.retire(1) && p.retire(1) && p.retire(2));
         assert_eq!(p.counts(), (2, 3));
@@ -720,14 +823,94 @@ pub(crate) mod tests {
     #[test]
     fn an_older_unused_slab_stays_the_spare_when_a_newer_empties_first() {
         let mut p = SlabPool::<u32>::new();
-        let _ = p.add(1, 0, 0, ALIGN);
-        let _ = p.add(2, 0, 0, ALIGN);
+        let _ = p.add(1, 0, 0, ALIGN, None);
+        let _ = p.add(2, 0, 0, ALIGN, None);
         assert!(p.retire(2));
         assert!(p.reclaim(2, 0, ALIGN).is_none(), "the only unused one");
         assert!(p.retire(1));
         let gone = p.reclaim(1, 0, ALIGN).expect("two unused");
         assert_eq!(gone.buffer, 2, "the newer goes, the older stays");
         assert_eq!(p.slabs.keys().copied().collect::<Vec<_>>(), [1]);
+    }
+
+    /// vodka v0.9.0-rc.3 c68d37df1: the slab with the least room that has
+    /// one free run the slice fits, the lower number on a tie; free bytes in
+    /// runs too short do not count.
+    #[test]
+    fn the_fullest_slab_with_one_run_the_slice_fits_is_chosen() {
+        let sparse = SlabRanges::default();
+        let mut full = SlabRanges { bump: USABLE, ..Default::default() };
+        full.free.give(0, ALIGN);
+        full.free.give(3 * ALIGN, ALIGN);
+        let pick = |r: &SlabRanges| fullest([(1, &sparse), (3, r), (2, r)].into_iter(), 2 * ALIGN);
+        assert_eq!(pick(&full), Some(1), "two free steps, but apart");
+        assert_eq!(fullest([(2, &full)].into_iter(), 2 * ALIGN), None);
+        full.free.give(ALIGN, ALIGN);
+        assert_eq!(pick(&full), Some(2), "three steps free, two of them together: fuller than the empty one");
+    }
+
+    #[test]
+    fn a_pool_packs_the_fullest_slab_or_with_the_pack_off_the_oldest() {
+        let mut p = SlabPool::<u32>::new();
+        let _ = p.add(1, 0, 0, ALIGN, None);
+        // Slab 2 has two steps left at its end.
+        let _ = p.add(2, 0, 0, USABLE - 2 * ALIGN, None);
+        assert_eq!(p.take(ALIGN).map(|c| c.slab), Some(1), "off: the oldest with room");
+        assert_eq!(p.take_fullest(ALIGN).map(|c| c.slab), Some(2));
+        assert_eq!(p.take_fullest(ALIGN).map(|c| c.slab), Some(2));
+        assert_eq!(p.take_fullest(ALIGN).map(|c| c.slab), Some(1), "slab 2 is full");
+    }
+
+    /// A 16th of the budget, 64 to 256 MiB: 512 MiB gives 64, 2 GiB 128,
+    /// 8 GiB 256. And twice the live slices plus 32 MiB.
+    #[test]
+    fn slabs_grow_within_a_share_of_the_budget_and_twice_the_live_slices() {
+        let mib = 1 << 20;
+        for (budget, cap) in [(0, 64), (512, 64), (2048, 128), (8192, 256), (1 << 20, 256)] {
+            assert!(may_grow(cap * mib, cap * mib - SLAB_SIZE, budget * mib), "{budget} MiB");
+            assert!(!may_grow(cap * mib, cap * mib, budget * mib), "{budget} MiB");
+        }
+        assert!(may_grow(0, 0, 8 << 30), "the first slab");
+        assert!(may_grow(2 * mib, 32 * mib, 8 << 30), "36 MiB with 2 MiB live");
+        assert!(!may_grow(2 * mib - 1, 32 * mib, 8 << 30));
+        assert!(!may_grow(u64::MAX, u64::MAX, u64::MAX), "never wraps");
+    }
+
+    #[test]
+    fn two_threads_cannot_both_take_the_last_slab_and_a_charge_goes_back_when_dropped() {
+        static BYTES: AtomicU64 = AtomicU64::new(28 << 20);
+        // 28 MiB counted, none live: one more slab reaches 32 MiB, the last.
+        let reserve = || SlabCharge::reserve(&BYTES, |backing| may_grow(0, backing, 8 << 30));
+        std::thread::scope(|scope| {
+            let other = scope.spawn(reserve);
+            let ours = reserve();
+            // Both held until the count is read: the winner's charge is
+            // given back only when it is dropped.
+            let theirs = other.join().expect("joined");
+            assert_ne!(theirs.is_some(), ours.is_some());
+            assert_eq!(BYTES.load(Relaxed), 32 << 20);
+            drop((theirs, ours));
+        });
+        assert_eq!(BYTES.load(Relaxed), 28 << 20);
+        let kept = reserve().expect("room again");
+        let mut p = SlabPool::<u32>::new();
+        let _ = p.add(1, 0, 0, ALIGN, Some(kept));
+        assert!(reserve().is_none(), "the slab holds its charge");
+        assert!(p.retire(1));
+        assert!(p.reclaim(1, 0, ALIGN).is_none(), "the spare stays, charged");
+        assert!(reserve().is_none());
+        drop(p);
+        assert_eq!(BYTES.load(Relaxed), 28 << 20, "released with its slab");
+    }
+
+    #[test]
+    fn the_pack_is_on_unless_switched_off() {
+        assert!(pack_asked(None));
+        assert!(pack_asked(Some("1")));
+        assert!(pack_asked(Some("")));
+        for off in ["0", " off ", "FALSE", "no"] {
+            assert!(!pack_asked(Some(off)), "{off}");
+        }
     }
 
     #[test]

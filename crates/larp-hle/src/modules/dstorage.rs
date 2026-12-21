@@ -1718,21 +1718,84 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let read = read_exact_with(
+        out,
+        request.offset,
+        |buf, at| file.seek_read(buf, at),
+        inflate_cache::release_decoded,
+        std::thread::sleep,
+    )
+    .map_err(|(_, hr)| hr);
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
     read
+}
+
+/// Waits between retries of a read Windows refused for a transient
+/// resource error, in milliseconds (about 1.5 s in all).
+const RETRY_WAITS_MS: [u64; 8] = [2, 5, 10, 20, 50, 100, 300, 1000];
+
+/// The transient Windows resource errors after which a read may succeed
+/// once cached memory is given back or after a short wait:
+/// `ERROR_NOT_ENOUGH_MEMORY` (8), `ERROR_OUTOFMEMORY` (14),
+/// `ERROR_NO_SYSTEM_RESOURCES` (1450), `ERROR_NONPAGED_SYSTEM_RESOURCES`
+/// (1451), `ERROR_PAGED_SYSTEM_RESOURCES` (1452), `ERROR_WORKING_SET_QUOTA`
+/// (1453), `ERROR_COMMITMENT_LIMIT` (1455).
+fn is_transient_resource_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(8 | 14 | 1450 | 1451 | 1452 | 1453 | 1455))
+}
+
+/// Said once (WARN): a read was refused for a transient resource error and
+/// is retried after a wait.
+fn note_transient_retry(error: &std::io::Error) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        tracing::warn!(
+            %error,
+            "dstorage: Windows refused a read for a transient resource error; retried after a wait (said once)"
+        );
+    }
+}
+
+/// Fills `out` from `offset` with `read`, resuming at the first byte not
+/// read. Even a small read can fail at the commit or kernel-resource limit:
+/// the first such failure gives the decoded zlib working set back
+/// (`release`) and retries at once, the next ones wait [`RETRY_WAITS_MS`]
+/// (`wait`) before retrying, and past them the read fails. Other errors and
+/// the end of the file fail at once. The error comes with the bytes read.
+/// vodka v0.9.0-rc.3 43ba8a2f0 (vodka PR #4657, on PR #2619's single
+/// retry). Only storage workers read here (`run_job`), never the title's
+/// thread.
+fn read_exact_with(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    release: impl FnOnce(),
+    mut wait: impl FnMut(std::time::Duration),
+) -> Result<(), (usize, HRESULT)> {
+    let mut done = 0;
+    let mut reclaim = Some(release);
+    let mut waited = 0;
+    while done < out.len() {
+        match read(&mut out[done..], offset + done as u64) {
+            Ok(0) => return Err((done, END_OF_FILE)),
+            Ok(n) => done += n,
+            Err(error) if is_transient_resource_error(&error) => {
+                if let Some(release) = reclaim.take() {
+                    release();
+                } else if let Some(&ms) = RETRY_WAITS_MS.get(waited) {
+                    note_transient_retry(&error);
+                    wait(std::time::Duration::from_millis(ms));
+                    waited += 1;
+                } else {
+                    return Err((done, from_win32(&error)));
+                }
+            }
+            Err(error) => return Err((done, from_win32(&error))),
+        }
+    }
+    Ok(())
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -1850,6 +1913,93 @@ mod queue_tests {
         assert_eq!(size(ZLIB), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
+
+    #[test]
+    fn a_read_refused_for_resources_gives_the_cache_back_once_and_resumes_after_its_prefix() {
+        let released = std::cell::Cell::new(false);
+        let mut out = [0; 4];
+        let mut calls = 0;
+        let mut waits = Vec::new();
+        let result = read_exact_with(
+            &mut out,
+            17,
+            |buf, at| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!(at, 17);
+                        buf[..2].copy_from_slice(b"ab");
+                        Ok(2)
+                    }
+                    2 => Err(std::io::Error::from_raw_os_error(1450)),
+                    3 => {
+                        assert!(released.get());
+                        assert_eq!(at, 19);
+                        buf.copy_from_slice(b"cd");
+                        Ok(2)
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            || released.set(true),
+            |d| waits.push(d),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(&out, b"abcd");
+        assert!(waits.is_empty());
+    }
+
+    #[test]
+    fn resource_refusals_wait_a_bounded_time_and_other_errors_fail_at_once() {
+        // 1450 is 0x5AA: HRESULT_FROM_WIN32 gives 0x800705AA; 5 (access
+        // denied) gives 0x80070005; a read of 0 bytes is the end of the file.
+        let pressure = 0x8007_05aa_u32 as i32;
+        let denied = 0x8007_0005_u32 as i32;
+        let schedule: Vec<_> =
+            [2, 5, 10, 20, 50, 100, 300, 1000].into_iter().map(std::time::Duration::from_millis).collect();
+        for (first, last, expected, done, reclaims, waited) in [
+            (5, Ok(0), denied, 2, 0, 0),
+            (1450, Err(1450), pressure, 3, 1, schedule.len()),
+            (1450, Err(5), denied, 3, 1, 0),
+            (1450, Ok(0), END_OF_FILE, 3, 1, 0),
+        ] {
+            let mut out = [0; 4];
+            let mut steps = [Ok(2), Err(first), Ok(1)].into_iter();
+            let mut releases = 0;
+            let mut waits = Vec::new();
+            let result = read_exact_with(
+                &mut out,
+                17,
+                |buf, at| {
+                    assert_eq!(at + buf.len() as u64, 21);
+                    match steps.next().unwrap_or(last) {
+                        Ok(n) => {
+                            buf[..n].fill(1);
+                            Ok(n)
+                        }
+                        Err(code) => Err(std::io::Error::from_raw_os_error(code)),
+                    }
+                },
+                || releases += 1,
+                |d| waits.push(d),
+            );
+            assert_eq!(result, Err((done, expected)));
+            assert_eq!(releases, reclaims);
+            assert_eq!(waits, schedule[..waited]);
+            assert_eq!(out, if done == 2 { [1, 1, 0, 0] } else { [1, 1, 1, 0] });
+        }
+    }
+
+    #[test]
+    fn only_the_transient_resource_errors_are_retried() {
+        for code in [8, 14, 1450, 1451, 1452, 1453, 1455] {
+            assert!(is_transient_resource_error(&std::io::Error::from_raw_os_error(code)), "{code}");
+        }
+        for code in [2, 5, 38, 1454] {
+            assert!(!is_transient_resource_error(&std::io::Error::from_raw_os_error(code)), "{code}");
+        }
+        assert!(!is_transient_resource_error(&std::io::Error::other("no code")));
     }
 
     #[test]

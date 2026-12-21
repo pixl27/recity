@@ -289,8 +289,9 @@ static POOLS: Mutex<[Pool; 4]> = Mutex::new(
     [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 4],
 );
 
-/// Buffers placed, buffers given back, pieces lost (a buffer that took no
-/// private data), heaps released.
+/// Buffers placed, buffers given back, buffers that refused the piece that
+/// owns them (destroyed at once, the caller committing one instead), heaps
+/// released.
 static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
@@ -585,7 +586,7 @@ impl Piece {
         // SAFETY: a live `Piece`.
         let left = unsafe { &*this.cast::<Piece>() }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
-            // SAFETY: the last reference: made by `Box::into_raw` in `buffer`.
+            // SAFETY: the last reference: made by `Box::into_raw` in `buffer_with`.
             let piece = unsafe { Box::from_raw(this.cast::<Piece>()) };
             crate::hostmem::piece_back(piece.pool, piece.kind.place(), piece.len);
             give(piece.kind, piece.heap, piece.at, piece.len);
@@ -606,6 +607,28 @@ pub(crate) fn buffer(
     size: u64,
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
+) -> Option<ID3D12Resource> {
+    buffer_with(device, kind, pool, size, state, flags, |buffer, owner| {
+        // SAFETY: a plain call on a live buffer; the host takes a reference
+        // of its own, and releases it when it destroys the buffer.
+        unsafe { buffer.SetPrivateDataInterface(&KEY, owner) }
+    })
+}
+
+/// [`buffer`], `attach` handing the buffer the piece that owns it (a
+/// test refuses it). vodka v0.9.0-rc.3 d5800d053: a refused piece used to
+/// be kept out of its heap for good and the buffer handed out; now the
+/// buffer, which no caller has seen, is destroyed before the piece's last
+/// reference gives the range back, and the caller commits one instead.
+#[track_caller]
+fn buffer_with(
+    device: &ID3D12Device,
+    kind: Kind,
+    pool: crate::hostmem::Pool,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+    flags: D3D12_RESOURCE_FLAGS,
+    attach: impl FnOnce(&ID3D12Resource, &IUnknown) -> windows::core::Result<()>,
 ) -> Option<ID3D12Resource> {
     let len = piece_len(size)?;
     let (heap, number, at) = take(device, kind, len)?;
@@ -648,18 +671,28 @@ pub(crate) fn buffer(
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(piece.cast()) };
-    // SAFETY: a plain call on a live buffer; the host takes a reference of
-    // its own, and releases it when it destroys the buffer.
-    if unsafe { buffer.SetPrivateDataInterface(&KEY, &unknown) }.is_err() {
-        // The piece is given back when `unknown` goes, right here: keep it
-        // out of the heap instead, so that nothing else is placed in it
-        // while this buffer lives.
-        std::mem::forget(unknown);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
-    }
-    // Counted while taken; a lost piece stays counted, as it stays taken.
+    // Counted while taken, from before the attach: the piece's last release
+    // takes both counts back, on a refusal too.
     crate::hostmem::piece(pool, kind.place(), len);
     COUNT[0].fetch_add(1, Ordering::Relaxed);
+    if let Err(error) = attach(&buffer, &unknown) {
+        // No caller has seen this buffer and nothing was recorded with it:
+        // destroy it first, then drop the piece's last reference, which
+        // gives the range back to the heap for the next buffer.
+        drop(buffer);
+        drop(unknown);
+        COUNT[2].fetch_add(1, Ordering::Relaxed);
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::warn!(
+                %error,
+                size,
+                kind = kind as usize,
+                "a placed buffer refused the piece that owns it: destroyed, committed instead (said once)"
+            );
+        });
+        return None;
+    }
     Some(buffer)
 }
 
@@ -717,7 +750,8 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 }
 
 /// For the line of `crate::made`: buffers placed and given back since the
-/// start, pieces lost, heaps held, heaps released since the start.
+/// start, buffers that refused their piece, heaps held, heaps released since
+/// the start.
 pub(crate) fn counts() -> [u64; 5] {
     let heaps = pools().iter().map(|p| p.heaps.iter().flatten().count() as u64).sum();
     [
@@ -960,6 +994,64 @@ mod tests {
             assert_eq!(unsafe { again.GetGPUVirtualAddress() }, at, "the piece given back is taken again");
         }
         assert!(copy(MOST + STEP).is_none(), "past the largest piece: committed by the caller");
+    }
+
+    /// vodka v0.9.0-rc.3 d5800d053: a buffer that refuses the piece that
+    /// owns it is destroyed while that piece is still counted and taken,
+    /// then the piece goes back: the caller gets `None` (and commits one),
+    /// the pool's count is where it was, and the next buffer is placed at
+    /// the same address. An upload piece in a pool no other test places
+    /// in; skipped without a D3D12 device.
+    #[test]
+    fn a_buffer_that_refuses_its_piece_is_destroyed_before_the_piece_goes_back() {
+        use windows::Win32::Foundation::E_FAIL;
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DDestructionNotifier};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12CreateDevice,
+        };
+        const POOL: crate::hostmem::Pool = crate::hostmem::Pool::Sharpen;
+        fn charged() -> u64 {
+            crate::hostmem::now().pools[POOL as usize][Kind::Upload.place() as usize]
+        }
+        static CHARGED_AT_DESTRUCTION: AtomicU64 = AtomicU64::new(u64::MAX);
+        unsafe extern "system" fn destroyed(_: *mut c_void) {
+            CHARGED_AT_DESTRUCTION.store(charged(), Ordering::Relaxed);
+        }
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.is_err() {
+            eprintln!("no D3D12 device: skipped");
+            return;
+        }
+        let device = device.expect("a device");
+        let (kind, state, flags) = (Kind::Upload, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+        let before = charged();
+        let refused = COUNT[2].load(Ordering::Relaxed);
+        let mut address = 0;
+        let failed = buffer_with(&device, kind, POOL, STEP, state, flags, |buffer, _| {
+            assert_eq!(charged(), before + STEP, "the piece is counted before the attach");
+            let notifier = buffer.cast::<ID3DDestructionNotifier>().expect("a destruction notifier");
+            // SAFETY: a live buffer and a static callback that takes no context.
+            unsafe {
+                address = buffer.GetGPUVirtualAddress();
+                notifier.RegisterDestructionCallback(Some(destroyed), std::ptr::null()).expect("registered");
+            }
+            Err(E_FAIL.into())
+        });
+        assert!(failed.is_none(), "the caller commits a buffer instead");
+        assert_eq!(
+            CHARGED_AT_DESTRUCTION.load(Ordering::Relaxed),
+            before + STEP,
+            "the buffer is destroyed while its piece is still taken"
+        );
+        assert_eq!(charged(), before, "the piece's last release takes its count back");
+        assert_eq!(COUNT[2].load(Ordering::Relaxed), refused + 1);
+        let again = buffer(&device, kind, POOL, STEP, state, flags).expect("placed");
+        // SAFETY: a live buffer.
+        assert_eq!(unsafe { again.GetGPUVirtualAddress() }, address, "the piece given back is taken again");
+        assert_eq!(charged(), before + STEP);
+        drop(again);
+        assert_eq!(charged(), before, "and given back with its buffer");
     }
 
     #[test]
