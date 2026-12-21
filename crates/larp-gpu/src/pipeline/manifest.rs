@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 112] = [
+const RUNTIME_ONLY: [&str; 114] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -253,6 +253,11 @@ const RUNTIME_ONLY: [&str; 112] = [
     // (`crate::host`, `crate::cardzones`).
     "LARP_SL_BUFFERS",
     "LARP_COALESCE_SENDS",
+    // Lot g (vodka v0.7.3..v0.7.7): the title's secondary sampler mip bias in samplers made at
+    // run time (`crate::sampler`), and DirectStorage's urgent-read worker boost
+    // (`larp_hle` `dstorage`).
+    "LARP_SECONDARY_MIP_BIAS",
+    "LARP_DSTORAGE_STARVATION_GUARD",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
