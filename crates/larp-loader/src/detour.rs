@@ -282,7 +282,31 @@ pub unsafe fn replace(target: usize, entry: &[u8], hook: usize) -> Result<(), De
 /// may be called there and lives as long as the process; no thread is
 /// executing those bytes (they go in before the title runs).
 pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
-    if old[0] != 0xE8 {
+    // SAFETY: forwarded from `call_site`'s contract.
+    unsafe { retarget(target, old, 0xE8, hook) }
+}
+
+/// As [`call_site`] for a tail jump (`E9` and a 32-bit displacement): the
+/// jump at `target` goes to `hook` in place of the function it named, which
+/// then returns to the caller of the function the jump ends.
+///
+/// # Safety
+/// `target` is a direct jump in mapped code whose bytes are `old`; `hook`
+/// has the signature of the function the jump reaches and lives as long as
+/// the process; no thread is executing those bytes.
+pub unsafe fn jmp_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(), DetourError> {
+    // SAFETY: forwarded from `jmp_site`'s contract.
+    unsafe { retarget(target, old, 0xE9, hook) }
+}
+
+/// Rewrites the five-byte direct branch `old` at `target` (opcode `opcode`,
+/// kept) to reach `hook`. Nothing is written when `old` has another opcode
+/// or is not the code at `target`.
+///
+/// # Safety
+/// As [`call_site`].
+unsafe fn retarget(target: usize, old: &[u8; 5], opcode: u8, hook: usize) -> Result<(), DetourError> {
+    if old[0] != opcode {
         return Err(DetourError::OtherCode(target));
     }
     // SAFETY: mapped code, by contract.
@@ -290,7 +314,7 @@ pub unsafe fn call_site(target: usize, old: &[u8; 5], hook: usize) -> Result<(),
         return Err(DetourError::OtherCode(target));
     }
     let to = reach(target, hook)?;
-    let mut new = [0xE8u8; 5];
+    let mut new = [opcode; 5];
     new[1..].copy_from_slice(&to.to_le_bytes());
     // SAFETY: as this function's contract.
     unsafe { patch(target, old, &new) }
@@ -507,6 +531,54 @@ mod tests {
                 .expect("detour must succeed on executable page");
             assert_ne!(ORIG.load(Ordering::Acquire), 0);
             assert_eq!(func(5), 147);
+
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn jmp_site_sends_a_tail_jump_to_the_hook_and_refuses_other_code() {
+        extern "system" fn hook(x: u32) -> u32 {
+            x + 100
+        }
+
+        // Code layout in a freshly allocated executable page:
+        //   0x00: e9 1b 00 00 00   jmp 0x20  (0x20 - 0x05 = 0x1b)
+        //   0x05: e8 16 00 00 00   call 0x20 (not reached; for the wrong-opcode case)
+        //   0x20: 8d 41 01         lea eax, [rcx + 1]
+        //   0x23: c3               ret
+        let jump = [0xe9, 0x1b, 0x00, 0x00, 0x00];
+        let call = [0xe8, 0x16, 0x00, 0x00, 0x00];
+        let mut page_bytes = [0xccu8; 0x24];
+        page_bytes[0..5].copy_from_slice(&jump);
+        page_bytes[5..10].copy_from_slice(&call);
+        page_bytes[0x20..0x24].copy_from_slice(&[0x8d, 0x41, 0x01, 0xc3]);
+
+        // SAFETY: allocate private executable page, verify baseline call, retarget, and free.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), PAGE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!mem.is_null());
+            std::ptr::copy_nonoverlapping(page_bytes.as_ptr(), mem.cast::<u8>(), page_bytes.len());
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(mem, PAGE, PAGE_EXECUTE_READ, &mut old), 0);
+            FlushInstructionCache(GetCurrentProcess(), mem, page_bytes.len());
+
+            let func: extern "system" fn(u32) -> u32 = std::mem::transmute(mem);
+            assert_eq!(func(5), 6);
+
+            let at = mem as usize;
+            let hook = hook as *const () as usize;
+            // A call is not a tail jump, and bytes that differ from the code are refused.
+            assert!(matches!(jmp_site(at + 5, &call, hook), Err(DetourError::OtherCode(a)) if a == at + 5));
+            assert!(matches!(jmp_site(at, &[0xe9, 0, 0, 0, 0], hook), Err(DetourError::OtherCode(a)) if a == at));
+            assert_eq!(std::slice::from_raw_parts(mem.cast::<u8>(), 10), &page_bytes[..10]);
+            assert_eq!(func(5), 6);
+
+            jmp_site(at, &jump, hook).expect("jmp_site must succeed on a tail jump");
+            assert_eq!(*mem.cast::<u8>(), 0xe9, "the opcode stays a jump");
+            assert_eq!(func(5), 105);
+            // The call beside it is left as it was.
+            assert_eq!(std::slice::from_raw_parts(mem.cast::<u8>().add(5), 5), &call);
 
             assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
         }
