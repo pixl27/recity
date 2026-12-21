@@ -1856,6 +1856,16 @@ pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
 }
 
+/// Takes the leases of the pool entries whose submission has `finished`
+/// (`entries`: each entry's submission and lease), each once, for the
+/// caller to drop once it has let the pool's lock go: a lease dropped
+/// resets its allocator and puts it in the free list (`crate::allocators`),
+/// which is no work to do under [`SMALL_LISTS`] or [`COPY_LISTS`] (vodka
+/// v0.9.0-rc.3 19c68e65a).
+fn completed_leases<'a, L: 'a>(entries: impl Iterator<Item = (u64, &'a mut Option<L>)>, finished: u64) -> Vec<L> {
+    entries.filter_map(|(n, lease)| if n <= finished { lease.take() } else { None }).collect()
+}
+
 /// The number of the last submission started.
 pub(crate) fn started() -> u64 {
     STARTED.load(Ordering::Acquire)
@@ -9519,16 +9529,22 @@ impl Host {
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let kept = {
+        let (leases, kept) = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back.
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                *lease = None;
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            // Those whose submission has finished give their allocators
+            // back, and the list taken its copies, once the lock is let go
+            // (an allocator's reset and a copy's release are no work for
+            // the pool's lock).
+            let leases = completed_leases(pool.iter_mut().map(|(n, lease, ..)| (*n, lease)), finished);
+            let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i));
+            (leases, kept)
         };
+        drop(leases);
         let list = match kept {
-            Some(list) => list,
+            Some((_, _, list, held)) => {
+                drop(held);
+                list
+            }
             None => self.closed_list(crate::allocators::DIRECT)?,
         };
         match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list)) {
@@ -9851,19 +9867,15 @@ impl Host {
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let mut dropped_leases = Vec::new();
-        let kept = {
+        let (leases, kept) = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back
             // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
-            for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    dropped_leases.push(l);
-                }
-            }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            let leases = completed_leases(pool.iter_mut().map(|(n, lease, _)| (*n, lease)), finished);
+            let kept = pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2);
+            (leases, kept)
         };
-        drop(dropped_leases);
+        drop(leases);
         let list = match kept {
             Some(list) => list,
             None => self.closed_list(crate::allocators::COPY)?,
@@ -21795,6 +21807,19 @@ mod borderless_tests {
 mod lazy_touch_and_submit_tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn completed_leases_detach_once_and_leave_in_flight_entries() {
+        // Submissions 1 and 2 have finished, 3 has not; the fourth entry's
+        // lease went back before.
+        let mut pool = [(1, Some(11)), (3, Some(33)), (2, Some(22)), (0, None)];
+        assert_eq!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 2), [11, 22]);
+        // Taken once: a second look finds none.
+        assert!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 2).is_empty());
+        assert_eq!(pool[1].1, Some(33));
+        assert_eq!(completed_leases(pool.iter_mut().map(|(n, l)| (*n, l)), 3), [33]);
+        assert!(pool.iter().all(|(_, l)| l.is_none()));
+    }
 
     #[test]
     fn sparse_tile_mappings_wait_only_before_unmaps() {
