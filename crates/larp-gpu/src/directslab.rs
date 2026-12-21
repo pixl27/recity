@@ -884,8 +884,12 @@ pub(crate) mod tests {
         std::thread::scope(|scope| {
             let other = scope.spawn(reserve);
             let ours = reserve();
-            assert_ne!(other.join().expect("joined").is_some(), ours.is_some());
+            // Both held until the count is read: the winner's charge is
+            // given back only when it is dropped.
+            let theirs = other.join().expect("joined");
+            assert_ne!(theirs.is_some(), ours.is_some());
             assert_eq!(BYTES.load(Relaxed), 32 << 20);
+            drop((theirs, ours));
         });
         assert_eq!(BYTES.load(Relaxed), 28 << 20);
         let kept = reserve().expect("room again");
