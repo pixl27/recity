@@ -3416,17 +3416,21 @@ pub const DEFAULT_PS_SPACE4_MAX_INPUTS: usize = 3;
 pub const DEFAULT_CS_SPACE4_MIN_INSTS: usize = 700;
 
 /// Pure-native Tier-3 static SRV/UAV promotion into the 1-DW `space4` descriptor table
-/// (CS `t0..t31` + `u0..u15`; PS `t0..t63` + `u0..u15`). Default ON (`LARP_STATIC_VIEW_PROMO=0` disables).
+/// (CS `t0..t31` + `u0..u15`; PS `t0..t63` + `u0..u15`). Off by default here
+/// (`LARP_STATIC_VIEW_PROMO=1` turns it on): this engine's root signatures have no `space4`
+/// table and it refuses a translation that names one (larp-gpu `bound_as_ours`).
 pub fn static_view_promo_enabled() -> bool {
     if let Some(v) = STATIC_VIEW_PROMO_OVERRIDE.get() {
         return v;
     }
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        !std::env::var("LARP_STATIC_VIEW_PROMO")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    })
+    *ENABLED.get_or_init(|| static_view_promo_from(std::env::var("LARP_STATIC_VIEW_PROMO").ok().as_deref()))
+}
+
+/// [`static_view_promo_enabled`] for a raw `LARP_STATIC_VIEW_PROMO` value: on only for `1`, `on`,
+/// `true` or `yes`.
+fn static_view_promo_from(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
 pub fn with_static_view_promo<R>(on: bool, f: impl FnOnce() -> R) -> R {
@@ -3540,6 +3544,19 @@ mod static_sampler_root_tests {
         }
         for off in ["0", "off", "OFF", " false ", "No"] {
             assert!(!static_sampler_root_from(Some(off)), "{off:?}");
+        }
+    }
+
+    #[test]
+    // Off by default here: this engine binds no `space4` table (lmb v0.8.0 has it on).
+    fn static_view_promotion_is_off_unless_asked_for() {
+        use super::static_view_promo_from;
+        assert!(!static_view_promo_from(None));
+        for on in ["1", "on", " TRUE ", "yes"] {
+            assert!(static_view_promo_from(Some(on)), "{on:?}");
+        }
+        for off in ["0", "off", "false", "no", ""] {
+            assert!(!static_view_promo_from(Some(off)), "{off:?}");
         }
     }
 }

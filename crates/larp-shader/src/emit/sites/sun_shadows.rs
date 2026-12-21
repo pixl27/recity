@@ -121,8 +121,9 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// What an unset environment gives.
-    pub const DEFAULT: Self = Self { leaf_alpha: false, leaf_mip0: false, leaf_lod_scale: LEAF_LOD_SCALE, rr: true };
+    /// What an unset environment gives. `rr` is off here (lmb v0.8.0 has it on): this engine gives
+    /// no [`USER_SUN_RR`] word, so the raw path would read 0 and only add code.
+    pub const DEFAULT: Self = Self { leaf_alpha: false, leaf_mip0: false, leaf_lod_scale: LEAF_LOD_SCALE, rr: false };
 
     /// The settings `var` names, each unset or unreadable value at its default.
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
@@ -139,7 +140,7 @@ impl Settings {
             leaf_alpha: flag("LARP_SUN_LEAF_ALPHA", false),
             leaf_mip0: flag("LARP_SUN_LEAF_MIP0", false),
             leaf_lod_scale: scale,
-            rr: flag("LARP_SUN_RR", true),
+            rr: flag("LARP_SUN_RR", false),
         }
     }
 
@@ -323,6 +324,8 @@ mod tests {
         assert!(of(&[("LARP_SUN_LEAF_ALPHA", " On ")]).leaf_alpha);
         assert!(of(&[("LARP_SUN_LEAF_MIP0", "1")]).leaf_mip0);
         assert!(!of(&[("LARP_SUN_RR", "0")]).rr);
+        assert!(!of(&[]).rr);
+        assert!(of(&[("LARP_SUN_RR", "1")]).rr);
         assert_eq!(of(&[("LARP_SUN_LEAF_LOD_SCALE", "0.01")]).leaf_lod_scale, 0.01);
         for bad in ["-1", "0", "nan", "inf", "x"] {
             assert_eq!(of(&[("LARP_SUN_LEAF_LOD_SCALE", bad)]).leaf_lod_scale, LEAF_LOD_SCALE, "{bad}");
@@ -371,10 +374,10 @@ mod tests {
     fn rr_programs_are_sorted_full_rate_sun_programs_and_take_a_rule_word() {
         assert!(RR_PROGRAMS.windows(2).all(|w| w[0] < w[1]));
         assert!(RR_PROGRAMS.iter().all(|&h| is_sun_program(h)));
-        assert!(Settings::DEFAULT.rr);
-        let off = Settings { rr: false, ..Settings::DEFAULT };
+        assert!(!Settings::DEFAULT.rr);
+        let off = Settings::DEFAULT;
         let leaf = Settings { leaf_alpha: true, ..off };
-        let on = with_settings(Settings::DEFAULT, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1]), raw_sun(RR_PROGRAMS[7]), raw_sun(PROGRAMS[1])));
+        let on = with_settings(Settings { rr: true, ..off }, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1]), raw_sun(RR_PROGRAMS[7]), raw_sun(PROGRAMS[1])));
         let gone = with_settings(off, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1]), raw_sun(RR_PROGRAMS[7])));
         let leaf_only = with_settings(leaf, || (rules(RR_PROGRAMS[0]), rules(PROGRAMS[1])));
         assert_eq!(on.0, Some(vec![0, 1]));

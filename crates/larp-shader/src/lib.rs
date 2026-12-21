@@ -250,10 +250,15 @@ fn normalize_switch_value(name: &str, raw_os: std::ffi::OsString, opt_active: &s
         | "LARP_SHADER_SINK_LCA" => {
             matches!(trimmed, "0" | "off" | "false" | "no").then(|| b"0".to_vec())
         }
-        // Default-ON switches with case-insensitive `parse_bool_env` / `static_sampler_root_from`.
-        "LARP_CS_S23_SINGLE_BANK" | "LARP_CS_SINGLE_ROOT" | "LARP_GFX_STATIC_SAMPLER_ROOT" => {
+        // Default-ON switches with case-insensitive `parse_bool_env`.
+        "LARP_CS_S23_SINGLE_BANK" | "LARP_CS_SINGLE_ROOT" => {
             matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
                 .then(|| b"0".to_vec())
+        }
+        // Default OFF here (`static_sampler_root_from`): any value but `0|off|false|no` turns it on.
+        "LARP_GFX_STATIC_SAMPLER_ROOT" => {
+            (!matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+                .then(|| b"1".to_vec())
         }
         // Default-OFF switch using `parse_bool_env(..., false)`.
         "LARP_CS_CANON_ROOT" | "LARP_QUAD_BRANCHES" => {
@@ -288,8 +293,8 @@ fn normalize_switch_value(name: &str, raw_os: std::ffi::OsString, opt_active: &s
         "LARP_E3_NATIVE_F16_EXT" => parse_env_or_opt_effective(&raw, opt_active, "E3-NATIVE-F16-EXT", true),
         "LARP_W32_PRESSURE_HOIST" => parse_env_or_opt_effective(&raw, opt_active, "W32-PRESSURE-HOIST", true),
         "LARP_W32_PRESSURE_V2" => parse_env_or_opt_effective(&raw, opt_active, "W32-PRESSURE-V2", true),
-        "LARP_GFX_ULDC_S3" => parse_env_or_opt_effective(&raw, opt_active, "E3-GFX-ULDC-S3", true),
         // `parse_env_or_opt_flag` switches (default OFF).
+        "LARP_GFX_ULDC_S3" => parse_env_or_opt_effective(&raw, opt_active, "E3-GFX-ULDC-S3", false),
         "LARP_E3_LOAD_VEC_WIDE" => parse_env_or_opt_effective(&raw, opt_active, "E3-LOAD-VEC-WIDE", false),
         "LARP_E3_UNIFORM_VIEWID" => parse_env_or_opt_effective(&raw, opt_active, "E3-UNIFORM-VIEWID", false),
         "LARP_LEGACY_MUL_ZERO_SIGN" => parse_env_or_opt_effective(&raw, opt_active, "LEGACY-MUL-ZERO-SIGN", false),
@@ -415,6 +420,24 @@ mod switch_tests {
         assert_eq!(both, [("LARP_SHADER_SINK_LCA", b"0".to_vec())]);
         let both_off = values(&[("LARP_SHADER_SINK_LCA", "0"), ("LARP_CS_SINGLE_ROOT", "0")]);
         assert_eq!(both_off, [("LARP_CS_SINGLE_ROOT", b"0".to_vec()), ("LARP_SHADER_SINK_LCA", b"0".to_vec())]);
+    }
+
+    #[test]
+    // Our defaults, off where lmb v0.8.0 has them on: setting them on must key apart from unset.
+    fn switches_off_here_key_on_apart_from_unset() {
+        for name in ["LARP_GFX_STATIC_SAMPLER_ROOT", "LARP_GFX_ULDC_S3"] {
+            for spelling in ["1", "on", "TRUE", " yes "] {
+                assert_eq!(values(&[(name, spelling)]), [(name, b"1".to_vec())], "{name}={spelling:?}");
+            }
+            for spelling in ["0", "off", "False", "no"] {
+                assert!(values(&[(name, spelling)]).is_empty(), "{name}={spelling:?}");
+            }
+        }
+        // `E3-GFX-ULDC-S3=1` in `LARP_OPT_ACTIVE` turns it on, so `=0` beside it keys apart.
+        let opt = ("LARP_OPT_ACTIVE", "E3-GFX-ULDC-S3=1");
+        let both = values(&[opt, ("LARP_GFX_ULDC_S3", "0")]);
+        assert!(both.contains(&("LARP_GFX_ULDC_S3", b"0".to_vec())), "{both:?}");
+        assert!(!values(&[opt, ("LARP_GFX_ULDC_S3", "1")]).iter().any(|(n, _)| *n == "LARP_GFX_ULDC_S3"));
     }
 
     #[test]
