@@ -60,6 +60,10 @@ use super::{
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
+/// The road material's pixel program, whose normal layers get explicit gradients
+/// ([`Module::road_normal_gradients`]).
+const ROAD_NORMALS: u64 = 0xd4f7_cbbb_f181_e452;
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -834,9 +838,103 @@ impl Module {
         if passes & DEAD != 0 && cfg.cbv_remat && !cliff {
             p.run(self, "pass_w32_cbv_remat", Self::pass_w32_cbv_remat);
         }
+        if crate::emit::by_hash::current_hash() == ROAD_NORMALS {
+            p.run(self, "road_normal_gradients", Self::road_normal_gradients);
+        }
         self.cliff_cap = None;
         self.allow_byte_loop = false;
         p.finish();
+    }
+
+    /// The road material's pixel program ([`ROAD_NORMALS`]; vodka PR #1566, rison1337): its
+    /// four conditional normal layers select between the same two parallax-corrected UV
+    /// pairs. Neighbouring pixels can give different layers a zero weight, so an implicit
+    /// gradient inside such a branch can use a lane that did not take it: isolated steep
+    /// normals, dark speckles under headlights.
+    ///
+    /// Differentiates both pairs (fine X and Y) at their common join, then gives each
+    /// layer's read the gradients its own UV selector picks (`sampleGrad`). The reads stay
+    /// conditional: no extra taps, no speculative descriptor reads, no change of mip bias.
+    /// Applies only to exactly four RG-only reads whose coordinates are selects of the
+    /// join's phis under one condition, each in a block the join dominates; otherwise the
+    /// program is left as it is. Whether it changed anything.
+    fn road_normal_gradients(&mut self) -> bool {
+        let Some(&sample) = self.func_ids.get("dx.op.sample.f32") else { return false };
+        let mut joins: HashMap<V, usize> = HashMap::default();
+        let mut masks: HashMap<u32, u32> = HashMap::default();
+        for (block, b) in self.blocks.iter().enumerate() {
+            for &id in &b.phis {
+                joins.insert(V::Inst(id), block);
+            }
+            for &id in &b.body {
+                if let Op::Extract(V::Inst(value), channel @ 0..=3) = self.insts[id as usize].op {
+                    *masks.entry(value).or_default() |= 1 << channel;
+                }
+            }
+        }
+        let op_of = |v: V| match v {
+            V::Inst(i) => Some(&self.insts[i as usize].op),
+            _ => None,
+        };
+        // The RG-only reads (GFX10 image_sample dmask:3): neither register numbers nor
+        // block indices are stable, so they are found by shape.
+        let mut sites = Vec::new();
+        for (block, b) in self.blocks.iter().enumerate() {
+            for &id in &b.body {
+                let Op::Call(f, a) = &self.insts[id as usize].op else { continue };
+                if *f != sample || a.len() != 11 || masks.get(&id) != Some(&3) {
+                    continue;
+                }
+                let (Some(&Op::Select(cond, u, s)), Some(&Op::Select(other, v, t))) = (op_of(a[3]), op_of(a[4])) else {
+                    continue;
+                };
+                let uv = [u, v, s, t];
+                let Some(&join) = joins.get(&u) else { continue };
+                if cond == other && uv.iter().all(|x| joins.get(x) == Some(&join)) {
+                    sites.push((block, id, cond, join, uv));
+                }
+            }
+        }
+        let [(.., join, uv), _, _, _] = sites.as_slice() else { return false };
+        let (join, uv) = (*join, *uv);
+        let tree = self.dominator_tree();
+        if !sites
+            .iter()
+            .all(|&(block, _, _, b, xy)| b == join && xy == uv && block != join && tree.dominates(join, block))
+        {
+            return false;
+        }
+        let (float, int) = (self.float(), self.int(32));
+        let ty = self.func_ty(float, vec![int, float]);
+        let unary = self.function("dx.op.unary.f32", ty, Some(Attr::ReadNone), false);
+        // DerivFineX (85) and DerivFineY (86) of u, v, s, t, at the end of the join.
+        let gradients = [85, 86].map(|opcode| {
+            let code = self.i32(opcode);
+            uv.map(|x| self.call(join, unary, vec![code, x]))
+        });
+        let TypeDef::Func(ret, mut params) = self.types[self.funcs[sample as usize].ty.0 as usize].clone() else {
+            return false;
+        };
+        // sampleGrad: sample's operands with ddx and ddy (three floats each) before the
+        // clamp; all seven trailing operands are floats, so appending six types is the same.
+        params.extend([float; 6]);
+        let ty = self.func_ty(ret, params);
+        let V::Func(grad) = self.function("dx.op.sampleGrad.f32", ty, Some(Attr::ReadOnly), false) else {
+            return false;
+        };
+        let opcode = self.i32(63);
+        let unused = self.undef(float);
+        for (block, id, cond, _, _) in sites {
+            let Some(pos) = self.blocks[block].body.iter().position(|&i| i == id) else { continue };
+            let rest = self.blocks[block].body.split_off(pos);
+            let xy = gradients.map(|[u, v, s, t]| [self.select(block, cond, u, s), self.select(block, cond, v, t), unused]);
+            self.blocks[block].body.extend(rest);
+            let Op::Call(f, args) = &mut self.insts[id as usize].op else { unreachable!() };
+            *f = grad;
+            args[0] = opcode;
+            args.splice(10..10, xy.into_iter().flatten());
+        }
+        true
     }
 
     /// Runs ONLY the requested `DEAD` and/or `FOLD` cleanup passes (`passes & (DEAD | FOLD)`).
