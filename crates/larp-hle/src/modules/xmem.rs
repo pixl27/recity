@@ -504,7 +504,7 @@ pub extern "system" fn XMemVirtualAlloc(
     // What physical pages are mapped into, for their places
     // (`Physical::wanted`).
     if kind & MEM_RESERVE_PLACEHOLDER != 0 && !at.is_null() {
-        physical().reservations.insert(at as usize, size);
+        physical().insert_reservation(at as usize, size);
     }
     at
 }
@@ -710,11 +710,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
             let free = || VirtualFree(address, 0, MEM_RELEASE) != 0;
-            if tracking() {
-                release_reservation(address as usize, free);
-            } else {
-                free();
-            }
+            // The release and the forgetting under one lock: a placeholder
+            // reservation another thread makes at the freed base right
+            // after is not forgotten with it (vodka 3d4510e6b). Lock order:
+            // `physical()` before `reservations()`, never the other way.
+            let mut physical = physical();
+            let freed = if tracking() { release_reservation(address as usize, free) } else { free() };
+            physical.release_reservation(address as usize, freed);
             return;
         }
         let user = address.cast::<u8>();
@@ -919,6 +921,21 @@ struct Physical {
 #[derive(Default)]
 struct Placeholders(BTreeMap<usize, usize>);
 
+/// Forgets, whole, the ranges of `ranges` (disjoint, half-open, by start:
+/// their lengths) that meet `[base, base + len)`.
+fn forget_overlaps(ranges: &mut BTreeMap<usize, usize>, base: usize, len: usize) {
+    let end = base + len;
+    if let Some((&at, &size)) = ranges.range(..base).next_back()
+        && at + size > base
+    {
+        ranges.remove(&at);
+    }
+    let inside: Vec<usize> = ranges.range(base..end).map(|(&at, _)| at).collect();
+    for at in inside {
+        ranges.remove(&at);
+    }
+}
+
 impl Placeholders {
     /// Whether `[base, base + len)` is known to be exactly one placeholder.
     fn exact(&self, base: usize, len: usize) -> bool {
@@ -937,16 +954,7 @@ impl Placeholders {
 
     /// Forgets the placeholders known to meet `[base, base + len)`.
     fn forget(&mut self, base: usize, len: usize) {
-        let end = base + len;
-        if let Some((&at, &size)) = self.0.range(..base).next_back()
-            && at + size > base
-        {
-            self.0.remove(&at);
-        }
-        let inside: Vec<usize> = self.0.range(base..end).map(|(&at, _)| at).collect();
-        for at in inside {
-            self.0.remove(&at);
-        }
+        forget_overlaps(&mut self.0, base, len);
     }
 
     /// `[base, base + len)` is now exactly one placeholder: a view of it
@@ -978,6 +986,24 @@ impl Placeholders {
 }
 
 impl Physical {
+    /// A placeholder reservation of the title's at `[base, base + size)`.
+    /// The title can release one by `VirtualFree` itself, unseen: a new
+    /// reservation there proves every one it meets released, and they are
+    /// forgotten (else [`Physical::wanted`] could go by a stale one's base).
+    /// vodka v0.9.0-rc.3 3d4510e6b (from larp-more-better v0.8.0).
+    fn insert_reservation(&mut self, base: usize, size: usize) {
+        forget_overlaps(&mut self.reservations, base, size);
+        self.reservations.insert(base, size);
+    }
+
+    /// The reservation at `base` was released (`freed`): forgotten. A failed
+    /// release forgets nothing.
+    fn release_reservation(&mut self, base: usize, freed: bool) {
+        if freed {
+            self.reservations.remove(&base);
+        }
+    }
+
     /// Where `page` lives. A page gets its place in its section the first
     /// time it is asked for: `wanted` if that place is free, else the
     /// first free one. The title chooses which of an allocation's pages go
@@ -1896,6 +1922,41 @@ pub(crate) fn release_module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_reservation_forgets_the_ones_it_meets_on_both_edges_and_keeps_its_neighbours() {
+        let mut phys = Physical::default();
+        // Pages [1,2) [2,5) [5,6) [6,9) [9,10).
+        for (base, pages) in [(1, 1), (2, 3), (5, 1), (6, 3), (9, 1)] {
+            phys.insert_reservation(base * PAGE, pages * PAGE);
+        }
+        // [3,8) meets [2,5) on its left edge, [5,6) inside, [6,9) on its
+        // right edge: [1,2) [3,8) [9,10) are left.
+        phys.insert_reservation(3 * PAGE, 5 * PAGE);
+        assert_eq!(phys.reservations.len(), 3);
+        assert_eq!(phys.wanted(PAGE), Some(0));
+        assert_eq!(phys.wanted(2 * PAGE), None);
+        assert_eq!(phys.wanted(7 * PAGE), Some(4));
+        assert_eq!(phys.wanted(8 * PAGE), None);
+        assert_eq!(phys.wanted(9 * PAGE), Some(0));
+        phys.insert_reservation(3 * PAGE, PAGE);
+        assert_eq!(phys.wanted(4 * PAGE), None);
+    }
+
+    #[test]
+    fn only_a_release_that_succeeded_forgets_its_reservation() {
+        let mut phys = Physical::default();
+        phys.insert_reservation(PAGE, 2 * PAGE);
+        phys.insert_reservation(3 * PAGE, PAGE);
+        phys.release_reservation(PAGE, false);
+        assert_eq!(phys.wanted(2 * PAGE), Some(1));
+        phys.release_reservation(PAGE, true);
+        assert_eq!(phys.wanted(PAGE), None);
+        assert_eq!(phys.wanted(3 * PAGE), Some(0));
+        phys.insert_reservation(PAGE, PAGE);
+        assert_eq!(phys.wanted(PAGE), Some(0));
+        assert_eq!(phys.wanted(2 * PAGE), None);
+    }
 
     /// A complete walk's total.
     fn walk(reservations: &mut Vec<(usize, usize)>) -> usize {
