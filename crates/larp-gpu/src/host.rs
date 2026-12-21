@@ -20451,8 +20451,8 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
 pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
-    if result.0 == 0 {
+    if accepted_present(result) {
+        crate::overlay::perf::presented();
         return;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
@@ -20464,6 +20464,33 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             message = %result.message(),
             "swap chain: Present did not plainly succeed (said once per result)"
         );
+    }
+}
+
+/// Whether a Present's result is a picture the swap chain took, for F9's
+/// count (vodka v0.9.0-rc.3 11ccdabb0, its #4376 by justlacia): only
+/// `S_OK`. A status such as `DXGI_STATUS_OCCLUDED` is a success code to
+/// `HRESULT::is_ok` but shows nothing, and an error shows nothing either.
+fn accepted_present(result: windows::core::HRESULT) -> bool {
+    result.0 == 0
+}
+
+#[cfg(test)]
+mod accepted_present_tests {
+    use super::accepted_present;
+    use windows::core::HRESULT;
+
+    #[test]
+    fn only_a_plain_success_is_a_shown_present() {
+        assert!(accepted_present(HRESULT(0)));
+        // DXGI_STATUS_OCCLUDED (0x087A0001), DXGI_STATUS_MODE_CHANGED
+        // (0x087A0007): success codes that show nothing.
+        assert!(!accepted_present(HRESULT(0x087A_0001)));
+        assert!(!accepted_present(HRESULT(0x087A_0007)));
+        // DXGI_ERROR_DEVICE_REMOVED (0x887A0005), DXGI_ERROR_DEVICE_RESET
+        // (0x887A0007).
+        assert!(!accepted_present(HRESULT(0x887A_0005_u32 as i32)));
+        assert!(!accepted_present(HRESULT(0x887A_0007_u32 as i32)));
     }
 }
 
