@@ -139,17 +139,95 @@ fn has_avx2_fma() -> bool {
     }
 }
 
+/// Whether a run of silent input blocks skips its work
+/// (`LARP_DSP_SILENCE_SKIP`, on unless `0` / `off` / `false` / `no`): a
+/// silent block's spectrum is zero without a transform, and once the whole
+/// ring holds silent blocks the output is silence without a convolution.
+/// After lmb v0.8.0 (larp-more-better `dsp.rs`).
+fn silence_skip() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::reverb_enabled_value(std::env::var("LARP_DSP_SILENCE_SKIP").ok().as_deref());
+        tracing::info!(on, "audio DSP: silent reverb blocks skip their transform and, once the ring is silent, their convolution (LARP_DSP_SILENCE_SKIP)");
+        on
+    })
+}
+
+/// Whether the products that are zero are left out of a block's sum
+/// (`LARP_DSP_FAST`, on unless `0` / `off` / `false` / `no`): a partition of
+/// the response whose bins are all zero, and, with a finite response, a ring
+/// spectrum of a silent block. After lmb v0.8.0 (larp-more-better `dsp.rs`).
+fn sparse_sum() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::reverb_enabled_value(std::env::var("LARP_DSP_FAST").ok().as_deref());
+        tracing::info!(on, "audio DSP: reverb products that are zero left out of the sum (LARP_DSP_FAST)");
+        on
+    })
+}
+
+/// Whether the product of ring spectrum `ring_live` and response partition
+/// `ir_live` goes into the sum: always without `sparse`, else unless it is
+/// zero (a response partition of zeros, or, with a finite response, a
+/// silent block's spectrum; with a response that is not finite, `0 * inf`
+/// is not zero, so a silent block still counts).
+#[inline(always)]
+fn term_counts(sparse: bool, ir_live: bool, ir_finite: bool, ring_live: bool) -> bool {
+    !sparse || (ir_live && (ring_live || !ir_finite))
+}
+
+/// `dst = x * h`, with AVX2 + FMA when `avx2` (checked by the caller).
+#[inline(always)]
+fn cmul_init(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum, avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: the caller checked AVX2 + FMA at run time.
+        unsafe { cmul_init_avx2(dst, x, h) };
+        return;
+    }
+    let _ = avx2;
+    cmul_init_scalar(dst, x, h);
+}
+
+/// `dst += x * h`, with AVX2 + FMA when `avx2` (checked by the caller).
+#[inline(always)]
+fn cmac_accumulate(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum, avx2: bool) {
+    #[cfg(target_arch = "x86_64")]
+    if avx2 {
+        // SAFETY: the caller checked AVX2 + FMA at run time.
+        unsafe { cmac_accumulate_avx2(dst, x, h) };
+        return;
+    }
+    let _ = avx2;
+    cmac_accumulate_scalar(dst, x, h);
+}
+
 pub(super) struct ConvolutionState {
     ir_partitions: Vec<Spectrum>,
+    /// Response partitions with a bin other than zero.
+    ir_live: Vec<bool>,
+    /// Every bin of the response finite.
+    ir_finite: bool,
     num_partitions: usize,
     ring: Vec<Spectrum>,
+    /// Ring spectra of a block with a sample other than zero.
+    ring_live: Vec<bool>,
     ring_head: usize,
+    /// Silent blocks in a row, at most `num_partitions`.
+    silent_blocks: usize,
+    silence_skip: bool,
+    sparse: bool,
     fft_buf: Box<Spectrum>,
 }
 
 impl ConvolutionState {
     /// Parses a partitioned frequency-domain IR for mono 1024-sample convolution.
     pub(super) fn from_desc(desc: &StreamDesc) -> Option<Self> {
+        Self::from_desc_with(desc, silence_skip(), sparse_sum())
+    }
+
+    /// As [`ConvolutionState::from_desc`], with the two skips given.
+    fn from_desc_with(desc: &StreamDesc, silence_skip: bool, sparse: bool) -> Option<Self> {
         let (kind, frames, channels, ir_floats, ir) = (
             desc.kind,
             desc.frames,
@@ -175,6 +253,8 @@ impl ConvolutionState {
             return None;
         }
         let mut ir_partitions = Vec::with_capacity(num_partitions);
+        let mut ir_live = Vec::with_capacity(num_partitions);
+        let mut ir_finite = true;
         for p in 0..num_partitions {
             let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
             let mut spec = Spectrum::ZERO;
@@ -182,13 +262,23 @@ impl ConvolutionState {
                 spec.re[b] = part[2 * b];
                 spec.im[b] = part[2 * b + 1];
             }
+            let bins = spec.re.iter().chain(&spec.im);
+            ir_live.push(bins.clone().any(|&v| v != 0.0));
+            ir_finite &= bins.into_iter().all(|v| v.is_finite());
             ir_partitions.push(spec);
         }
         Some(Self {
             ir_partitions,
+            ir_live,
+            ir_finite,
             num_partitions,
             ring: vec![Spectrum::ZERO; num_partitions],
+            // The ring starts as zeros, a silent past.
+            ring_live: vec![false; num_partitions],
             ring_head: 0,
+            silent_blocks: num_partitions,
+            silence_skip,
+            sparse,
             fft_buf: Box::new(Spectrum::ZERO),
         })
     }
@@ -201,45 +291,61 @@ impl ConvolutionState {
         // it would turn every output sample to NaN for as many blocks as the
         // response has partitions.
         let mut clean = [0.0f32; BLOCK_SIZE];
+        let mut live = false;
         for (c, &s) in clean.iter_mut().zip(input) {
             *c = if s.is_finite() { s } else { 0.0 };
+            live |= *c != 0.0;
         }
         let plan = fft_plan();
-        pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
-        fft1024::<false, true>(&mut self.fft_buf, plan);
-        r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
-
         let n = self.num_partitions;
         let head = self.ring_head;
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2_fma() {
-            // SAFETY: runtime AVX2 + FMA feature check succeeded above.
-            unsafe {
-                cmul_init_avx2(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
-                for k in 1..n {
-                    let x_part = &self.ring[ring_slot(head, n, k)];
-                    let ir_part = &self.ir_partitions[k];
-                    cmac_accumulate_avx2(&mut self.fft_buf, x_part, ir_part);
+        self.ring_live[head] = live;
+        if live || !self.silence_skip {
+            self.silent_blocks = 0;
+            pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
+            fft1024::<false, true>(&mut self.fft_buf, plan);
+            r2c_unpack(&self.fft_buf, &mut self.ring[head], plan);
+        } else {
+            // The transform of zeros is zeros.
+            let slot = &mut self.ring[head];
+            slot.re.fill(0.0);
+            slot.im.fill(0.0);
+            self.silent_blocks = (self.silent_blocks + 1).min(n);
+        }
+        // Whether nothing went into the sum: the convolution is silence.
+        let mut silent = self.silence_skip && self.silent_blocks == n;
+        if !silent {
+            #[cfg(target_arch = "x86_64")]
+            let avx2 = has_avx2_fma();
+            #[cfg(not(target_arch = "x86_64"))]
+            let avx2 = false;
+            let counts = |k: usize, slot: usize| {
+                term_counts(self.sparse, self.ir_live[k], self.ir_finite, self.ring_live[slot])
+            };
+            // The first product sets the sum as the full sum does; a later
+            // one adds to it. A product left out is zero: the sum is the
+            // full one's, bit for bit, but for the sign of a zero.
+            let mut summed = counts(0, head);
+            if summed {
+                cmul_init(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0], avx2);
+            } else {
+                self.fft_buf.re.fill(0.0);
+                self.fft_buf.im.fill(0.0);
+            }
+            for k in 1..n {
+                let slot = ring_slot(head, n, k);
+                if counts(k, slot) {
+                    cmac_accumulate(&mut self.fft_buf, &self.ring[slot], &self.ir_partitions[k], avx2);
+                    summed = true;
                 }
             }
-        } else {
-            cmul_init_scalar(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
-            for k in 1..n {
-                let x_part = &self.ring[ring_slot(head, n, k)];
-                let ir_part = &self.ir_partitions[k];
-                cmac_accumulate_scalar(&mut self.fft_buf, x_part, ir_part);
-            }
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            cmul_init_scalar(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
-            for k in 1..n {
-                let x_part = &self.ring[ring_slot(head, n, k)];
-                let ir_part = &self.ir_partitions[k];
-                cmac_accumulate_scalar(&mut self.fft_buf, x_part, ir_part);
-            }
+            silent = !summed;
         }
         self.ring_head = ring_next(head, n);
+        if silent {
+            output.fill(0.0);
+            return;
+        }
 
         c2r_pack(&mut self.fft_buf, plan);
         bit_reverse_swap(&mut self.fft_buf, plan);
@@ -963,5 +1069,121 @@ mod tests {
                 ref_med / scalar_med
             );
         }
+    }
+
+    #[test]
+    fn a_product_counts_unless_it_is_zero() {
+        // (sparse, ir_live, ir_finite, ring_live) -> counts
+        for ir_live in [false, true] {
+            for ir_finite in [false, true] {
+                for ring_live in [false, true] {
+                    assert!(term_counts(false, ir_live, ir_finite, ring_live), "without sparse every product counts");
+                }
+            }
+        }
+        assert!(!term_counts(true, false, true, true), "a response partition of zeros");
+        assert!(!term_counts(true, false, false, true), "a response partition of zeros, whatever the rest");
+        assert!(!term_counts(true, true, true, false), "a silent block, finite response");
+        assert!(term_counts(true, true, false, false), "a silent block times a response that is not finite");
+        assert!(term_counts(true, true, true, true));
+    }
+
+    /// Blocks of input: live noise, a silent run longer than the ring,
+    /// single impulses between silences, and samples that are not finite.
+    fn skip_test_blocks(partitions: usize) -> Vec<Vec<f32>> {
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut noise = || (0..BLOCK_SIZE).map(|_| next_rand_f32(&mut rng) * 0.5).collect::<Vec<f32>>();
+        let silent = vec![0.0f32; BLOCK_SIZE];
+        let mut impulse = silent.clone();
+        impulse[17] = 1.0;
+        let mut dirty = silent.clone();
+        dirty[3] = f32::NAN;
+        dirty[900] = f32::INFINITY;
+        let mut blocks = vec![silent.clone(), noise(), noise()];
+        blocks.extend(std::iter::repeat_n(silent.clone(), partitions + 2));
+        blocks.push(impulse.clone());
+        blocks.extend(std::iter::repeat_n(silent.clone(), partitions - 1));
+        blocks.push(dirty);
+        blocks.push(noise());
+        blocks.extend(std::iter::repeat_n(silent.clone(), 2 * partitions));
+        blocks.push(impulse);
+        blocks.push(noise());
+        blocks
+    }
+
+    fn same_samples(a: &[f32], b: &[f32]) -> bool {
+        a.iter().zip(b).all(|(&x, &y)| x == y || (x.is_nan() && y.is_nan()))
+    }
+
+    #[test]
+    fn the_skips_give_the_full_convolutions_samples() {
+        let partitions = 5usize;
+        let mut ir = make_random_ir(partitions, 0x9e37_79b9_7f4a_7c15);
+        // Partitions 1 and 3 all zeros: the sparse sum leaves them out.
+        ir[FFT_SIZE..2 * FFT_SIZE].fill(0.0);
+        ir[3 * FFT_SIZE..4 * FFT_SIZE].fill(0.0);
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let blocks = skip_test_blocks(partitions);
+        let full = ConvolutionState::from_desc_with(&desc, false, false).unwrap();
+        assert_eq!(full.ir_live, [true, false, true, false, true]);
+        assert!(full.ir_finite);
+        for (silence_skip, sparse) in [(true, false), (false, true), (true, true)] {
+            let mut full_again = ConvolutionState::from_desc_with(&desc, false, false).unwrap();
+            let mut skipping = ConvolutionState::from_desc_with(&desc, silence_skip, sparse).unwrap();
+            let mut zero_outputs = 0;
+            for (i, block) in blocks.iter().enumerate() {
+                let gains = [0.25 + i as f32 * 0.01, 0.75];
+                let (mut want, mut got) = (vec![7.0f32; BLOCK_SIZE], vec![7.0f32; BLOCK_SIZE]);
+                full_again.process(block, &mut want, gains);
+                skipping.process(block, &mut got, gains);
+                assert!(
+                    same_samples(&want, &got),
+                    "block {i} (silence skip {silence_skip}, sparse {sparse}): first difference at {:?}",
+                    want.iter().zip(&got).position(|(x, y)| x != y)
+                );
+                zero_outputs += usize::from(got.iter().all(|&s| s == 0.0));
+            }
+            // The silent runs reach a ring of silence: whole blocks of zeros.
+            assert!(zero_outputs >= 3, "zero blocks {zero_outputs}");
+        }
+        // A run of silence as long as the ring: the skipping state says so.
+        let mut skipping = ConvolutionState::from_desc_with(&desc, true, true).unwrap();
+        assert_eq!(skipping.silent_blocks, partitions, "the ring starts silent");
+        let mut out = vec![1.0f32; BLOCK_SIZE];
+        skipping.process(&blocks[1], &mut out, [1.0, 1.0]);
+        assert_eq!(skipping.silent_blocks, 0);
+        for i in 1..=partitions {
+            skipping.process(&blocks[0], &mut out, [1.0, 1.0]);
+            assert_eq!(skipping.silent_blocks, i);
+        }
+        assert!(out.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn a_response_that_is_not_finite_keeps_its_silent_products() {
+        let partitions = 3usize;
+        let mut ir = make_random_ir(partitions, 0x1234_5678_9abc_def1);
+        ir[2 * FFT_SIZE + 2 * 9] = f32::INFINITY;
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut full = ConvolutionState::from_desc_with(&desc, false, false).unwrap();
+        let mut sparse = ConvolutionState::from_desc_with(&desc, false, true).unwrap();
+        assert!(!sparse.ir_finite);
+        let blocks = skip_test_blocks(partitions);
+        for (i, block) in blocks.iter().enumerate() {
+            let (mut want, mut got) = (vec![0.0f32; BLOCK_SIZE], vec![0.0f32; BLOCK_SIZE]);
+            full.process(block, &mut want, [1.0, 1.0]);
+            sparse.process(block, &mut got, [1.0, 1.0]);
+            assert!(same_samples(&want, &got), "block {i}");
+        }
+        // The full convolution's `0 * inf` turns a silent block into NaN; the
+        // silence skip gives silence once the ring is silent.
+        let mut skipping = ConvolutionState::from_desc_with(&desc, true, false).unwrap();
+        let (mut want, mut got) = (vec![0.0f32; BLOCK_SIZE], vec![0.0f32; BLOCK_SIZE]);
+        for _ in 0..partitions {
+            full.process(&blocks[0], &mut want, [1.0, 1.0]);
+            skipping.process(&blocks[0], &mut got, [1.0, 1.0]);
+        }
+        assert!(want.iter().any(|s| s.is_nan()));
+        assert!(got.iter().all(|&s| s == 0.0));
     }
 }
