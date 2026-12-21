@@ -697,6 +697,27 @@ impl Hosted {
         Some(Arc::new(hosted))
     }
 
+    /// A mip handle's texture that is never made, for the kept textures'
+    /// tests (`crate::mips`), which read only its reference.
+    #[cfg(test)]
+    pub(crate) fn never_made() -> Arc<Hosted> {
+        Arc::new(Hosted {
+            desc: D3D12_RESOURCE_DESC::default(),
+            title: [0; 14],
+            made: OnceLock::new(),
+            kind: MIP_HANDLE,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            early: Early::new(),
+            early_state: Default::default(),
+            rest: SHADER_READ,
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
+        })
+    }
+
     /// The state each drain leaves it in ([`Hosted::rest`]).
     pub(crate) fn rest(&self) -> D3D12_RESOURCE_STATES {
         self.rest

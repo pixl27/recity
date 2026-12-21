@@ -169,7 +169,8 @@
 //! textures went in six seconds with the use unchanged, and nothing was
 //! kept after). Looked
 //! at once a frame, where a texture is kept or a submission is sent
-//! ([`submission`]); the bytes dropped count as free until their textures
+//! ([`submission`]), and again when the shared look at the card changed
+//! within a long one; the bytes dropped count as free until their textures
 //! can have gone. Nothing a user holds is dropped. The title's pool count never holds a kept texture: the release
 //! counts as before.
 //!
@@ -2052,8 +2053,9 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
-    /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: Option<u64>,
+    /// The frame and the shared look at the card's memory
+    /// (`crate::cardmem::sample_id`) [`Store::trim`] last went by.
+    looked: Option<(u64, u64)>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
 }
@@ -2133,24 +2135,34 @@ impl Store {
     /// Drops kept textures, least recently kept first, until the host
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
-    /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
-    /// at every keep because a frame can release tens of textures.
+    /// not have gone yet count as free). With no budget reported, or a
+    /// budget of zero, nothing is kept unless `LARP_KEPT_MIPS_MB` asks. The
+    /// limit holds until the frame or the shared look at the card changes
+    /// (that look is taken again after `crate::cardmem`'s 50 ms within a
+    /// long frame: vodka v0.9.0-rc.3 7b6aca298). It is enforced at every
+    /// keep because a frame can release tens of textures.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
-        let frame = crate::frame::current();
-        if self.looked == Some(frame) {
+        self.trim_at(crate::frame::current(), crate::cardmem::sample_id(), crate::cardmem::sampled_figures);
+    }
+
+    /// [`Store::trim`] at `frame`, `sample` the number of the shared look
+    /// now; `read` gives the figures with the number of the look that gave
+    /// them, which may be newer than `sample`.
+    fn trim_at(&mut self, frame: u64, sample: u64, read: impl FnOnce() -> (u64, Option<crate::cardmem::Figures>)) {
+        if self.looked == Some((frame, sample)) {
             self.trim_to_limit(frame);
             return;
         }
-        self.looked = Some(frame);
+        let (sample, figures) = read();
+        self.looked = Some((frame, sample));
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let Some(f) = crate::cardmem::pressure_figures(figures) else {
             premise(KEPT_NO_BUDGET, || {
-                "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
+                "the system reports no budget (or zero) for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
             self.limit = kept_limit(None, kept_cap());
@@ -2242,6 +2254,92 @@ mod kept_cap_tests {
         // LARP_KEPT_MIPS_MB still takes precedence (#2470 item 7).
         assert_eq!(kept_limit(None, Some(256 << 20)), 256 << 20);
         assert_eq!(kept_limit(None, Some(0)), 0);
+    }
+
+    /// A kept texture of `bytes` at `tick`, seeded with no device.
+    fn keep(store: &mut super::Store, tick: u64, bytes: u64) {
+        let name = super::Name { path: 1, index: tick as u32, first: 0 };
+        let hosted = crate::texevents::Hosted::never_made();
+        store.by_name.insert(name, super::Stored { hosted, key: [0; 14], users: 0, since: tick, bytes, hashes: None });
+        store.kept.insert(tick, name);
+        store.kept_bytes += bytes;
+    }
+
+    fn card(budget: u64) -> crate::cardmem::Figures {
+        crate::cardmem::Figures { budget, system: budget, used: 0 }
+    }
+
+    /// vodka v0.9.0-rc.3 7b6aca298: a budget of zero is no budget. Without
+    /// `LARP_KEPT_MIPS_MB` nothing is kept then, and later keeps in the same
+    /// frame and look go by that zero limit without asking again.
+    #[test]
+    fn a_zero_card_budget_is_none_and_drops_what_is_kept() {
+        assert_eq!(super::kept_cap(), None, "run without LARP_KEPT_MIPS_MB");
+        assert!(crate::cardmem::pressure_figures(Some(card(0))).is_none());
+        assert!(crate::cardmem::pressure_figures(None).is_none());
+        assert!(crate::cardmem::pressure_figures(Some(card(1))).is_some());
+        let mut store = super::Store::default();
+        let mb = 1 << 20;
+        keep(&mut store, 1, mb);
+        store.limit = 2 * mb;
+        let zero = crate::cardmem::Figures { budget: 0, system: 0, used: 4 << 30 };
+        store.trim_at(10, 1, || (1, Some(zero)));
+        assert_eq!(store.limit, 0);
+        assert!(store.kept.is_empty() && store.by_name.is_empty());
+        keep(&mut store, 2, mb);
+        store.trim_at(10, 1, || panic!("the same frame and look keep their limit"));
+        assert!(store.kept.is_empty() && store.by_name.is_empty());
+        assert_eq!(store.kept_bytes, 0);
+        assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), 2 * mb);
+    }
+
+    /// vodka v0.9.0-rc.3 7b6aca298: the shared look at the card is taken
+    /// again after 50 ms within one frame; the kept side's limit follows it
+    /// instead of holding the frame's first. A 16 GiB budget: target
+    /// 16 - 1 = 15 GiB, a 24th is 640 MiB, at most 512. 3 GiB: target
+    /// 3 GiB - 256 MiB = 2816 MiB, a 24th is about 117 MiB, at least 128.
+    #[test]
+    fn a_new_look_at_the_card_sets_the_kept_limit_again_within_a_long_frame() {
+        assert_eq!(super::kept_cap(), None, "run without LARP_KEPT_MIPS_MB");
+        let mut store = super::Store::default();
+        // Reading the figures can itself take a newer look.
+        store.trim_at(10, 1, || (2, Some(card(16 << 30))));
+        assert_eq!(store.looked, Some((10, 2)));
+        assert_eq!(store.limit, 512 << 20);
+        store.trim_at(10, 2, || panic!("the same look keeps the limit"));
+        store.trim_at(10, 3, || (3, Some(card(3 << 30))));
+        assert_eq!(store.looked, Some((10, 3)));
+        assert_eq!(store.limit, 128 << 20);
+        // A budget of zero and back, still in the same frame.
+        store.trim_at(10, 4, || (4, Some(card(0))));
+        assert_eq!(store.limit, 0);
+        store.trim_at(10, 5, || (5, Some(card(16 << 30))));
+        assert_eq!(store.limit, 512 << 20);
+        // A new frame looks again with the look unchanged.
+        store.trim_at(11, 5, || (6, Some(card(3 << 30))));
+        assert_eq!(store.looked, Some((11, 6)));
+        assert_eq!(store.limit, 128 << 20);
+    }
+
+    /// A look that finds no budget, or zero, within the frame drops the
+    /// kept textures at once instead of at the next frame.
+    #[test]
+    fn a_new_look_with_no_budget_drops_the_kept_textures_in_the_same_frame() {
+        assert_eq!(super::kept_cap(), None, "run without LARP_KEPT_MIPS_MB");
+        for lost in [None, Some(card(0))] {
+            let mut store = super::Store::default();
+            let mb = 1 << 20;
+            keep(&mut store, 1, mb);
+            store.looked = Some((10, 1));
+            store.limit = 2 * mb;
+            store.trim_at(10, 1, || panic!("the look is unchanged"));
+            assert_eq!(store.kept_bytes, mb);
+            store.trim_at(10, 2, || (2, lost));
+            assert_eq!(store.limit, 0);
+            assert!(store.kept.is_empty() && store.by_name.is_empty());
+            assert_eq!(store.kept_bytes, 0);
+            assert_eq!(store.going.back().map(|g| g.2), Some(mb));
+        }
     }
 
     #[test]

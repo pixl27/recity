@@ -152,6 +152,34 @@ struct Look {
 
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
 
+/// Looks at the system taken since the start ([`refresh_look`]), apart
+/// from [`LOOKS`], which the log line resets.
+static SAMPLE: AtomicU64 = AtomicU64::new(0);
+
+/// The number of the last look at the system: tells a newer one apart with
+/// no lock (`crate::mips` `Store::trim`, at every kept texture). vodka
+/// v0.9.0-rc.3 7b6aca298.
+pub(crate) fn sample_id() -> u64 {
+    SAMPLE.load(Relaxed)
+}
+
+/// [`figures`] with the number of the look that gave them, read together
+/// under the look's lock (a look this call takes included).
+pub(crate) fn sampled_figures() -> (u64, Option<Figures>) {
+    let Some(host) = crate::host::host_if_initialized() else {
+        return (sample_id(), None);
+    };
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(host, &mut l);
+    (sample_id(), l.figures)
+}
+
+/// Figures that give a budget to go by: none where the system reports a
+/// budget of zero (vodka v0.9.0-rc.3 7b6aca298, for the kept textures).
+pub(crate) fn pressure_figures(card: Option<Figures>) -> Option<Figures> {
+    card.filter(|f| f.budget != 0)
+}
+
 /// The figures of this frame and the streamed textures' heaps' bytes at the
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
@@ -183,6 +211,7 @@ fn refresh_look(host: &crate::host::Host, l: &mut Look) {
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
+    SAMPLE.fetch_add(1, Relaxed);
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
