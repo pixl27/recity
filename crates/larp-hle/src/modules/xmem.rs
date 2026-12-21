@@ -1147,6 +1147,34 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
+/// Whether a clear of `n` pages at `base` meets no view of `physical`, told
+/// for sure: views do not overlap, so only the last one starting below the
+/// clear's end can reach into it, and it does not if it ends at or before
+/// `base`. A base or view not whole pages, a view of no size or a range
+/// past the address space is left to the usual path (false).
+fn clears_nothing(physical: &Physical, base: usize, n: usize) -> bool {
+    clears_no_view(&physical.views, base, n)
+}
+
+/// [`clears_nothing`] over `views` (start, then size and what is shown).
+fn clears_no_view<T>(views: &BTreeMap<usize, (usize, T)>, base: usize, n: usize) -> bool {
+    if n == 0 {
+        return true;
+    }
+    let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+        return false;
+    };
+    if base == 0 || !base.is_multiple_of(PAGE) {
+        return false;
+    }
+    views.range(..end).next_back().is_none_or(|(&at, &(size, _))| {
+        size != 0
+            && at.is_multiple_of(PAGE)
+            && size.is_multiple_of(PAGE)
+            && at.checked_add(size).is_some_and(|view_end| view_end <= base)
+    })
+}
+
 pub extern "system" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
@@ -1156,6 +1184,11 @@ pub extern "system" fn XMemMapPhysicalPages(
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
+    // A clear of pages no view meets has nothing to take away: no wait
+    // for readers in place, no unmapping (vodka v0.9.0-rc.3 d494eb0d5).
+    if pages.is_null() && clears_nothing(&physical, base, n) {
+        return address;
+    }
     // Pages already shown where the title maps them are left as they are.
     // Each change of mapping takes whole views away and maps them again,
     // and under Wine each of those holds the lock over the process's memory
@@ -1941,6 +1974,33 @@ mod tests {
         assert_eq!(phys.wanted(9 * PAGE), Some(0));
         phys.insert_reservation(3 * PAGE, PAGE);
         assert_eq!(phys.wanted(4 * PAGE), None);
+    }
+
+    /// Views at pages 3-5 and 9: a clear of pages `base..base + count`
+    /// meets nothing exactly when none of its pages is one of them; a view
+    /// ending right at the clear's start or starting at its end is not met.
+    /// A base not on a page, base 0, a range past the address space, or a
+    /// view below the end that is not whole pages is never said empty.
+    #[test]
+    fn a_clear_meets_nothing_only_when_no_view_has_one_of_its_pages() {
+        let mut views: BTreeMap<usize, (usize, ())> = BTreeMap::new();
+        views.insert(3 * PAGE, (3 * PAGE, ()));
+        views.insert(9 * PAGE, (PAGE, ()));
+        for base in 1..=12 {
+            for count in 0..=10 {
+                let met = (base..base + count).any(|p| (3..6).contains(&p) || p == 9);
+                assert_eq!(clears_no_view(&views, base * PAGE, count), !met, "pages {base}+{count}");
+            }
+        }
+        assert!(clears_no_view(&views, 7, 0));
+        assert!(!clears_no_view(&views, PAGE + 1, 1));
+        assert!(!clears_no_view(&views, 0, 1));
+        assert!(!clears_no_view(&views, PAGE, usize::MAX / PAGE + 1));
+        assert!(!clears_no_view(&views, usize::MAX - (PAGE - 1), 1));
+        for size in [0, PAGE - 1, 3 * PAGE / 2] {
+            views.insert(12 * PAGE, (size, ()));
+            assert!(!clears_no_view(&views, 14 * PAGE, 1), "view of {size} bytes");
+        }
     }
 
     #[test]
