@@ -53,6 +53,10 @@ impl Record<'_> {
                 } else {
                     out.len().saturating_mul(2).min(self.unpacked_size)
                 };
+                // Exactly the room asked: a resize alone may double the
+                // capacity, past the declared size at the last step
+                // (vodka v0.9.0-rc.3 a99e7d958).
+                out.reserve_exact(next_len - out.len());
                 out.resize(next_len, 0);
             }
             let status = state
@@ -120,4 +124,30 @@ fn name_before(file: &[u8], nul: usize) -> Option<&str> {
     (run.saturating_sub(1)..nul)
         .find(|&l| usize::from(file[l]) == nul - l)
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Record;
+
+    /// A record whose output grows in steps (the packed bytes are far
+    /// fewer than the unpacked ones) unpacks to its bytes in a buffer of
+    /// exactly the declared size: no step past it.
+    #[test]
+    fn an_unpacked_record_holds_exactly_its_declared_size() {
+        // 300 000 bytes repeating a 7-byte pattern: compressed to about a
+        // thousand, so the output starts at four times that (or 4096) and
+        // doubles several times before the declared size.
+        let bytes: Vec<u8> = (0..300_000u32).map(|i| b"recordx"[(i % 7) as usize]).collect();
+        let mut packed = vec![0u8; bytes.len() + 1024];
+        let mut deflate = zlib_rs::Deflate::new(6, false, 15);
+        let status = deflate.compress(&bytes, &mut packed, zlib_rs::DeflateFlush::Finish).unwrap();
+        assert_eq!(status, zlib_rs::Status::StreamEnd);
+        packed.truncate(deflate.total_out() as usize);
+        assert!(packed.len().max(1024) * 4 * 8 < bytes.len(), "compressed to {} bytes", packed.len());
+        let record = Record { offset: 0, name: None, kind: 0x32, packed: &packed, unpacked_size: bytes.len() };
+        let out = record.unpack().expect("a whole stream");
+        assert_eq!(out, bytes);
+        assert_eq!(out.capacity(), bytes.len());
+    }
 }

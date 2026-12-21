@@ -86,7 +86,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: f(11),
+        bias: level_bias(f(11), f(12), secondary_bias()),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -94,9 +94,62 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     .host()
 }
 
+/// `LARP_SECONDARY_MIP_BIAS`: the console's secondary LOD bias (word 12)
+/// is added to the LOD bias of the samplers the title makes, before the
+/// shared policy (`LARP_MIP_BIAS`). On unless `0` or `off`, which leaves
+/// the title's LOD bias alone as before (vodka v0.9.0-rc.3 f5377c8e3,
+/// #1099). Said once at the first sampler.
+fn secondary_bias() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_SECONDARY_MIP_BIAS", "secondary sampler mip bias")
+}
+
+/// The LOD bias of a console sampler: `primary`, plus `secondary` when
+/// `with_secondary` (held to its field's range, -2 to 31/16). A value that
+/// is not finite counts as 0; a primary alone passes as it is (-0 kept);
+/// the sum is held to D3D12's range.
+fn level_bias(primary: f32, secondary: f32, with_secondary: bool) -> f32 {
+    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let primary = finite(primary);
+    let secondary = if with_secondary { finite(secondary).clamp(-2.0, 31.0 / 16.0) } else { 0.0 };
+    let sum = if secondary == 0.0 { primary } else { primary + secondary };
+    sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::console;
+    use super::{D3D12_MIP_LOD_BIAS_MAX, D3D12_MIP_LOD_BIAS_MIN, console, level_bias};
+
+    /// Primary and secondary add; the secondary is held to -2..=1.9375
+    /// first and the sum to D3D12's -16..=15.99; a value not finite
+    /// counts as 0; -0 alone stays -0.
+    #[test]
+    fn the_secondary_bias_adds_to_the_primary_within_both_ranges() {
+        assert_eq!((D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX), (-16.0, 15.99));
+        for (primary, secondary, expected) in [
+            (0.0f32, -1.5f32, -1.5f32),
+            (-0.25, -2.0, -2.25),
+            (1.0, 3.0, 2.9375),
+            (-1.0, -5.0, -3.0),
+            (-0.0, -0.0, -0.0),
+            (f32::NAN, -4.0, -2.0),
+            (0.5, f32::INFINITY, 0.5),
+            (f32::NEG_INFINITY, f32::NAN, 0.0),
+            (15.0, 1.0, 15.99),
+            (-15.0, -2.0, -16.0),
+        ] {
+            assert_eq!(level_bias(primary, secondary, true).to_bits(), expected.to_bits(), "{primary} {secondary}");
+        }
+    }
+
+    /// With the switch off the secondary bias is not read: the primary
+    /// passes as before (a value not finite still counts as 0).
+    #[test]
+    fn with_the_switch_off_the_primary_passes_alone() {
+        for (primary, expected) in [(0.0f32, 0.0f32), (-0.0, -0.0), (-0.25, -0.25), (f32::NAN, 0.0)] {
+            assert_eq!(level_bias(primary, -1.5, false).to_bits(), expected.to_bits());
+        }
+    }
 
     #[test]
     fn console_passes_title_bias_to_the_shared_policy_unchanged() {

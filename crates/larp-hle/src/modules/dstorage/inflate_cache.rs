@@ -180,8 +180,8 @@ static SPARES_TAKEN: AtomicU64 = AtomicU64::new(0);
 
 /// A buffer of `size` zeroed bytes for an output: a spare of this worker's
 /// (`spares`) whose capacity the cache would accept under `limit`, else a
-/// new one.
-fn output_buffer(size: usize, limit: usize, spares: bool) -> Vec<u8> {
+/// new one ([`fresh_output`]); None if the memory for it was refused twice.
+fn output_buffer(size: usize, limit: usize, spares: bool) -> Option<Vec<u8>> {
     let spare = spares
         .then(|| SPARES.with_borrow_mut(|s| s.take(size, RELEASES.load(Relaxed))))
         .flatten()
@@ -190,10 +190,29 @@ fn output_buffer(size: usize, limit: usize, spares: bool) -> Vec<u8> {
         Some(mut data) => {
             SPARES_TAKEN.fetch_add(1, Relaxed);
             data.resize(size, 0);
-            data
+            Some(data)
         }
-        None => vec![0; size],
+        None => fresh_output(size, Vec::try_reserve_exact, release_decoded),
     }
+}
+
+/// A new buffer of `size` zeroed bytes, its memory asked by `reserve`: if
+/// refused, the decoded working set is given back (`release`) and it is
+/// asked once more; refused again, None, which fails the request as out of
+/// memory where the allocation used to end the run (vodka v0.9.0-rc.3
+/// d494eb0d5).
+fn fresh_output(
+    size: usize,
+    mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
+    release: impl FnOnce(),
+) -> Option<Vec<u8>> {
+    let mut data = Vec::new();
+    if reserve(&mut data, size).is_err() {
+        release();
+        reserve(&mut data, size).ok()?;
+    }
+    data.resize(size, 0);
+    Some(data)
 }
 
 /// `evicted`, let go: kept as this worker's spares (`spares`) where no copy
@@ -210,7 +229,7 @@ fn recycle(evicted: Vec<Arc<Vec<u8>>>, spares: bool) {
 /// is one), cut to the bytes produced. A failed decode's buffer goes back
 /// to the spares.
 fn decode(compressed: &[u8], size: usize, limit: usize, spares: bool) -> Result<Vec<u8>, HRESULT> {
-    let mut data = output_buffer(size, limit, spares);
+    let mut data = output_buffer(size, limit, spares).ok_or(super::E_OUTOFMEMORY)?;
     match super::inflate(compressed, &mut data) {
         Ok(n) => {
             data.truncate(n);
@@ -373,6 +392,30 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Arc<Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused output gives the working set back once and is asked once
+    /// more: given then, it is `size` zeroed bytes; refused again, None.
+    /// Given at once, nothing is given back.
+    #[test]
+    fn a_refused_output_gives_the_working_set_back_and_asks_once_more() {
+        for refused_again in [false, true] {
+            let (mut asked, released) = (0, std::cell::Cell::new(0));
+            let out = fresh_output(
+                4096,
+                |data, size| {
+                    assert_eq!(released.get(), asked, "the set goes back between the two asks");
+                    asked += 1;
+                    data.try_reserve_exact(if asked == 1 || refused_again { usize::MAX } else { size })
+                },
+                || released.set(released.get() + 1),
+            );
+            assert_eq!((asked, released.get()), (2, 1));
+            assert_eq!(out, (!refused_again).then(|| vec![0u8; 4096]));
+        }
+        let out = fresh_output(16, Vec::try_reserve_exact, || panic!("given at once"));
+        assert_eq!(out, Some(vec![0u8; 16]));
+    }
+
     fn key(i: u64) -> Key {
         Key {
             source: Source::File {

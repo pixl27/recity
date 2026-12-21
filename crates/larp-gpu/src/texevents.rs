@@ -1569,6 +1569,13 @@ fn filled_read(late: &Late, before: u32) {
     with_queue(|q| q.remakes.extend(slots));
 }
 
+/// At most `most` of `set`, in order from the first after `after` and on
+/// from the start: every entry comes in turn, whatever stays in the set.
+fn watch_batch(set: &BTreeSet<u64>, after: u64, most: usize) -> Vec<u64> {
+    use std::ops::Bound::{Excluded, Unbounded};
+    set.range((Excluded(after), Unbounded)).chain(set.range(..=after)).copied().take(most).collect()
+}
+
 /// Every [`WATCH_FRAMES`] frames (at a drain): the entries whose last read
 /// lacked levels are looked at again, and one with more levels there now
 /// is read again, as an event of the same view would ([`placed`]).
@@ -1579,7 +1586,15 @@ fn filled_watch() {
     if frame < last + WATCH_FRAMES || LAST.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
-    let addresses: Vec<u64> = lacking().iter().copied().take(WATCH_MOST).collect();
+    // Each pass goes on after the last address the pass before looked at,
+    // around the set: entries that keep lacking levels at the front no
+    // longer hide those after the first WATCH_MOST (vodka v0.9.0-rc.3
+    // f5377c8e3).
+    static AFTER: AtomicU64 = AtomicU64::new(u64::MAX);
+    let addresses = watch_batch(&lacking(), AFTER.load(Relaxed), WATCH_MOST);
+    if let Some(&last) = addresses.last() {
+        AFTER.store(last, Relaxed);
+    }
     let mut done = Vec::new();
     for address in addresses {
         let Some((shape, hosted)) = with_registry(|r| r.entries.get(&address).map(|e| (e.shape.clone(), e.hosted.clone())))
@@ -5382,7 +5397,27 @@ pub mod mips {
 #[cfg(test)]
 mod filled_tests {
     use super::shown_from_levels;
+    use super::watch_batch;
     use super::{NEVER_READ, NONE_THERE};
+
+    /// With ten entries that all stay, passes of four look at 0-3, 4-7,
+    /// 8, 9, 0, 1 then 2-5: every entry in turn, around the set; the first
+    /// pass (after `u64::MAX`) starts at the front, and an `after` no
+    /// longer in the set goes on from the next one.
+    #[test]
+    fn each_watch_pass_goes_on_after_the_last_around_the_set() {
+        let set: std::collections::BTreeSet<u64> = (0..10).map(|i| i * 16).collect();
+        let first = watch_batch(&set, u64::MAX, 4);
+        assert_eq!(first, [0, 16, 32, 48]);
+        let second = watch_batch(&set, 48, 4);
+        assert_eq!(second, [64, 80, 96, 112]);
+        let third = watch_batch(&set, 112, 4);
+        assert_eq!(third, [128, 144, 0, 16]);
+        assert_eq!(watch_batch(&set, 16, 4), [32, 48, 64, 80]);
+        assert_eq!(watch_batch(&set, 20, 2), [32, 48]);
+        assert_eq!(watch_batch(&set, 144, 20).len(), 10);
+        assert!(watch_batch(&std::collections::BTreeSet::new(), 5, 4).is_empty());
+    }
 
     /// Runs (start, length) joined in the list given: sorted, a run that
     /// starts inside or right at the end of the one before it joins it.

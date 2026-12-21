@@ -1792,6 +1792,14 @@ fn level_mask((start, end): (u32, u32)) -> u16 {
     from(start) & !from(end)
 }
 
+/// The levels `first..end` a change keeps from the texture shown before:
+/// those it does not bring (`new`), in order, with no list made (`complete`
+/// walks them once, or names them once in its premise). vodka v0.9.0-rc.3
+/// 19c68e65a.
+fn retained_levels(first: u32, end: u32, new: (u32, u32)) -> std::iter::Peekable<impl Iterator<Item = u32>> {
+    (first..end).filter(move |level| !(new.0..new.1).contains(level)).peekable()
+}
+
 /// The (level, slice) pieces of `levels` over `slices` not in `done`.
 fn missing_in_range(done: &[u16], levels: (u32, u32), slices: u32) -> usize {
     let mask = level_mask(levels);
@@ -1807,6 +1815,21 @@ mod piece_mask_tests {
     /// The set the masks replace, counted the old way.
     fn missing_by_set(set: &BTreeSet<(u32, u32)>, levels: (u32, u32), slices: u32) -> usize {
         (levels.0..levels.1).flat_map(|l| (0..slices).map(move |s| (l, s))).filter(|p| !set.contains(p)).count()
+    }
+
+    #[test]
+    fn retained_levels_are_those_a_change_does_not_bring() {
+        // A change that brings every level from its first keeps none.
+        assert_eq!(retained_levels(2, 2, (2, 2)).peek(), None);
+        assert_eq!(retained_levels(2, 7, (2, 7)).peek(), None);
+        // Levels 1..3 brought of 1..7: 3, 4, 5, 6 kept.
+        let mut partial = retained_levels(1, 7, (1, 3));
+        assert_eq!(partial.peek(), Some(&3));
+        assert_eq!(partial.collect::<Vec<_>>(), [3, 4, 5, 6]);
+        // Nothing brought: every level from the first is kept.
+        assert_eq!(retained_levels(2, 5, (2, 2)).collect::<Vec<_>>(), [2, 3, 4]);
+        // A brought range inside: the levels on both sides are kept.
+        assert_eq!(retained_levels(0, 6, (2, 4)).collect::<Vec<_>>(), [0, 1, 4, 5]);
     }
 
     #[test]
@@ -1922,20 +1945,18 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
-    let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
-    if !kept.is_empty() {
+    let mut kept = retained_levels(c.first, layout.desc.mips, c.new);
+    if kept.peek().is_some() {
         match &r.shown {
             Some((_, old_shape, old)) => {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
-                let mut bytes = 0;
-                for &level in &kept {
+                for level in kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -1949,7 +1970,10 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
                     premise(PLACE, || format!("handle {handle:#x}: {lacking} pieces of the levels it keeps are not in its texture"));
                 }
                 add(CARD_COPIES, subresources.len() as u64);
-                add(CARD_BYTES, bytes);
+                // Only the byte count asks the driver about each piece kept,
+                // and only diagnostics read it (vodka v0.9.0-rc.3 9ae1b8810).
+                #[cfg(feature = "diagnostics")]
+                add(CARD_BYTES, subresources.iter().map(|&(_, to)| footprint(hosted.desc(), to).map_or(0, |f| f.3)).sum());
                 if !subresources.is_empty() {
                     ops.push(Op::Copy { from: old.clone(), into: hosted.clone(), subresources });
                 }
@@ -1957,6 +1981,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
             None => {
                 whole = false;
                 premise(PLACE, || {
+                    let kept: Vec<u32> = kept.collect();
                     format!("handle {handle:#x} keeps levels {kept:?} it never held (its first change brought none): not uploaded")
                 });
             }
@@ -2184,6 +2209,21 @@ impl Store {
         }
     }
 
+    /// `bytes` dropped at `frame` with `started` submissions started go:
+    /// added to the last entry when it has the same two, as only their
+    /// total is read; else a new entry. A drop of many textures at once
+    /// stays one entry, not one each (vodka v0.9.0-rc.3 a99e7d958).
+    fn note_drop(&mut self, started: u64, frame: u64, bytes: u64) {
+        if let Some((last, at, total)) = self.going.back_mut()
+            && (*last, *at) == (started, frame)
+            && let Some(sum) = total.checked_add(bytes)
+        {
+            *total = sum;
+            return;
+        }
+        self.going.push_back((started, frame, bytes));
+    }
+
     fn trim_to_limit(&mut self, frame: u64) {
         while self.limit == 0 || self.kept_bytes > self.limit {
             if self.drop_oldest(frame).is_none() {
@@ -2198,7 +2238,7 @@ impl Store {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.note_drop(crate::host::started(), frame, s.bytes);
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -2291,6 +2331,29 @@ mod kept_cap_tests {
         assert!(store.kept.is_empty() && store.by_name.is_empty());
         assert_eq!(store.kept_bytes, 0);
         assert_eq!(store.going.iter().map(|g| g.2).sum::<u64>(), 2 * mb);
+    }
+
+    /// Drops at the same submissions started and frame share one entry,
+    /// in order: 1024 drops of 64 bytes are one of 65 536; a later pair
+    /// starts its own, and so does another frame. What a trim still counts
+    /// as going is what it counted with one entry per drop.
+    #[test]
+    fn drops_at_one_point_share_an_entry() {
+        let mut store = super::Store::default();
+        for _ in 0..1024 {
+            store.note_drop(7, 10, 64);
+        }
+        store.note_drop(8, 10, 32);
+        store.note_drop(8, 11, 16);
+        assert_eq!(store.going, [(7, 10, 65_536), (8, 10, 32), (8, 11, 16)]);
+        // finished, frame: with GOING_FRAMES 3, an entry still goes while
+        // its submissions have not finished or under 3 frames passed.
+        assert_eq!(super::GOING_FRAMES, 3);
+        for (finished, frame, still) in [(6, 14, 65_584), (7, 13, 48), (8, 13, 16), (8, 14, 0)] {
+            let mut s = super::Store { going: store.going.clone(), ..Default::default() };
+            s.going.retain(|&(started, at, _)| finished < started || frame < at + super::GOING_FRAMES);
+            assert_eq!(s.going.iter().map(|g| g.2).sum::<u64>(), still, "{finished} {frame}");
+        }
     }
 
     /// vodka v0.9.0-rc.3 7b6aca298: the shared look at the card is taken
@@ -3483,6 +3546,7 @@ const READS: usize = 5;
 const READ_BYTES: usize = 6;
 const DETILED_BYTES: usize = 7;
 const CARD_COPIES: usize = 8;
+#[cfg(feature = "diagnostics")]
 const CARD_BYTES: usize = 9;
 const VIEWS: usize = 10;
 const VIEWS_DEVICE: usize = 11;

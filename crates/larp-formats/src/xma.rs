@@ -1567,19 +1567,25 @@ impl Decoder {
             }
             // Quantisation step (16-bit samples: 90 * 16 >> 4).
             let mut quant_step = 90;
-            let mut step = b.signed(6);
+            let step = b.signed(6);
             quant_step += step;
             if step == -32 || step == 31 {
+                // Extensions of 5 bits each, while they read 31 and five
+                // bits are left (the last may end the stream exactly). Each
+                // one read counts once; none read adds nothing (vodka
+                // v0.9.0-rc.3 75aada96a, #1020: the loop missed a last
+                // extension ending the stream, counted a final 31 twice and
+                // the 6-bit step again when no extension was read).
                 let negative = step == -32;
                 let mut quant = 0;
-                while b.pos + 5 < b.end {
-                    step = b.read(5) as i32;
-                    if step != 31 {
+                while b.pos + 5 <= b.end {
+                    let extension = b.read(5) as i32;
+                    quant += extension;
+                    if extension != 31 {
                         break;
                     }
-                    quant += 31;
                 }
-                quant_step += if negative { -(quant + step) } else { quant + step };
+                quant_step += if negative { -quant } else { quant };
             }
             if self.channels_for_cur_subframe == 1 {
                 self.ch[self.channel_indexes[0]].quant_step = quant_step;
@@ -1720,6 +1726,50 @@ fn to_i16(v: f32) -> i16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quantisation step of a mono subframe whose header is followed
+    /// by `fields` (value, bits), most significant bit first; the stream
+    /// ends right after them.
+    fn quant_step_of(fields: &[(u32, u32)]) -> i32 {
+        // Fill none, reserved none, coefficients sent, no vector count.
+        let header = [(0, 1), (0, 1), (1, 1), (0, 1)];
+        let mut bits: Vec<bool> = Vec::new();
+        for &(value, n) in header.iter().chain(fields) {
+            bits.extend((0..n).rev().map(|i| value >> i & 1 != 0));
+        }
+        let mut data = vec![0u8; bits.len().div_ceil(8) + 8];
+        for (i, &bit) in bits.iter().enumerate() {
+            data[i / 8] |= u8::from(bit) << (7 - i % 8);
+        }
+        let mut dec = Decoder::new(1, 48_000);
+        dec.ch[0].num_subframes = 1;
+        dec.ch[0].subframe_len[0] = FRAME_SAMPLES;
+        let mut b = Bits { data: &data, pos: 0, end: bits.len() };
+        let _ = dec.subframe(&mut b);
+        dec.ch[0].quant_step
+    }
+
+    /// The step starts at 90 and takes the 6-bit signed field; at -32 or
+    /// 31, each 5-bit extension read adds (or takes) its value once, while
+    /// it reads 31 and five bits are left, the last one ending the stream
+    /// included.
+    #[test]
+    fn the_quantisation_step_counts_each_extension_once() {
+        assert_eq!(quant_step_of(&[(5, 6)]), 95);
+        assert_eq!(quant_step_of(&[(0b11_1011, 6)]), 85);
+        // An extreme step with no extension left adds nothing more.
+        assert_eq!(quant_step_of(&[(0b01_1111, 6)]), 121);
+        assert_eq!(quant_step_of(&[(0b10_0000, 6)]), 58);
+        // One extension ending the stream exactly.
+        assert_eq!(quant_step_of(&[(0b10_0000, 6), (1, 5)]), 57);
+        assert_eq!(quant_step_of(&[(0b01_1111, 6), (7, 5)]), 128);
+        // A last 31 with fewer than five bits after it counts once.
+        assert_eq!(quant_step_of(&[(0b01_1111, 6), (31, 5)]), 152);
+        assert_eq!(quant_step_of(&[(0b10_0000, 6), (31, 5), (0, 4)]), 27);
+        // Several extensions, then other bits.
+        assert_eq!(quant_step_of(&[(0b10_0000, 6), (31, 5), (5, 5), (0, 8)]), 22);
+        assert_eq!(quant_step_of(&[(0b01_1111, 6), (31, 5), (31, 5), (2, 5), (0, 8)]), 185);
+    }
 
     /// A decoder resumed from another's carry goes on as that one would:
     /// the same overlap and block lengths, so the same tail; other channel
