@@ -390,3 +390,22 @@ fn a_first_bind_with_the_lock_turned_off_takes_none() {
     assert_eq!(first.run_if(|| false, key, || 7), 7);
     assert!(!first.done(), "nothing is noted of it");
 }
+
+/// vodka v0.9.0-rc.3 59c056f58: an indirect dispatch's bound is decided
+/// once, by the first stage's program: a program of `indirect.rs`'s
+/// `BOUNDED` table its listed bound, one of `OVER` none (cut in parts), any
+/// other program unread; and none at all without a first group's number.
+#[test]
+fn a_pipelines_indirect_bound_is_its_first_programs_with_a_group_base() {
+    use crate::indirect::Bound;
+    let base = Some((3, 1));
+    // `BOUNDED`: Gather_Classified_8, its writer's bound.
+    assert_eq!(super::ByProgram::of(Some("0184869d6e47e5fa"), base).bound, Some(Bound::Writer));
+    // `OVER`: TemporalResolve2_Opaque_FrameStatistics, executed in parts.
+    assert_eq!(super::ByProgram::of(Some("71883e40620a567a"), base).bound, None);
+    // In neither table.
+    assert_eq!(super::ByProgram::of(Some("0000000000000000"), base).bound, Some(Bound::Unread));
+    // No first group's number, or no stage: nothing decided.
+    assert_eq!(super::ByProgram::of(Some("0184869d6e47e5fa"), None), super::ByProgram::default());
+    assert_eq!(super::ByProgram::of(None, base), super::ByProgram::default());
+}

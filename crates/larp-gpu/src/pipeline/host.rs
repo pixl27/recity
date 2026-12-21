@@ -664,6 +664,28 @@ pub(crate) struct HostPipeline {
     pub(crate) group_base: Option<(u32, u32)>,
     /// Whether a first `SetPipelineState` of it has returned ([`FirstBind`]).
     pub(crate) first_bind: FirstBind,
+    /// What its executions decide by its first stage's program, found once
+    /// here ([`ByProgram`]).
+    pub(crate) by_program: ByProgram,
+}
+
+/// What executions of a compute pipeline decide by the program of its first
+/// stage, decided once when the pipeline is made rather than looked up by
+/// the program's hash at every execution (vodka v0.9.0-rc.3 59c056f58).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ByProgram {
+    /// For a program that takes the number of its first group
+    /// ([`HostPipeline::group_base`]): what [`crate::indirect::bounded`]
+    /// says of it, which an indirect dispatch asks; none without one.
+    pub(crate) bound: Option<crate::indirect::Bound>,
+}
+
+impl ByProgram {
+    /// Of a compute pipeline whose first stage runs the program `hash`,
+    /// with `group_base`.
+    fn of(hash: Option<&str>, group_base: Option<(u32, u32)>) -> Self {
+        ByProgram { bound: group_base.and(hash).and_then(crate::indirect::bounded) }
+    }
 }
 
 /// Serializes the first `SetPipelineState` of each host pipeline across the
@@ -1171,6 +1193,7 @@ impl HostPipeline {
                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
                 Some((param, word.index))
             });
+            let by_program = ByProgram::of(bound.first().map(|stage| stage.shader.hash.as_str()), group_base);
             return Ok(HostPipeline {
                 compute: true,
                 mesh: false,
@@ -1189,6 +1212,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base,
                 first_bind: FirstBind::default(),
+                by_program,
             });
         }
         let Some(g) = g else {
@@ -1250,6 +1274,7 @@ impl HostPipeline {
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
                 first_bind: FirstBind::default(),
+                by_program: ByProgram::default(),
             });
         }
 
@@ -1380,6 +1405,7 @@ impl HostPipeline {
             card_name: std::sync::OnceLock::new(),
             group_base: None,
             first_bind: FirstBind::default(),
+            by_program: ByProgram::default(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
