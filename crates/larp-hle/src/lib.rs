@@ -44,6 +44,7 @@ pub mod runtime;
 pub mod mapmouse;
 pub mod population;
 pub mod settings;
+pub mod water_order;
 pub mod weather;
 pub mod spatial_fallback;
 pub mod vehicle;
