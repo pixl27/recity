@@ -6320,8 +6320,8 @@ pub(crate) fn inflight_raise(landed: u32, k: u32) -> u32 {
 /// 0xffff_ffff reads as [`INFLIGHT_NONE`]; a flagged piece that draws it
 /// copies nothing and its landing goes the old way, once every 2^32.
 fn inflight_tickets_landed(plans: &[&CardPlan]) {
-    let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(work) = work.as_mut() else {
+    let mut guard = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(work) = guard.as_mut() else {
         return;
     };
     let dwords = (work.differs.2 / 4) as usize;
@@ -6342,9 +6342,14 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
         }
     }
     // Every flight still to land was sent after these: what fetches the old
-    // way brought up to them concerns none of them.
+    // way brought up to them concerns none of them. Their copies may be the
+    // last references: let go once the lock is (vodka v0.9.0-rc.3
+    // 48490e350), so a copy's release never runs under `CARD_WORK`, which
+    // the submitting thread's compares take.
     if let Some(last) = plans.iter().map(|p| p.sent_as).max() {
-        inflight.brought.retain(|b| b.3 > last);
+        let done: Vec<_> = inflight.brought.extract_if(.., |b| b.3 <= last).collect();
+        drop(guard);
+        drop(done);
     }
 }
 

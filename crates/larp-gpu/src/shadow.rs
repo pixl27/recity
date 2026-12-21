@@ -588,17 +588,25 @@ fn card_dirty_from<T>(
     mut take_dirty: impl FnMut(&T) -> Vec<(usize, usize)>,
 ) -> Vec<(Arc<T>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
-    let mut carded = carded.lock().unwrap_or_else(|e| e.into_inner());
-    carded.retain(|weak| {
+    // A card with nothing dirty is let go only once the lock is (vodka
+    // v0.9.0-rc.3 48490e350): its upgrade may be the last reference left,
+    // and a copy's release then ran under `CARDED`.
+    let mut clean = Vec::new();
+    let mut list = carded.lock().unwrap_or_else(|e| e.into_inner());
+    list.retain(|weak| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
         let ranges = take_dirty(&shadow);
-        if !ranges.is_empty() {
+        if ranges.is_empty() {
+            clean.push(shadow);
+        } else {
             out.push((shadow, joined(ranges)));
         }
         true
     });
+    drop(list);
+    drop(clean);
     out
 }
 
@@ -8111,6 +8119,35 @@ mod carded_tests {
         drop(winner);
         assert!(card_dirty_from(&carded, take_mock_dirty).is_empty());
         assert!(carded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_clean_card_whose_last_reference_the_sweep_holds_goes_after_the_lock() {
+        // The card list of this test, and whether a card's drop found it
+        // locked.
+        static CARDED: Mutex<Vec<Weak<Probe>>> = Mutex::new(Vec::new());
+        static DROPPED_LOCKED: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+        struct Probe;
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                DROPPED_LOCKED.lock().unwrap().push(CARDED.try_lock().is_err());
+            }
+        }
+        let card = Arc::new(Probe);
+        note_carded_in(&CARDED, &card);
+        // Its owner lets go while the sweep looks at it: the sweep's
+        // upgrade is then the last reference.
+        let mut owner = Some(card);
+        let out = card_dirty_from(&CARDED, |_: &Probe| {
+            drop(owner.take());
+            Vec::new()
+        });
+        assert!(out.is_empty());
+        // Dropped once, with the list unlocked; the next sweep prunes it.
+        assert_eq!(*DROPPED_LOCKED.lock().unwrap(), [false]);
+        assert_eq!(CARDED.lock().unwrap().len(), 1);
+        assert!(card_dirty_from(&CARDED, |_: &Probe| Vec::new()).is_empty());
+        assert!(CARDED.lock().unwrap().is_empty());
     }
 
     #[test]
