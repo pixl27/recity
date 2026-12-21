@@ -285,6 +285,8 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "fed graphics heap: released idle upload arenas");
     }
+    // (The feed's lock let go above.)
+    crate::host::reap_buffers(released);
 }
 
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0

@@ -4793,6 +4793,8 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     if !released.is_empty() {
         tracing::debug!(arenas = released.len(), "buffer objects: released idle upload arenas");
     }
+    // (The sends' lock let go above.)
+    crate::host::reap_buffers(released);
 }
 
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
