@@ -2307,13 +2307,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         let rr_auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         // A feature NGX refused for this very ask is not asked again, and
         // the guides are not converted for nothing.
-        let rr_refused = crate::rr::packed_guides().is_some_and(|packed| {
-            *ctx.rr_refused.lock().unwrap_or_else(|e| e.into_inner()) == Some((wanted_render, upscale, rr_auto_exposure, packed))
-        });
-        if rr_refused && crate::rr::ready() {
+        let rr_ready = crate::rr::ready();
+        let rr_refused = rr_ready
+            && crate::rr::packed_guides().is_some_and(|packed| {
+                *ctx.rr_refused.lock().unwrap_or_else(|e| e.into_inner())
+                    == Some((wanted_render, upscale, rr_auto_exposure, packed))
+            });
+        if rr_refused {
             crate::rr::creation_failed();
         }
-        if crate::rr::ready() && !rr_refused {
+        if rr_ready && !rr_refused {
             if let Mask::Pass { moved: true } = mask {
                 mask_moved = Moved::readable(list, mask_title as usize, reactive.state);
             }

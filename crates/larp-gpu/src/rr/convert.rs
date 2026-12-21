@@ -1000,6 +1000,18 @@ mod tests {
         let textures: Vec<_> = (0..4).map(|_| create_texture(&host.device, size, FORMAT).unwrap()).collect();
         let inputs: [Input<'_>; 4] = std::array::from_fn(|i| Input { texture: &textures[i], view_format: 0 });
         let kinds = Kinds::of(&Map::parse(super::super::BUILT_IN).unwrap());
+        // The pass is made behind (`Behind`): wait for it here, as a game's
+        // dispatches go to SR meanwhile.
+        let start = std::time::Instant::now();
+        loop {
+            match made(&host.device, kinds) {
+                Ok(_) => break,
+                Err(why) if why.contains("still being made") && start.elapsed().as_secs() < 120 => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(why) => panic!("the conversion pass: {why}"),
+            }
+        }
         let list = host.new_list().unwrap();
         let first = record(&list, size, kinds, &inputs, None, None, None, &[None, None]).unwrap();
         let second = record(&list, size, kinds, &inputs, None, Some(&textures[0]), None, &[None, None]).unwrap();

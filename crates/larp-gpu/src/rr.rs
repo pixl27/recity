@@ -163,11 +163,12 @@ pub(crate) fn counts_line() -> String {
 /// The period of [`report_now`].
 const REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// True at most once every [`REPORT_EVERY`], while it is asked: the caller
-/// says [`counts_line`].
+/// True at most once every [`REPORT_EVERY`], while it is asked and NGX has
+/// it (the start's line says why not otherwise): the caller says
+/// [`counts_line`].
 pub(crate) fn report_now() -> bool {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    if !asked() {
+    if !asked() || !crate::dlss::rr_available() {
         return false;
     }
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
