@@ -484,12 +484,6 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
         let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
@@ -593,9 +587,16 @@ impl HostHeap {
             |i, desc| unsafe { host.device.CreateSampler(desc, h.cpu(i)) },
             |total| h.fill_null(kind, total),
         );
-        if let Err(e) = initialized {
-            tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
-        }
+        // A null fill short of memory fails the making, which is tried
+        // again later (`super::Heap::host`): the heap is registered only
+        // whole (vodka v0.9.0-rc.3 3bf6b1258).
+        initialized.inspect_err(|e| tracing::warn!(error = %e, "host descriptor heap: its slots not made null")).ok()?;
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(size) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());

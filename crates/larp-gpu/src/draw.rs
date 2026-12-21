@@ -4348,20 +4348,28 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
-        // set after them.
+        // set after them. A heap whose host heap could not be made (yet)
+        // drops the draw, with the heaps bound before left as they are: the
+        // set replaces both, and its making is tried again at a later bind
+        // (vodka v0.9.0-rc.3 3bf6b1258).
         if self.host_heaps != self.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
             for &h in &self.heaps {
-                if h != 0
-                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
-                {
-                    list.keep(&host_heap.heap);
-                    if n < heaps.len() {
-                        heaps[n] = Some(host_heap.heap.clone());
-                        n += 1;
-                    }
+                if h == 0 {
+                    continue;
                 }
+                let Some(host_heap) = crate::descriptor::heap(h as This).host() else {
+                    once!("draw: dropped, a descriptor heap with no host heap (its making is tried again)");
+                    return false;
+                };
+                if n < heaps.len() {
+                    heaps[n] = Some(host_heap.heap.clone());
+                    n += 1;
+                }
+            }
+            for heap in heaps[..n].iter().flatten() {
+                list.keep(heap);
             }
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps[..n]) };
