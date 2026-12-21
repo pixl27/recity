@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 114] = [
+const RUNTIME_ONLY: [&str; 124] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -258,6 +258,19 @@ const RUNTIME_ONLY: [&str; 114] = [
     // (`larp_hle` `dstorage`).
     "LARP_SECONDARY_MIP_BIAS",
     "LARP_DSTORAGE_STARVATION_GUARD",
+    // DLSS Ray Reconstruction (`crate::rr`, vodka v0.9.0-rc.3): read at run time from the
+    // title's targets and constants, nothing translated (named one by one: `LARP_RR_RT_BLEND`
+    // is the translator's).
+    "LARP_RR",
+    "LARP_RR_PRESET",
+    "LARP_RR_GBUFFER",
+    "LARP_RR_FRESH_FRAMES",
+    "LARP_RR_CAMERA",
+    "LARP_RR_TRANSLATION",
+    "LARP_RR_HIT",
+    "LARP_RR_PROBE",
+    "LARP_RR_PROBE_DIR",
+    "LARP_DLSS_MASK_COMBINE",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
