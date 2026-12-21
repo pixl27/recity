@@ -538,7 +538,7 @@ struct Lane {
     /// Submitted, by sequence number: reads not started (with when they
     /// were submitted, and their destination: [`Command::Read`]), status
     /// entries not written, reads running, and failures not yet reported.
-    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
+    reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>, std::time::Instant)>,
     statuses: VecDeque<(u64, Status)>,
     /// Reads running, each with its destination range if it names an
     /// address ([`Request::address_destination`]).
@@ -561,10 +561,114 @@ struct Job {
     into: Option<Destination>,
     staging: u64,
     queued: Stamp,
+    /// What its wait asks of its worker's priority ([`ReadBoost`]).
+    boost: ReadBoost,
 }
 
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
+
+/// What a read that waited asks of the priority of the worker that runs it
+/// (vodka v0.9.0-rc.3 19c68e65a, #1896: streamed textures stalled while
+/// driving, their reads waiting behind the title's threads with every
+/// worker below normal).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadBoost {
+    None,
+    /// Waited 4 ms or more, or 8 reads or more were waiting.
+    Normal,
+    /// Waited 25 ms or more, or 8 ms for a high or realtime queue (above
+    /// normal only with [`Boosts::urgent`], else as `Normal`).
+    Urgent,
+}
+
+impl ReadBoost {
+    /// A read of a queue of `class` (0 low to 3 realtime) that waited
+    /// `age`, with `waiting` reads waiting over every queue, itself
+    /// included. Queue depth alone never makes a read urgent.
+    fn for_read(waiting: usize, class: usize, age: std::time::Duration) -> Self {
+        use std::time::Duration;
+        if age >= Duration::from_millis(25) || class >= 2 && age >= Duration::from_millis(8) {
+            Self::Urgent
+        } else if waiting >= 8 || age >= Duration::from_millis(4) {
+            Self::Normal
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// Windows thread priorities the workers use (`THREAD_PRIORITY_*`).
+const PRIORITY_BELOW_NORMAL: i32 = -1;
+const PRIORITY_NORMAL: i32 = 0;
+const PRIORITY_ABOVE_NORMAL: i32 = 1;
+
+/// `LARP_DSTORAGE_STARVATION_GUARD` (vodka's name; on unless `0`, `off`,
+/// `false` or `no`): workers 0 and 1 run a read that waited
+/// ([`ReadBoost::Normal`]) at normal priority instead of below normal, and
+/// worker 0 an urgent one above normal where `urgent`: on a PC of 12
+/// threads or fewer with the worker count not set by
+/// `LARP_DSTORAGE_WORKERS`, where every worker below normal shares the
+/// title's cores. A worker goes back below normal when it finds no read.
+/// Off, every worker stays below normal as before. In vodka the switch
+/// gates the urgent part alone and the normal part follows
+/// `LARP_DSTORAGE_PRIORITY`, which this tree does not have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Boosts {
+    on: bool,
+    urgent: bool,
+}
+
+impl Boosts {
+    fn from(value: Option<&str>, threads: usize, explicit_workers: bool) -> Self {
+        let on = !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+        Self { on, urgent: on && threads <= 12 && !explicit_workers }
+    }
+
+    /// The priority worker `reader` runs a read of `boost` at.
+    fn priority(self, boost: ReadBoost, reader: usize) -> i32 {
+        match boost {
+            _ if !self.on || reader >= 2 => PRIORITY_BELOW_NORMAL,
+            ReadBoost::None => PRIORITY_BELOW_NORMAL,
+            ReadBoost::Urgent if reader == 0 && self.urgent => PRIORITY_ABOVE_NORMAL,
+            ReadBoost::Normal | ReadBoost::Urgent => PRIORITY_NORMAL,
+        }
+    }
+}
+
+/// [`Boosts`] as configured, read once.
+fn boosts() -> Boosts {
+    static BOOSTS: OnceLock<Boosts> = OnceLock::new();
+    *BOOSTS.get_or_init(|| {
+        let explicit = std::env::var_os("LARP_DSTORAGE_WORKERS").is_some() || std::env::var_os("DARNER_DSTORAGE_WORKERS").is_some();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let value = std::env::var("LARP_DSTORAGE_STARVATION_GUARD").ok();
+        let boosts = Boosts::from(value.as_deref(), threads, explicit);
+        tracing::info!(
+            on = boosts.on,
+            urgent_above_normal = boosts.urgent,
+            threads,
+            "dstorage: workers 0 and 1 run reads that waited at normal priority, worker 0 an urgent one above normal \
+             (LARP_DSTORAGE_STARVATION_GUARD)"
+        );
+        boosts
+    })
+}
+
+/// Sets the calling worker's priority; whether Windows took it.
+fn set_worker_priority(priority: i32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        // SAFETY: the pseudo-handle names the calling thread.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = priority;
+        false
+    }
+}
 
 #[cfg(windows)]
 fn total_ram_gib() -> Option<u64> {
@@ -645,14 +749,20 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.clamp(1, 64))
             .unwrap_or(default_workers);
-        let started = (0..workers)
-            .filter(|i| {
-                std::thread::Builder::new()
-                    .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
-                    .is_ok()
-            })
-            .count();
+        let boosts = boosts();
+        // Readers count the workers started, so workers 0 and 1 exist
+        // even if a spawn before them failed.
+        let mut started = 0;
+        for i in 0..workers {
+            let reader = started;
+            if std::thread::Builder::new()
+                .name(format!("dstorage {i}"))
+                .spawn(move || work(scheduler, reader, boosts))
+                .is_ok()
+            {
+                started += 1;
+            }
+        }
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(stats::report);
@@ -685,23 +795,35 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
-    }
+/// A worker, the `reader`th started: runs the next read of the most
+/// deserving queue, below normal priority (kept below the title's threads),
+/// or at what its wait asks with `boosts` ([`Boosts`]). The priority is
+/// changed with the scheduler's lock let go, and set back below normal
+/// before the worker waits for a read.
+fn work(scheduler: &'static Scheduler, reader: usize, boosts: Boosts) {
+    let mut current = PRIORITY_BELOW_NORMAL;
+    let _ = set_worker_priority(current);
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
+            if current != PRIORITY_BELOW_NORMAL {
+                drop(lanes);
+                // Tried once: a worker that waits costs nothing at any
+                // priority, and its next read sets it again.
+                let _ = set_worker_priority(PRIORITY_BELOW_NORMAL);
+                current = PRIORITY_BELOW_NORMAL;
+                lanes = scheduler.lock();
+                // A read submitted meanwhile is taken before waiting.
+                continue;
+            }
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
+        let priority = boosts.priority(job.boost, reader);
+        if priority != current && set_worker_priority(priority) {
+            current = priority;
+        }
         lanes = run_job(scheduler, job, execute, larp_gpu::mips::landed);
     }
 }
@@ -858,7 +980,7 @@ impl Lanes {
             .lanes
             .iter()
             .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
+                let (seq, req, ..) = l.reads.front()?;
                 Some((key(l, *seq), id, *seq, staging_bytes(req)))
             })
             .min_by_key(|&(k, _, _, _)| k)?;
@@ -888,7 +1010,7 @@ impl Lanes {
                 .lanes
                 .iter()
                 .filter_map(|(&id, l)| {
-                    let (seq, req, _, _) = l.reads.front()?;
+                    let (seq, req, ..) = l.reads.front()?;
                     fits(staging_bytes(req)).then_some((key(l, *seq), id))
                 })
                 .min_by_key(|&(k, _)| k)
@@ -903,9 +1025,11 @@ impl Lanes {
             }
             bypass_id
         };
+        // The reads waiting over every queue, this one included.
+        let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
         let lane = self.lanes.get_mut(&id)?;
         let class = lane.class;
-        let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let (seq, request, queued, into, submitted) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
@@ -921,6 +1045,7 @@ impl Lanes {
             into,
             staging,
             queued,
+            boost: ReadBoost::for_read(waiting, class, submitted.elapsed()),
         })
     }
 
@@ -964,11 +1089,13 @@ impl Lanes {
         }
         let before = lane.reads.len();
         let now = Stamp::now();
+        // When the reads were submitted, for their worker's priority.
+        let at = std::time::Instant::now();
         for command in lane.unsubmitted.drain(..) {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into, at)),
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -1072,7 +1199,7 @@ fn close_lane(id: u64) {
             }
         }
     }
-    for (_, r, _, into) in lane.reads.drain(..) {
+    for (_, r, _, into, _) in lane.reads.drain(..) {
         destinations.remove(r.address_destination());
         dropped_requests.push(r);
         if let Some(into) = into {
@@ -2182,6 +2309,64 @@ mod queue_tests {
         release(b);
     }
 
+    /// A read is urgent at 25 ms, or 8 ms for a high (2) or realtime (3)
+    /// queue; else it asks for normal at 4 ms or with 8 reads waiting;
+    /// a fresh read with fewer waiting asks nothing. Depth alone is never
+    /// urgent.
+    #[test]
+    fn a_read_asks_by_how_long_it_waited_and_how_many_wait() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        let cases = [
+            (1, 0, ms(0), ReadBoost::None),
+            (7, 3, ms(3), ReadBoost::None),
+            (8, 0, ms(0), ReadBoost::Normal),
+            (500, 3, ms(7), ReadBoost::Normal),
+            (1, 0, ms(4), ReadBoost::Normal),
+            (1, 1, ms(24), ReadBoost::Normal),
+            (1, 1, ms(25), ReadBoost::Urgent),
+            (1, 2, ms(8), ReadBoost::Urgent),
+            (1, 3, ms(8), ReadBoost::Urgent),
+            (1, 1, ms(8), ReadBoost::Normal),
+        ];
+        for (waiting, class, age, expected) in cases {
+            assert_eq!(ReadBoost::for_read(waiting, class, age), expected, "{waiting} {class} {age:?}");
+        }
+    }
+
+    /// On unless 0/off/false/no; above normal only for worker 0's urgent
+    /// read on 12 threads or fewer with no worker count set; workers past
+    /// 1, a read that asks nothing, or the switch off: below normal (-1).
+    #[test]
+    fn the_starvation_guard_raises_workers_0_and_1_only() {
+        assert_eq!(Boosts::from(None, 12, false), Boosts { on: true, urgent: true });
+        assert_eq!(Boosts::from(Some(" 1 "), 8, false), Boosts { on: true, urgent: true });
+        assert_eq!(Boosts::from(None, 16, false), Boosts { on: true, urgent: false });
+        assert_eq!(Boosts::from(None, 12, true), Boosts { on: true, urgent: false });
+        for off in ["0", "off", " OFF ", "false", "no"] {
+            assert_eq!(Boosts::from(Some(off), 12, false), Boosts { on: false, urgent: false });
+        }
+        let (on, wide, off) = (Boosts::from(None, 12, false), Boosts::from(None, 24, false), Boosts::from(Some("0"), 12, false));
+        assert_eq!((PRIORITY_BELOW_NORMAL, PRIORITY_NORMAL, PRIORITY_ABOVE_NORMAL), (-1, 0, 1));
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL};
+            assert_eq!((THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_PRIORITY_ABOVE_NORMAL), (-1, 0, 1));
+        }
+        for reader in 0..4 {
+            for boost in [ReadBoost::None, ReadBoost::Normal, ReadBoost::Urgent] {
+                let expected = match (reader, boost) {
+                    (2.., _) | (_, ReadBoost::None) => -1,
+                    (0, ReadBoost::Urgent) => 1,
+                    _ => 0,
+                };
+                assert_eq!(on.priority(boost, reader), expected, "{reader} {boost:?}");
+                assert_eq!(wide.priority(boost, reader), expected.min(0), "{reader} {boost:?}");
+                assert_eq!(off.priority(boost, reader), -1);
+            }
+        }
+    }
+
     #[test]
     fn dstorage_workers_are_capped_by_installed_memory() {
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
@@ -2263,7 +2448,7 @@ mod queue_tests {
         }
         assert_eq!(lanes.next_seq, 12);
         let mut reads: Vec<_> = lanes.lanes.values().flat_map(|lane| {
-            lane.reads.iter().map(|(seq, request, _, _)| (*seq, request.tag))
+            lane.reads.iter().map(|(seq, request, ..)| (*seq, request.tag))
         }).collect();
         reads.sort_unstable();
         assert_eq!(reads, (0..12).map(|n| (n, n)).collect::<Vec<_>>());
