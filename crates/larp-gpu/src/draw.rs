@@ -1459,7 +1459,12 @@ impl Seen {
     }
 
     fn textures_now(&mut self, list: &HostList) {
-        let writes = list.texture_writes();
+        self.sync_textures(list.texture_writes());
+    }
+
+    /// The texture views' bits under `writes`, a list's
+    /// `HostList::texture_writes`: emptied if it moved.
+    fn sync_textures(&mut self, writes: u64) {
         if writes != self.textures {
             self.textures = writes;
             self.texture.clear();
@@ -8673,6 +8678,45 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 /// gets its refresh step, which stands until the list's refreshes are
 /// emptied. Shaders' writes through a copy whose writes do not stay are
 /// declared at every use.
+/// `LARP_DEPTH_READ_STICKY`: on unless `0` or `off` ([`steady_texture_read`]).
+fn depth_read_sticky() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::perf_flags::env_bool(&ON, "LARP_DEPTH_READ_STICKY", "depth textures' shader reads stand until a write")
+}
+
+/// Whether a shader's read of a texture, its host side `side` (`placed`: a
+/// view the title placed; `flags`: its host copy's; `rest`: the state a
+/// texture of the layer's own rests in), stands in the list until a texture
+/// of the list is written ([`Steady::Texture`]).
+///
+/// Never a view the title placed or an alias's copy. Without `sticky`
+/// (today's rule) never a depth texture either: a draw between may write
+/// it. With it (vodka v0.9.0-rc.3 4a50ea759, 8b30b1410) a depth texture
+/// stands too: a draw that writes it notes the write (`targets_used`, a
+/// clear, a copy: `HostList::uses`), which counts in
+/// `HostList::texture_writes` and takes the read's note down; a depth
+/// target only read shares the shader reads' class and changes nothing.
+/// What `HostList::uses` does not count is left out then: a texture of
+/// the layer's own whose resting state does not hold both shader reads
+/// (`own_back` takes it there at the end of a segment, uncounted), a cast,
+/// and a depth texture's twin.
+fn steady_texture_read(
+    side: &crate::descriptor::host::TextureSide,
+    placed: bool,
+    flags: u32,
+    rest: Option<u32>,
+    sticky: bool,
+) -> bool {
+    const DEPTH_STENCIL: u32 = 0x2;
+    const SHADER_READ: u32 = 0x40 | 0x80;
+    let counted = if sticky {
+        rest.is_none_or(|state| state & SHADER_READ == SHADER_READ) && !side.cast && side.twin.is_none()
+    } else {
+        flags & DEPTH_STENCIL == 0
+    };
+    !placed && side.alias.is_none() && counted
+}
+
 fn readable(
     list: &HostList,
     kind: ResourceType,
@@ -8854,11 +8898,8 @@ fn readable(
                     list.uses(this, copy, SHADER_READ);
                 }
                 // Read again in the list, the note stands until a texture
-                // of the list is written: but a view placed by the title,
-                // an alias's copy, and a depth texture (a draw between may
-                // write it) are asked at every use.
-                const DEPTH_STENCIL: u32 = 0x2;
-                if placed.is_none() && alias.is_none() && copy.flags() & DEPTH_STENCIL == 0 {
+                // of the list is written ([`steady_texture_read`]).
+                if steady_texture_read(side, placed.is_some(), copy.flags(), copy.rest(), depth_read_sticky()) {
                     steady = Some(Steady::Texture);
                 }
             }
@@ -9384,6 +9425,65 @@ mod tests {
         slots.give_back(4, 20);
         assert_eq!(slots.take(4), Some(20));
         assert_eq!(slots.take(4), None);
+    }
+
+    /// vodka v0.9.0-rc.3 4a50ea759 and 8b30b1410: which shader reads of a
+    /// texture stand until a write, with `LARP_DEPTH_READ_STICKY` and
+    /// without (today's rule).
+    #[test]
+    fn a_depth_texture_read_stands_only_with_the_sticky_rule() {
+        use crate::descriptor::host::TextureSide;
+        const DEPTH: u32 = 0x2;
+        let plain = TextureSide::default();
+        // Today's rule: a depth texture never stands, another texture does
+        // whatever its resting state.
+        assert!(!steady_texture_read(&plain, false, DEPTH, None, false));
+        assert!(steady_texture_read(&plain, false, 0, None, false));
+        assert!(steady_texture_read(&plain, false, 0, Some(0), false));
+        // Sticky: a depth texture stands as any other does.
+        assert!(steady_texture_read(&plain, false, DEPTH, None, true));
+        assert!(steady_texture_read(&plain, false, 0, None, true));
+        for flags in [0, DEPTH] {
+            // A resting state that holds both shader reads (0x40 | 0x80)
+            // stands; one that holds less, or another use, does not.
+            assert!(steady_texture_read(&plain, false, flags, Some(0x40 | 0x80), true));
+            assert!(steady_texture_read(&plain, false, flags, Some(0x40 | 0x80 | 0x800), true));
+            for rest in [0, 0x40, 0x80, DEPTH_WRITE, DEPTH_READ] {
+                assert!(!steady_texture_read(&plain, false, flags, Some(rest), true), "rest {rest:#x}");
+            }
+            // Never: a view the title placed, a cast, an alias's copy.
+            for sticky in [false, true] {
+                assert!(!steady_texture_read(&plain, true, flags, None, sticky));
+                let alias = TextureSide { alias: Some(1), ..TextureSide::default() };
+                assert!(!steady_texture_read(&alias, false, flags, None, sticky));
+            }
+            let cast = TextureSide { cast: true, ..TextureSide::default() };
+            assert!(!steady_texture_read(&cast, false, flags, None, true));
+        }
+    }
+
+    /// vodka v0.9.0-rc.3 4a50ea759: a depth texture's read stands while it
+    /// is only read, as a depth target too (one use class with shader
+    /// reads), and falls at its write, which `HostList::uses` counts in the
+    /// list's texture writes.
+    #[test]
+    fn a_standing_depth_read_falls_at_the_next_texture_write() {
+        use crate::host::use_class;
+        let shader_read = use_class(0x40 | 0x80);
+        assert_eq!(use_class(DEPTH_READ), shader_read, "a read-only depth target changes no class");
+        assert_ne!(use_class(DEPTH_WRITE), shader_read, "a depth write is another class");
+        let mut seen = Seen::default();
+        let read = |seen: &mut Seen, writes| seen.ready_with(3, ResourceType::Srv, true, |s| s.sync_textures(writes));
+        assert_eq!(read(&mut seen, 0), None, "not made ready yet");
+        seen.texture.set(3);
+        assert_eq!(read(&mut seen, 0), Some(Lasts::Textures));
+        assert_eq!(read(&mut seen, 0), Some(Lasts::Textures));
+        // A write of a texture of the list: asked again, then ready anew.
+        assert_eq!(read(&mut seen, 1), None);
+        seen.texture.set(3);
+        assert_eq!(read(&mut seen, 1), Some(Lasts::Textures));
+        seen.clear();
+        assert_eq!(read(&mut seen, 1), None);
     }
 
     /// A list's entries owed again only by a count of their own kind:
