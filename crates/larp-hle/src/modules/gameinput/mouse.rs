@@ -2270,6 +2270,7 @@ struct MockOsState {
     register_result: bool,
     register_hook: Option<RegisterHook>,
     raw_mouse_delta: Option<(i32, i32)>,
+    raw_owner: Option<RawMouseOwner>,
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
     foreground: usize,
@@ -2301,6 +2302,76 @@ fn os_register_raw_mouse(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
         hwndTarget: hwnd,
     };
     unsafe { RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 }
+}
+
+/// Who gets this process's raw mouse input. Windows keeps one target a
+/// process, and an overlay loaded into it (NVIDIA's, on Alt+Z or Instant
+/// Replay) registers its own in place of ours.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RawMouseOwner {
+    Ours,
+    /// Another window, still there.
+    Other(usize),
+    /// Nobody, or a window that is gone.
+    Nobody,
+}
+
+/// The owner now; [`RawMouseOwner::Ours`] too when Windows does not say.
+#[cfg(windows)]
+fn os_raw_mouse_owner(ours: usize) -> RawMouseOwner {
+    #[cfg(test)]
+    if let Some(owner) = with_mock_os(|mock| mock.raw_owner) {
+        return owner.unwrap_or(RawMouseOwner::Ours);
+    }
+    use windows_sys::Win32::UI::Input::{GetRegisteredRawInputDevices, RAWINPUTDEVICE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::IsWindow;
+    // SAFETY: plain structures, all zeros is one.
+    let mut list: [RAWINPUTDEVICE; 32] = unsafe { std::mem::zeroed() };
+    let mut count = list.len() as u32;
+    // SAFETY: `list` has room for `count` entries of the size given.
+    let got = unsafe { GetRegisteredRawInputDevices(list.as_mut_ptr(), &mut count, size_of::<RAWINPUTDEVICE>() as u32) };
+    if got == u32::MAX {
+        return RawMouseOwner::Ours;
+    }
+    match list[..(got as usize).min(32)].iter().find(|d| d.usUsagePage == 0x01 && d.usUsage == 0x02) {
+        Some(d) if d.hwndTarget as usize == ours => RawMouseOwner::Ours,
+        // SAFETY: a query; a stale handle answers 0. No target is the window with the focus.
+        Some(d) if !d.hwndTarget.is_null() && unsafe { IsWindow(d.hwndTarget) } != 0 => {
+            RawMouseOwner::Other(d.hwndTarget as usize)
+        }
+        _ => RawMouseOwner::Nobody,
+    }
+}
+
+/// How often the owner of the raw mouse input is looked up while the mouse
+/// is captured.
+#[cfg(windows)]
+const RAW_OWNER_CHECK_US: u64 = 1_000_000;
+
+/// Once a second while the mouse is captured in front: raw mouse input that
+/// an overlay took and let go without giving the focus back (its helper
+/// window is gone, or it unregistered) is registered again. A live window
+/// that holds it is left alone until the game is clicked or gets the focus
+/// ([`register_raw_mouse_for`]). After vodka v0.9.0 (ff08ad609, e9debac0d).
+#[cfg(windows)]
+fn check_raw_mouse_owner(now_us: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if now_us.saturating_sub(last) < RAW_OWNER_CHECK_US
+        || LAST.compare_exchange(last, now_us, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let target = capture_hwnd();
+    if is_captured()
+        && target != 0
+        && raw_input_hwnd() == target
+        && os_is_foreground(target)
+        && os_raw_mouse_owner(target) == RawMouseOwner::Nobody
+    {
+        let _ = register_raw_mouse_for(target);
+    }
 }
 
 #[cfg(windows)]
@@ -2440,10 +2511,11 @@ fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
     let outcome = {
         let mut guard = RAW_INPUT_HWND.lock().unwrap_or_else(|e| e.into_inner());
         let current = *guard;
-        if current == hwnd {
+        let taken = current == hwnd && force_retarget && os_raw_mouse_owner(hwnd) != RawMouseOwner::Ours;
+        if current == hwnd && !taken {
             return true;
         }
-        if !needs_raw_input_registration(current, hwnd, force_retarget) {
+        if !taken && !needs_raw_input_registration(current, hwnd, force_retarget) {
             return false;
         }
         if os_register_raw_mouse(raw_hwnd) {
@@ -2458,6 +2530,13 @@ fn register_raw_mouse_inner(hwnd: usize, force_retarget: bool) -> bool {
             tracing::info!(
                 hwnd = format_args!("{raw_hwnd:p}"),
                 "mouse: Raw Input registered for KB+M camera control"
+            );
+            true
+        }
+        Ok(prev) if prev == hwnd => {
+            tracing::info!(
+                hwnd = format_args!("{raw_hwnd:p}"),
+                "mouse: Raw Input taken back from another component of the process"
             );
             true
         }
@@ -3644,6 +3723,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let map_open = crate::mapmouse::is_map_active();
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
+    #[cfg(windows)]
+    check_raw_mouse_owner(super::now());
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
     let mb = polled_mouse_buttons(captured);
@@ -5215,6 +5296,7 @@ mod tests {
                 register_result: true,
                 register_hook: None,
                 raw_mouse_delta: None,
+                raw_owner: None,
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
                 foreground: 0,
@@ -5240,6 +5322,13 @@ mod tests {
             let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mock) = guard.as_mut() {
                 mock.register_hook = hook;
+            }
+        }
+
+        fn set_raw_owner(owner: Option<RawMouseOwner>) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.raw_owner = owner;
             }
         }
 
@@ -6066,6 +6155,52 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn raw_mouse_input_taken_by_an_overlay_is_taken_back() {
+        const WINDOW: usize = 0x7100;
+        const OVERLAY: usize = 0x7200;
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(true);
+        let registered = || MockOsGuard::take_ops().contains(&MockOsOp::RegisterRaw(WINDOW));
+        let hwnd = WINDOW as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        assert!(registered());
+        MockOsGuard::set_foreground(WINDOW);
+
+        // Ours: a click, the focus or the check asks Windows for nothing.
+        let mut now = 1u64 << 60;
+        let mut check = || {
+            now += RAW_OWNER_CHECK_US;
+            check_raw_mouse_owner(now);
+        };
+        assert!(set_capture(hwnd, true));
+        check();
+        assert!(!registered());
+
+        // A live window has it: left alone, until the game is clicked.
+        MockOsGuard::set_raw_owner(Some(RawMouseOwner::Other(OVERLAY)));
+        check();
+        assert!(!registered());
+        assert!(set_capture(hwnd, true));
+        assert!(registered());
+
+        // It went away with its window: taken back within a second, in front only.
+        MockOsGuard::set_raw_owner(Some(RawMouseOwner::Nobody));
+        MockOsGuard::set_foreground(OVERLAY);
+        check();
+        assert!(!registered());
+        MockOsGuard::set_foreground(WINDOW);
+        check();
+        assert!(registered());
+
+        // A first registration that nobody forced stays as it was.
+        assert!(register_raw_mouse_if_unset(WINDOW));
+        assert!(!registered());
+    }
+
     #[test]
     fn raw_input_hwnd_serializes_concurrent_registrations_and_teardowns() {
         use std::sync::Barrier;
