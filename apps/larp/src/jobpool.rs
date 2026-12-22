@@ -277,6 +277,20 @@ pub fn install(blake3_hex: &str, base: usize) {
     }
 }
 
+/// A batch that finds the pool empty waits for a context and takes the
+/// title's own way to it again, in place of the `int3` it dies at
+/// (`larp_loader::enable_frame_batch_take`, from vodka v0.9.0;
+/// `LARP_FRAME_BATCH_RECOVERY=0` turns it off). For what a larger pool
+/// leaves: a long hitch can still have every context in use.
+pub fn recovery(hash: &str, base: usize) {
+    let off = std::env::var("LARP_FRAME_BATCH_RECOVERY").is_ok_and(|v| v.trim() == "0");
+    if larp_loader::enable_frame_batch_take(hash, if off { 0 } else { base }).is_some() {
+        tracing::debug!("job pool: an empty pool is waited for (title+0x8F67E7)");
+    } else if !off {
+        tracing::warn!("job pool: an empty pool still ends the title: not the image this is known for");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

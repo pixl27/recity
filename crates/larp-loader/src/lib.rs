@@ -24,6 +24,7 @@
 mod console_insn;
 mod crash;
 mod detour;
+mod frame_batch_take;
 mod hooks;
 pub mod prepare;
 pub mod ps5_rumble;
@@ -46,6 +47,7 @@ pub use crash::{
 };
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, jmp_site, near_data, patch, replace};
+pub use frame_batch_take::enable_frame_batch_take;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};

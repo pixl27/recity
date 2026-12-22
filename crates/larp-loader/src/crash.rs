@@ -357,7 +357,7 @@ unsafe fn sse4a(code: *const u8, xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
-unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     if info.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -365,6 +365,12 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     let pointers = unsafe { &*info };
     if pointers.ExceptionRecord.is_null() || pointers.ContextRecord.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    // SAFETY: the records checked above, of the exception being dispatched on this thread.
+    let (fault, ctx) = unsafe { (&*pointers.ExceptionRecord, &mut *pointers.ContextRecord) };
+    if fault.ExceptionCode == EXCEPTION_BREAKPOINT && crate::frame_batch_take::recover(fault, ctx) {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
 
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
@@ -509,6 +515,25 @@ unsafe fn instruction_bytes(at: usize) -> String {
     let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, n) };
     let hex: Vec<_> = bytes.iter().map(|b| format!("{b:02x}")).collect();
     hex.join(" ")
+}
+
+/// `N` bytes at `address`, or nothing where they cannot be read: Windows
+/// checks the range as it copies, so a page that goes away in between is a
+/// failed read, not a second fault inside the exception handler.
+pub(crate) fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    if address == 0 || address.checked_add(N).is_none() {
+        return None;
+    }
+    let mut bytes = [0; N];
+    let mut copied = 0;
+    // SAFETY: the destination is a local array of `N` bytes; Windows checks the source.
+    let ok = unsafe {
+        ReadProcessMemory(GetCurrentProcess(), address as *const _, bytes.as_mut_ptr().cast(), N, &mut copied)
+    };
+    (ok != 0 && copied == N).then_some(bytes)
 }
 
 /// Reads a `u32` only when `[at, at + 4)` is committed readable memory.

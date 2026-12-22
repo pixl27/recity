@@ -8,6 +8,7 @@ mod agility;
 mod census;
 mod copyback;
 mod fgtools;
+mod gi_ultra;
 mod hair;
 mod header;
 mod heap_events;

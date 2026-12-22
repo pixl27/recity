@@ -287,6 +287,7 @@ pub fn run(
     // larger record pools, a full element pool that answers "none" instead of a trap, and the
     // vehicle pool's list walks bounded (a freeze to the title's 30 s watchdog without).
     crate::jobpool::install(&hash, image.base());
+    crate::jobpool::recovery(&hash, image.base());
     crate::poolfix::install(&hash, image.base());
     crate::recordfull::install(&hash, image.base());
     crate::poolfull::install(&hash, image.base());
@@ -314,7 +315,11 @@ pub fn run(
     {
         crate::hud_virtual::configure_live(image.base(), image.base() + mode.reset_request, output);
     }
+    level_patches(&hash, image.base());
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::gi_ultra::install(&hash, image.base()) };
     crate::hooks::view_pool_free(&hash, image.base());
+    crate::hooks::reflection_tiles(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
@@ -704,6 +709,21 @@ mod runtimes_hint_tests {
         std::fs::create_dir_all(dir.join("fsr")).unwrap();
         assert!(super::runtimes_hint(&dir).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Writes the build's level patches (`larp_game::KnownBuild::level_leftovers`):
+/// a quality level then costs the same after another level as from the start.
+fn level_patches(hash: &str, base: usize) {
+    let Some(build) = larp_game::identify(hash) else {
+        return;
+    };
+    for p in build.level_leftovers {
+        // SAFETY: checked `expect` bytes inside the mapped title image, before the title's threads start.
+        match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
+            Ok(()) => tracing::debug!(patch = p.name, "quality levels: title code patched"),
+            Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "quality levels: patch skipped: {e}"),
+        }
     }
 }
 
