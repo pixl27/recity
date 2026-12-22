@@ -685,11 +685,15 @@ pub(crate) struct ByProgram {
     /// (`crate::rr`; vodka v0.9.0-rc.3).
     pub(crate) rr_view: bool,
     pub(crate) rr_hit_distance: bool,
+    /// The water ray prepass, which reads the water's surface (`crate::rr::water`; vodka v0.9.0).
+    pub(crate) rr_water: bool,
 }
 
 /// The title's programs [`ByProgram`] marks for Ray Reconstruction.
 const RR_VIEW_PROGRAM: &str = "71883e40620a567a";
 const RR_HIT_DISTANCE_PROGRAM: &str = "63381c3250b287fa";
+/// Without and with screen-space hits.
+const RR_WATER_PROGRAMS: [&str; 2] = ["049459e0c78e0d50", "11276d0c8bbe180a"];
 
 impl ByProgram {
     /// Of a compute pipeline whose first stage runs the program `hash`,
@@ -700,6 +704,7 @@ impl ByProgram {
             hair_resolve: hash.is_some_and(crate::hairtables::resolves),
             rr_view: hash == Some(RR_VIEW_PROGRAM),
             rr_hit_distance: hash == Some(RR_HIT_DISTANCE_PROGRAM),
+            rr_water: hash.is_some_and(|hash| RR_WATER_PROGRAMS.contains(&hash)),
         }
     }
 }

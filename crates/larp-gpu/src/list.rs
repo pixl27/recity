@@ -1016,6 +1016,10 @@ extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
     unsafe { (*this.cast::<List>()).kind }
 }
+/// Whether the lists of `this` run on the graphics host queue.
+pub(crate) fn on_graphics(this: This) -> bool {
+    crate::queues::for_kind(list_type(this)) == crate::queues::GRAPHICS
+}
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
@@ -2529,6 +2533,9 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state(this, |list, s| {
             outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if kind == DISPATCH && outcome == crate::draw::Prepare::Ready {
+                s.keep_rr_water(list, this);
+            }
             // Match direct draws: zero-pixel quad-masked indirect draws are
             // neither recorded nor dropped, so they do not update occlusion queries.
             if kind != DISPATCH && outcome != crate::draw::Prepare::MaskedOut {

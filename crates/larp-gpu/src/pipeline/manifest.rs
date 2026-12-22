@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 124] = [
+const RUNTIME_ONLY: [&str; 127] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -189,6 +189,7 @@ const RUNTIME_ONLY: [&str; 124] = [
     "LARP_RECORD_POOL",
     "LARP_JOBPOOL_LOG",
     "LARP_JOBPOOL_SCALE",
+    "LARP_FRAME_BATCH_RECOVERY",
     "LARP_RECSET_GUARD",
     "LARP_VIEW_FINISH_GUARD",
     "LARP_CHILD_GUARD",
@@ -258,6 +259,8 @@ const RUNTIME_ONLY: [&str; 124] = [
     // (`larp_hle` `dstorage`).
     "LARP_SECONDARY_MIP_BIAS",
     "LARP_DSTORAGE_STARVATION_GUARD",
+    // A table of the title's own image written before it runs (`apps/larp` `gi_ultra`).
+    "LARP_FULL_REFLECTIONS",
     // DLSS Ray Reconstruction (`crate::rr`, vodka v0.9.0-rc.3): read at run time from the
     // title's targets and constants, nothing translated (named one by one: `LARP_RR_RT_BLEND`
     // is the translator's).
@@ -268,6 +271,7 @@ const RUNTIME_ONLY: [&str; 124] = [
     "LARP_RR_CAMERA",
     "LARP_RR_TRANSLATION",
     "LARP_RR_HIT",
+    "LARP_RR_WATER",
     "LARP_RR_PROBE",
     "LARP_RR_PROBE_DIR",
     "LARP_DLSS_MASK_COMBINE",

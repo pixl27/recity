@@ -4357,6 +4357,33 @@ impl State {
         }
     }
 
+    /// Right after an indirect dispatch the title recorded into `this` (it
+    /// makes no other of the one asked for here): the water its ray prepass
+    /// read goes to Ray Reconstruction's guides ([`crate::rr::water`]).
+    pub(crate) fn keep_rr_water(&mut self, list: &HostList, this: This) {
+        if crate::rr::wants_water()
+            && crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.by_program.rr_water)
+            && let Some(bound) = self.rr_water_bound()
+            && crate::rr::water::keep(list, bound, crate::list::on_graphics(this))
+        {
+            self.after_foreign(list);
+        }
+    }
+
+    /// The two textures the water ray prepass reads, each by its first mip
+    /// and plane. Views of memory are none of these.
+    fn rr_water_bound(&self) -> Option<crate::rr::water::Bound> {
+        let Some(&Root::Table(table)) = self.roots_ref(true).get(1) else {
+            return None;
+        };
+        let read = |offset: u64| match crate::descriptor::view(table + offset * 4)? {
+            View::Shader(r, None) => Some(r),
+            View::Shader(r, Some(d)) if d[1] == D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 && d[4] == 0 && d[6] == 0 => Some(r),
+            _ => None,
+        };
+        Some(crate::rr::water::Bound { surface: read(72)?, depth: read(24)? })
+    }
+
     /// The bound heap holding `handle`.
     fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
         self.heaps

@@ -36,6 +36,7 @@
 
 mod convert;
 pub(crate) mod gbuffer;
+pub(crate) mod water;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
 use std::sync::{Mutex, OnceLock};
@@ -81,10 +82,42 @@ static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 /// The reflections' hit distance texture and the camera, with the frame
 /// they were seen in.
-static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+static HIT: Mutex<Option<(Noted, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
 /// Why the last dispatch went to Super Resolution, for the periodic line.
 static LAST_REASON: Mutex<String> = Mutex::new(String::new());
+
+/// A texture of the title's to be read later in the frame: its address, and the host copy it had
+/// when noted, since the address of one released can be another's by then.
+#[derive(Clone)]
+pub(crate) struct Noted {
+    resource: usize,
+    copy: std::sync::Weak<crate::resource::HostTexture>,
+}
+
+impl Noted {
+    pub(crate) fn of(resource: usize) -> Option<Noted> {
+        let held = crate::resource::held_texture(resource)?;
+        let copy = std::sync::Arc::downgrade(&crate::resource::host_copy_made(held.get())?);
+        Some(Noted { resource, copy })
+    }
+
+    /// Its host copy, held for `list`, if it is still the same texture and `list` has not left it
+    /// in a layout no shader reads. What submitted lists say of the layout is no reason to do
+    /// without it: those recorded but not submitted yet are not seen here.
+    fn texture(&self, list: &HostList, name: &str, held: &mut Vec<crate::resource::Held>) -> Result<ID3D12Resource, String> {
+        let texture = prepared_texture(list, self.resource, name, held, [1, 1])?;
+        let copy = self.copy.upgrade().filter(|copy| copy.texture == texture).ok_or_else(|| format!("{name}: another texture now"))?;
+        let layout = list.layout_of_now(&copy, 0);
+        let readable = |layout| crate::barriers::holds(layout, crate::barriers::ACCESS_SHADER_RESOURCE);
+        // One of the layer's own rests: its use above queued what makes it readable.
+        if copy.rest().is_some() || layout == copy.layout_of(0) || layout.is_some_and(readable) {
+            Ok(texture)
+        } else {
+            Err(format!("{name}: in layout {layout:?}, not one to read"))
+        }
+    }
+}
 
 /// A switch's value read as on or off: `1`, `on`, `true`, `yes` (any
 /// case, spaces around) are on, `0`, `off`, `false`, `no` off, anything
@@ -519,7 +552,9 @@ pub(crate) fn note_view(words: &[u32]) {
 /// A dispatch of the title's program that reads the reflections' hit
 /// distance (`crate::draw`): the texture's address.
 pub(crate) fn note_hit_distance(resource: usize) {
-    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+    if let Some(noted) = Noted::of(resource) {
+        *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((noted, crate::queue::presented() + 1));
+    }
 }
 
 /// Whether `LARP_RR_<name>=0` turns a part of the guides off (read once).
@@ -535,6 +570,12 @@ fn camera_off() -> bool {
 fn translation_off() -> bool {
     static OFF: OnceLock<bool> = OnceLock::new();
     turned_off(&OFF, "LARP_RR_TRANSLATION")
+}
+
+/// Whether the guides are to have the title's water ([`water`]).
+pub(crate) fn wants_water() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    ready() && !turned_off(&OFF, "LARP_RR_WATER")
 }
 
 fn hit_off() -> bool {
@@ -598,9 +639,22 @@ pub(crate) fn release_guides() {
     if DONE.swap(true, Relaxed) {
         return;
     }
-    if convert::release_targets() {
+    if let_go() {
         tracing::info!("Ray Reconstruction: given up; its guide textures and views released");
     }
+}
+
+/// The title's frame reset took an upscaler that is not DLSS: no dispatch
+/// asks for the guides until DLSS is taken again, which makes them again.
+pub(crate) fn release_idle_guides() {
+    if let_go() {
+        tracing::info!("Ray Reconstruction: DLSS is not the upscaler; its guide textures and views released");
+    }
+}
+
+fn let_go() -> bool {
+    water::release();
+    convert::release_targets()
 }
 
 pub(crate) fn eval_succeeded() {
@@ -620,6 +674,7 @@ pub(crate) fn reset_guides(keep_frame: Option<u64>) {
     gbuffer::reset(keep_frame);
     let _ = HIT.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
     let _ = VIEW.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(_, frame)| Some(*frame) != keep_frame);
+    water::forget(|frame| Some(frame) != keep_frame);
 }
 
 /// An evaluation failed with NGX's `code`: this dispatch goes to SR, and
@@ -724,21 +779,55 @@ fn prepared_texture(
     Ok(tex.clone())
 }
 
+/// The `water` taken for this upscaling, for the conversion; `None` leaves every pixel as the
+/// G-buffer, bound in `frame`, has it.
+fn water_inputs(
+    water: Option<water::Taken>,
+    frame: u64,
+    render: [u32; 2],
+    flags: u32,
+    scene_depth: Option<&ID3D12Resource>,
+) -> Option<convert::Water> {
+    // The pass takes the larger depth for the nearer.
+    if !wants_water() || flags & crate::dlss::FFX_DEPTH_INVERTED == 0 {
+        return None;
+    }
+    // The title draws its G-buffer first: older water is of a frame before.
+    let water::Taken { surface, depth, turn, .. } = water.filter(|water| water.frame >= frame)?;
+    let scene_depth = scene_depth?;
+    // SAFETY: live D3D12 resource.
+    let desc = unsafe { scene_depth.GetDesc() };
+    let view = water::depth_view(&desc).filter(|_| desc.Width >= u64::from(render[0]) && desc.Height >= render[1])?;
+    Some(convert::Water { surface, depth, turn, scene_depth: (scene_depth.clone(), view) })
+}
+
+fn said_once(why: String) {
+    static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 16 && !said.contains(&why) {
+        tracing::info!("Ray Reconstruction: left out of the guides: {why} (said once)");
+        said.push(why);
+    }
+}
+
 /// The guides for an upscaling of `render` on `list`, the conversion pass
 /// recorded into it where the map asks one: none (and the reason counted)
 /// where Ray Reconstruction cannot take this dispatch. `flags` are the
 /// context's, `color` the colour input's host copy, `masks` the title's
-/// masks the conversion may combine.
+/// masks the conversion may combine, `depth` the scene's depth, for the
+/// water ([`water`]), none for an upscaling off the graphics queue.
 pub(crate) fn gather(
     list: &HostList,
     render: [u32; 2],
     flags: u32,
     color: Option<&ID3D12Resource>,
     masks: &RrMasks,
+    depth: Option<&ID3D12Resource>,
 ) -> Option<Guides> {
     if !ready() {
         return None;
     }
+    let taken_water = water::take(render);
     let map = match map() {
         None => return missed("LARP_RR_GBUFFER=none turns the guides off"),
         Some(Err(why)) => return missed(&format!("LARP_RR_GBUFFER is invalid: {why}")),
@@ -766,10 +855,10 @@ pub(crate) fn gather(
     let mut held = Vec::new();
     let mut hit_tex = None;
     if !hit_off() {
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
+        let noted = HIT.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some((noted, frame)) = noted
             && fresh.contains(&frame)
-            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
+            && let Ok(tex) = noted.texture(list, "specular hit distance", &mut held).map_err(said_once)
             // SAFETY: a live texture.
             && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
         {
@@ -821,7 +910,9 @@ pub(crate) fn gather(
             .and_then(|slot| slot_tex(slot, "specular motion vectors", &mut held).ok())
             // SAFETY: a live texture.
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), color, view, masks) {
+        let water = water_inputs(taken_water, bound.frame, render, flags, depth);
+        let kinds = convert::Kinds::of(map);
+        let made = match convert::record(list, render, kinds, &inputs, hit_tex.as_ref(), color, view, masks, water.as_ref()) {
             Ok(m) => m,
             Err(why) => return missed(&why),
         };

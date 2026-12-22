@@ -441,9 +441,14 @@ fn ray_reconstructions_two_programs_are_known_by_their_first_program() {
         assert!(view.rr_view && !view.rr_hit_distance);
         let hit = super::ByProgram::of(Some("63381c3250b287fa"), base);
         assert!(hit.rr_hit_distance && !hit.rr_view);
+        for hash in ["049459e0c78e0d50", "11276d0c8bbe180a"] {
+            let water = super::ByProgram::of(Some(hash), base);
+            assert!(water.rr_water && !water.rr_view && !water.rr_hit_distance, "{hash}");
+        }
+        assert!(!view.rr_water && !hit.rr_water);
     }
     for other in [Some("1c8165626a581de4"), Some("0000000000000000"), None] {
         let p = super::ByProgram::of(other, None);
-        assert!(!p.rr_view && !p.rr_hit_distance, "{other:?}");
+        assert!(!p.rr_view && !p.rr_hit_distance && !p.rr_water, "{other:?}");
     }
 }

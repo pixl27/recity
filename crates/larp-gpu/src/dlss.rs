@@ -341,6 +341,10 @@ pub fn resetting() {
     let active = wanted() && NOT_USED.get().is_none() && upscaler_of(asked) != OWN;
     crate::mip_bias::set_scale(active.then(|| f32::from_bits(asked as u32)));
     let was = TAKEN.swap(asked, Relaxed);
+    if upscaler_of(asked) != DLSS {
+        // Only a DLSS dispatch would let them go, and none comes now.
+        crate::rr::release_idle_guides();
+    }
     if was != asked {
         tracing::info!(
             upscaler = name(upscaler_of(asked)),
@@ -399,7 +403,7 @@ const QUERY_GPU_MEMORY: u64 = 0x0001_0008;
 const FFX_HDR: u32 = 1 << 0;
 const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const FFX_MV_JITTERED: u32 = 1 << 2;
-const FFX_DEPTH_INVERTED: u32 = 1 << 3;
+pub(crate) const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 // NGX constants (`nvsdk_ngx_defs.h`).
@@ -2360,7 +2364,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 Some((texture.clone(), format))
             });
             let combined = masks.is_some();
-            let guides = crate::rr::gather(list, render, ctx.flags, color_res, &masks.unwrap_or_default());
+            // The scene's depth, for the water: made readable above. A compute queue's
+            // list could meet the graphics queue's water on the card.
+            let depth_res = crate::list::on_graphics(title_list).then(|| crate::resource::host_resource(title_depth)).flatten();
+            let guides = crate::rr::gather(list, render, ctx.flags, color_res, &masks.unwrap_or_default(), depth_res);
             // Only the conversion reads the glass.
             drop(glass_moved);
             if let Some(guides) = guides {
