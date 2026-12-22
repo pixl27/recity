@@ -29,7 +29,10 @@ struct Fields {
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        // Anisotropic point with one tap reads one texel: a point sampler. As an anisotropic one
+        // the host would smooth it (vodka v0.9.0 951d0324e, from larp-more-better).
+        let one_tap = self.mag == 2 && self.min == 2 && self.anisotropy <= 1;
+        let aniso = !one_tap && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -86,7 +89,7 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         address: [words[6], words[7], words[8]],
         min_lod: f(9),
         max_lod: f(10),
-        bias: level_bias(f(11), f(12), secondary_bias()),
+        bias: level_bias(f(11), f(12), upscaler_bias()),
         anisotropy: words[13],
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
@@ -94,31 +97,85 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     .host()
 }
 
-/// `LARP_SECONDARY_MIP_BIAS`: the console's secondary LOD bias (word 12)
-/// is added to the LOD bias of the samplers the title makes, before the
-/// shared policy (`LARP_MIP_BIAS`). On unless `0` or `off`, which leaves
-/// the title's LOD bias alone as before (vodka v0.9.0-rc.3 f5377c8e3,
-/// #1099). Said once at the first sampler.
-fn secondary_bias() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    crate::perf_flags::env_bool(&ON, "LARP_SECONDARY_MIP_BIAS", "secondary sampler mip bias")
+/// What becomes of the bias the title sets for its upscaler: the second LOD
+/// bias word of its samplers (word 12), with `LARP_SECONDARY_MIP_BIAS`
+/// (vodka v0.9.0-rc.3 f5377c8e3, v0.9.0 951d0324e).
+///
+/// The title leaves the primary bias (word 11) at 0 and writes
+/// `log2(render / output) - 1` into word 12 of its material samplers, for
+/// every upscaler, its own included: the curve of `LARP_MIP_BIAS=auto`
+/// ([`takes_upscaler_bias`]). Its samplers for post-processing carry 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpscalerBias {
+    /// Word 12 as the title gives it (`1`, `on`, `sharp`, and unset).
+    Sharp,
+    /// One level softer and never above 0, `log2(render / output)`: fine
+    /// repeating textures shimmer less (`soft`).
+    Soft,
+    /// Word 12 left out (`0`, `off`).
+    Off,
 }
 
-/// The LOD bias of a console sampler: `primary`, plus `secondary` when
-/// `with_secondary` (held to its field's range, -2 to 31/16). A value that
-/// is not finite counts as 0; a primary alone passes as it is (-0 kept);
-/// the sum is held to D3D12's range.
-fn level_bias(primary: f32, secondary: f32, with_secondary: bool) -> f32 {
-    let finite = |v: f32| if v.is_finite() { v } else { 0.0 };
-    let primary = finite(primary);
-    let secondary = if with_secondary { finite(secondary).clamp(-2.0, 31.0 / 16.0) } else { 0.0 };
+impl UpscalerBias {
+    fn parse(value: Option<&str>) -> Self {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Some("soft") => Self::Soft,
+            Some("off" | "0" | "false" | "no") => Self::Off,
+            _ => Self::Sharp,
+        }
+    }
+
+    /// What this mode makes of word 12, within the console field's signed
+    /// 1.4 range. Only a negative value is the upscaler's: a positive one is
+    /// a sampler's own blur and is added whole unless off.
+    fn of(self, secondary: f32) -> f32 {
+        let given = if secondary.is_finite() { secondary } else { 0.0 };
+        let taken = match self {
+            Self::Off => return 0.0,
+            // Before the clamp, so that Ultra Performance (-2.585) gives log2(1/3) and not -1.
+            Self::Soft if given < 0.0 => (given + 1.0).min(0.0),
+            Self::Sharp | Self::Soft => given,
+        };
+        taken.clamp(-2.0, 31.0 / 16.0)
+    }
+
+    /// Whether this mode takes an upscaler bias from `words`.
+    fn takes(self, words: &[u32; 27]) -> bool {
+        let secondary = f32::from_bits(words[12]);
+        self != Self::Off && secondary.is_finite() && secondary < 0.0
+    }
+}
+
+/// The mode for this run, read and said once, at the first sampler.
+fn upscaler_bias() -> UpscalerBias {
+    static MODE: std::sync::OnceLock<UpscalerBias> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = UpscalerBias::parse(std::env::var("LARP_SECONDARY_MIP_BIAS").ok().as_deref());
+        tracing::info!(?mode, "samplers: the title's own bias for its upscaler (LARP_SECONDARY_MIP_BIAS)");
+        mode
+    })
+}
+
+/// Whether [`console`] gives the sampler of `words` the title's upscaler
+/// bias: `LARP_MIP_BIAS=auto` then adds no second one.
+pub(crate) fn takes_upscaler_bias(words: &[u32; 27]) -> bool {
+    upscaler_bias().takes(words)
+}
+
+/// The LOD bias of a console sampler: `primary`, plus what `mode` makes of
+/// `secondary` (held to its field's range, -2 to 31/16). A value that is
+/// not finite counts as 0; a primary alone passes as it is (-0 kept); the
+/// sum is held to D3D12's range.
+fn level_bias(primary: f32, secondary: f32, mode: UpscalerBias) -> f32 {
+    let primary = if primary.is_finite() { primary } else { 0.0 };
+    let secondary = mode.of(secondary);
     let sum = if secondary == 0.0 { primary } else { primary + secondary };
     sum.clamp(D3D12_MIP_LOD_BIAS_MIN, D3D12_MIP_LOD_BIAS_MAX)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{D3D12_MIP_LOD_BIAS_MAX, D3D12_MIP_LOD_BIAS_MIN, console, level_bias};
+    use super::{D3D12_FILTER_ANISOTROPIC, D3D12_MIP_LOD_BIAS_MAX, D3D12_MIP_LOD_BIAS_MIN, UpscalerBias, console, level_bias};
 
     /// Primary and secondary add; the secondary is held to -2..=1.9375
     /// first and the sum to D3D12's -16..=15.99; a value not finite
@@ -138,7 +195,7 @@ mod tests {
             (15.0, 1.0, 15.99),
             (-15.0, -2.0, -16.0),
         ] {
-            assert_eq!(level_bias(primary, secondary, true).to_bits(), expected.to_bits(), "{primary} {secondary}");
+            assert_eq!(level_bias(primary, secondary, UpscalerBias::Sharp).to_bits(), expected.to_bits(), "{primary} {secondary}");
         }
     }
 
@@ -147,7 +204,56 @@ mod tests {
     #[test]
     fn with_the_switch_off_the_primary_passes_alone() {
         for (primary, expected) in [(0.0f32, 0.0f32), (-0.0, -0.0), (-0.25, -0.25), (f32::NAN, 0.0)] {
-            assert_eq!(level_bias(primary, -1.5, false).to_bits(), expected.to_bits());
+            assert_eq!(level_bias(primary, -1.5, UpscalerBias::Off).to_bits(), expected.to_bits());
+        }
+    }
+
+    #[test]
+    fn soft_is_one_level_above_the_titles_and_never_sharpens_less_than_nothing() {
+        for (given, soft) in [(-1.585f32, -0.585f32), (-1.0, 0.0), (-0.5, 0.0), (-2.585, -1.585), (0.0, 0.0), (0.75, 0.75)] {
+            assert!((UpscalerBias::Soft.of(given) - soft).abs() < 1e-6, "{given}");
+        }
+    }
+
+    #[test]
+    fn the_switch_names_its_three_modes() {
+        for (value, mode) in [
+            (None, UpscalerBias::Sharp),
+            (Some("1"), UpscalerBias::Sharp),
+            (Some("sharp"), UpscalerBias::Sharp),
+            (Some(" Soft "), UpscalerBias::Soft),
+            (Some("0"), UpscalerBias::Off),
+            (Some("off"), UpscalerBias::Off),
+        ] {
+            assert_eq!(UpscalerBias::parse(value), mode, "{value:?}");
+        }
+        let mut words = [0; 27];
+        for (bias, taken) in [(-1.585f32, true), (0.0, false), (0.5, false), (f32::NAN, false)] {
+            words[12] = bias.to_bits();
+            assert_eq!(UpscalerBias::Sharp.takes(&words), taken, "{bias}");
+            assert!(!UpscalerBias::Off.takes(&words));
+        }
+    }
+
+    #[test]
+    fn anisotropic_point_with_one_tap_is_a_point_sampler() {
+        let mut words = [0; 27];
+        words[10] = 8.0f32.to_bits();
+        let filter = |words: &[u32; 27]| {
+            let made = console(words);
+            (made.Filter.0, made.MaxAnisotropy)
+        };
+        for (filters, taps, expected) in [
+            ([2, 2, 1], 1, (0, 1)),
+            ([2, 2, 0], 0, (0, 1)),
+            ([2, 2, 2], 1, (1, 1)),
+            ([2, 2, 1], 2, (D3D12_FILTER_ANISOTROPIC.0, 2)),
+            ([3, 3, 2], 1, (D3D12_FILTER_ANISOTROPIC.0, 1)),
+            ([2, 3, 2], 1, (D3D12_FILTER_ANISOTROPIC.0, 1)),
+        ] {
+            words[1..=3].copy_from_slice(&filters);
+            words[13] = taps;
+            assert_eq!(filter(&words), expected, "{filters:?} {taps}");
         }
     }
 
