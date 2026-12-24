@@ -21,14 +21,14 @@ with a launcher that sets the game up, keeps track of your sessions and screensh
   real pixels at the edge instead of a smeared strip.
 - **Rain fix.** Rain actually falls, and DLSS no longer erases the streaks (preset M).
 
-## On `main`, not in a release yet
+## What's new in 2026.12.24
 
-The latest release is v2026.12.18.2. Since then, in the source (changes of 2026-12-24 and before):
+Since v2026.12.18.2 (release [v2026.12.24](https://github.com/pixl27/recity/releases/tag/v2026.12.24)):
 
 - **Long frames while travelling fast are gone** in the flights measured: frames of 60 ms or more went from 12 and
   18 to none in two alternated pairs of runs, and the 99th percentile from 17.9 to 15.8 ms.
 - **Shorter freeze when the world appears**: 0.85 s to 0.35 s on average, without the white flash.
-- **DLSS Ray Reconstruction** (opt-in, `LARP_RR=1`, needs `nvngx_dlssd.dll`), with the camera of the right frame.
+- **DLSS Ray Reconstruction** (`LARP_RR=1`, on in the release's `launcher.json`, `nvngx_dlssd.dll` included), with the camera of the right frame.
 - **About 350 MB less video memory** for the title's small buffers.
 - **Fixes and translator work from vodka 0.7.3 to 0.9.0 and larp-more-better 0.8.0**, adapted to this engine.
 - **Launcher**: a *Mods* card with switches for [StreetLaw](https://github.com/pixl27/StreetLaw).
@@ -91,9 +91,9 @@ In game: **F12** screenshot · **F9** performance panel · **F10** larp's settin
 | Path | Contents |
 |---|---|
 | `ReCity.exe`, `launcher.json` | The launcher and its settings (`Env` holds `LARP_*` switches passed to the game). |
-| `larp\` | `ReCityGame.exe` (larp), DLSS, FSR, the D3D12 runtime, SDL3, replacement shaders. |
+| `larp\` | `ReCityGame.exe` (larp), DLSS and Ray Reconstruction, FSR, the D3D12 runtime, SDL3, replacement shaders. |
 | `larp\dlssg_sm86\`, `winmm.dll`, `dlssg_sm86.ini` | DLSS and XeSS frame generation on RTX 20 and 30 cards (third-party). |
-| `mods\` | VarIable Weather (third-party). Empty the folder to turn it off. |
+| `mods\` | VarIable Weather (third-party) and StreetLaw 0.1.0. Delete a mod's `.dll` to turn it off. |
 
 Folders created next to the launcher: `data\` (saves, `settings.ini`), `cache\`, `logs\`, `screenshots\`.
 
