@@ -314,14 +314,16 @@ const AUTO_MANY: u32 = 3;
 
 /// Under `auto`: below `slow` frames a second the title's frames get
 /// [`AUTO_MANY`] pictures, above `fast` [`AUTO_FEW`]; between, the count
-/// stays. 21 and 23 unless `LARP_FG_AUTO_FPS=<slow>,<fast>` says.
+/// stays. 20 and 24.5 unless `LARP_FG_AUTO_FPS=<slow>,<fast>` says (21 and 23
+/// before 24/12: the player's sessions of 22-23/12 changed 27 to 141 times,
+/// often back within ten seconds).
 fn auto_bounds() -> (f64, f64) {
     static BOUNDS: OnceLock<(f64, f64)> = OnceLock::new();
     *BOUNDS.get_or_init(|| auto_bounds_from(std::env::var("LARP_FG_AUTO_FPS").ok().as_deref()))
 }
 
 fn auto_bounds_from(text: Option<&str>) -> (f64, f64) {
-    const DEFAULT: (f64, f64) = (21.0, 23.0);
+    const DEFAULT: (f64, f64) = (20.0, 24.5);
     let Some(text) = text else { return DEFAULT };
     let mut parts = text.split(',').map(|p| p.trim().parse::<f64>().ok());
     match (parts.next().flatten(), parts.next().flatten(), parts.next()) {
@@ -331,7 +333,7 @@ fn auto_bounds_from(text: Option<&str>) -> (f64, f64) {
         _ => {
             tracing::warn!(
                 text,
-                "LARP_FG_AUTO_FPS: not <slow>,<fast> frames a second (5 to 120, the slower first); 21,23 kept"
+                "LARP_FG_AUTO_FPS: not <slow>,<fast> frames a second (5 to 120, the slower first); 20,24.5 kept"
             );
             DEFAULT
         }
@@ -341,9 +343,13 @@ fn auto_bounds_from(text: Option<&str>) -> (f64, f64) {
 /// Under `auto`: the count to take and the frames in a row the other count
 /// has been wanted, after a frame whose smoothed time between the title's
 /// frames ([`frame_mean`], `mean_us`; 0: none yet) wants a count: more
-/// pictures after 20 such frames in a row (about a second below 21 frames a
-/// second), fewer after 30; a few slow or fast frames move nothing, and each
-/// change starts the generation anew ([`switch`]), so it is not made often.
+/// pictures after [`AUTO_UP_FRAMES`] such frames in a row, fewer after
+/// [`AUTO_DOWN_FRAMES`]; a few slow or fast frames move nothing, and each
+/// change starts the generation anew ([`switch`]: a frame with nothing
+/// generated from the one before), so it is not made often.
+const AUTO_UP_FRAMES: u32 = 60;
+const AUTO_DOWN_FRAMES: u32 = 120;
+
 fn auto_next(was: u32, mean_us: u32, streak: u32, (slow, fast): (f64, f64)) -> (u32, u32) {
     if mean_us == 0 {
         return (was, 0);
@@ -360,7 +366,7 @@ fn auto_next(was: u32, mean_us: u32, streak: u32, (slow, fast): (f64, f64)) -> (
         return (was, 0);
     }
     let streak = streak + 1;
-    let needed = if wanted > was { 20 } else { 30 };
+    let needed = if wanted > was { AUTO_UP_FRAMES } else { AUTO_DOWN_FRAMES };
     if streak >= needed { (wanted, 0) } else { (was, streak) }
 }
 
@@ -483,6 +489,18 @@ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
     let _ = CAMERA_SOURCE.set(source);
+}
+
+/// The title's camera record as it stands on the calling thread, which
+/// records its upscaler dispatch.
+pub(crate) fn camera_record() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
+/// Whether a camera's lens is the one a dispatch names: its planes, and its
+/// vertical field of view in radians.
+pub(crate) fn is_of_dispatch(camera: &Camera, planes: [f32; 2], fov: f32, depth_inverted: bool) -> bool {
+    View::of_dispatch(camera, planes, fov, depth_inverted).is_some()
 }
 
 /// Asks each generator whether it is there, and keeps the answers for
@@ -875,6 +893,9 @@ pub(crate) struct Dispatched {
     pub depth_inverted: bool,
     pub vectors_jittered: bool,
     pub vectors_at_output: bool,
+    /// The picture's camera (`crate::framecamera`), else the title's record
+    /// as it stood ([`camera_record`]).
+    pub camera: Option<Camera>,
 }
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
@@ -1059,7 +1080,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         depth_inverted: d.depth_inverted,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
-        camera: CAMERA_SOURCE.get().and_then(|read| read()),
+        camera: d.camera,
         consumed: crate::framewarp::snapshot_consumed(),
     };
     if crate::framewarp::active() {
@@ -1872,18 +1893,18 @@ mod even_tests {
     }
 
     #[test]
-    fn auto_takes_four_pictures_after_twenty_frames_below_21_and_three_after_thirty_above_23() {
+    fn auto_takes_four_pictures_after_sixty_slow_frames_and_three_after_a_hundred_and_twenty_fast_ones() {
         let bounds = (21.0, 23.0);
-        // 50 ms frames (20 a second): 4x once 20 in a row wanted it.
+        // 50 ms frames (20 a second): 4x once 60 in a row wanted it.
         assert_eq!(auto_next(2, 50_000, 0, bounds), (2, 1));
-        assert_eq!(auto_next(2, 50_000, 18, bounds), (2, 19));
-        assert_eq!(auto_next(2, 50_000, 19, bounds), (3, 0));
+        assert_eq!(auto_next(2, 50_000, 58, bounds), (2, 59));
+        assert_eq!(auto_next(2, 50_000, 59, bounds), (3, 0));
         // 45 ms (22.2 a second), between the bounds: either count stays, the streak goes.
         assert_eq!(auto_next(3, 45_000, 12, bounds), (3, 0));
         assert_eq!(auto_next(2, 45_000, 12, bounds), (2, 0));
-        // 40 ms (25 a second): back to 3x once 30 in a row wanted it.
-        assert_eq!(auto_next(3, 40_000, 28, bounds), (3, 29));
-        assert_eq!(auto_next(3, 40_000, 29, bounds), (2, 0));
+        // 40 ms (25 a second): back to 3x once 120 in a row wanted it.
+        assert_eq!(auto_next(3, 40_000, 118, bounds), (3, 119));
+        assert_eq!(auto_next(3, 40_000, 119, bounds), (2, 0));
         // Already the count wanted: nothing moves.
         assert_eq!(auto_next(3, 50_000, 7, bounds), (3, 0));
         assert_eq!(auto_next(2, 40_000, 7, bounds), (2, 0));
@@ -1893,13 +1914,13 @@ mod even_tests {
 
     #[test]
     fn auto_bounds_are_the_slower_rate_then_the_faster() {
-        assert_eq!(auto_bounds_from(None), (21.0, 23.0));
+        assert_eq!(auto_bounds_from(None), (20.0, 24.5));
         assert_eq!(auto_bounds_from(Some("20, 24")), (20.0, 24.0));
         assert_eq!(auto_bounds_from(Some("22,22")), (22.0, 22.0));
-        assert_eq!(auto_bounds_from(Some("24,20")), (21.0, 23.0));
-        assert_eq!(auto_bounds_from(Some("x")), (21.0, 23.0));
-        assert_eq!(auto_bounds_from(Some("20,22,24")), (21.0, 23.0));
-        assert_eq!(auto_bounds_from(Some("2,22")), (21.0, 23.0));
+        assert_eq!(auto_bounds_from(Some("24,20")), (20.0, 24.5));
+        assert_eq!(auto_bounds_from(Some("x")), (20.0, 24.5));
+        assert_eq!(auto_bounds_from(Some("20,22,24")), (20.0, 24.5));
+        assert_eq!(auto_bounds_from(Some("2,22")), (20.0, 24.5));
     }
 
     #[test]
@@ -3983,6 +4004,7 @@ fn log_pacing(card_interval: Duration, lead: Duration) {
         let braked = BRAKED.swap(0, Relaxed);
         let braked_us = BRAKED_US.swap(0, Relaxed);
         crate::cardpace::log_line();
+        crate::framecamera::log_line();
         tracing::info!(
             held = held_interval().unwrap_or(0),
             even = even().map_or(0, |even| even.within * 10 + even.across),

@@ -84,6 +84,8 @@ static SWITCHES: AtomicU64 = AtomicU64::new(0);
 /// they were seen in.
 static HIT: Mutex<Option<(Noted, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<(View, u64)>> = Mutex::new(None);
+/// The view constants noted so far ([`view_noted`]).
+static VIEWS_NOTED: AtomicU64 = AtomicU64::new(0);
 /// Why the last dispatch went to Super Resolution, for the periodic line.
 static LAST_REASON: Mutex<String> = Mutex::new(String::new());
 
@@ -496,12 +498,18 @@ pub(crate) struct View {
     pub view_to_world: [[f32; 4]; 4],
     pub position: [f32; 3],
     pub scale: [f32; 2],
+    /// The projection's own jitter, in clip space ([`View::jitter_pixels`]).
+    pub jitter: [f32; 2],
 }
 
 impl View {
     /// From the first 51 words of the view constants: a rotation at 0, its
-    /// inverse at 32, the projection's scales at 16 and 21, the position at
-    /// 48. None where the rotation is not one.
+    /// inverse at 32, the projection at 16 (its scales at 16 and 21, its
+    /// jitter at 24 and 25), and at 48 the world's origin from the camera:
+    /// the position with its signs turned (larp-more-better 0.8.1 reads it
+    /// so; as it stands it puts the camera on the other side of the world's
+    /// origin, and its moves the wrong way round). None where the rotation
+    /// is not one.
     pub(crate) fn of_constants(words: &[u32]) -> Option<View> {
         if words.len() < 51 {
             return None;
@@ -519,7 +527,7 @@ impl View {
         if !(rotation_rows && no_translation && transposed) {
             return None;
         }
-        let position = [w(48), w(49), w(50)];
+        let position = [w(48), w(49), w(50)].map(|offset| -offset);
         if !position.iter().all(|p| p.is_finite()) {
             return None;
         }
@@ -529,7 +537,30 @@ impl View {
             world_to_view[3][j] = -(position[0] * rotation[0][j] + position[1] * rotation[1][j] + position[2] * rotation[2][j]);
         }
         world_to_view[3][3] = 1.0;
-        Some(View { world_to_view, view_to_world: inverse, position, scale })
+        Some(View { world_to_view, view_to_world: inverse, position, scale, jitter: [w(24), w(25)] })
+    }
+
+    /// From the title's camera record (rows right, up, back and position).
+    pub(crate) fn of_camera(camera: &crate::dlssfg::Camera) -> View {
+        let m = &camera.matrix;
+        let position = [m[3][0], m[3][1], m[3][2]];
+        let (mut view_to_world, mut world_to_view) = ([[0.0; 4]; 4], [[0.0; 4]; 4]);
+        for i in 0..3 {
+            for j in 0..3 {
+                view_to_world[i][j] = m[i][j];
+                world_to_view[j][i] = m[i][j];
+            }
+            world_to_view[3][i] = -(0..3).map(|j| f64::from(position[j]) * f64::from(m[i][j])).sum::<f64>() as f32;
+        }
+        (view_to_world[3][3], world_to_view[3][3]) = (1.0, 1.0);
+        let up = 1.0 / (camera.fov_degrees.to_radians() / 2.0).tan();
+        View { world_to_view, view_to_world, position, scale: [up / camera.aspect, up], jitter: [0.0; 2] }
+    }
+
+    /// The jitter in pixels of a render of this size, as the title gives it
+    /// to its upscaler.
+    pub(crate) fn jitter_pixels(&self, render: [u32; 2]) -> [f32; 2] {
+        [self.jitter[0] * render[0] as f32 * -0.5, self.jitter[1] * render[1] as f32 * 0.5]
     }
 }
 
@@ -545,8 +576,17 @@ pub(crate) fn note_view(words: &[u32]) {
                 "Ray Reconstruction: the camera's view found in the title's constants (said once)"
             );
         }
-        *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some((view, crate::queue::presented() + 1));
+        let mut noted = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+        *noted = Some((view, crate::queue::presented() + 1));
+        VIEWS_NOTED.fetch_add(1, Relaxed);
     }
+}
+
+/// The view constants last noted and their number, from 1: the same number
+/// again, and none came since (`crate::fgcamera`).
+pub(crate) fn view_noted() -> Option<(View, u64)> {
+    let noted = VIEW.lock().unwrap_or_else(|e| e.into_inner());
+    noted.map(|(view, _)| (view, VIEWS_NOTED.load(Relaxed)))
 }
 
 /// A dispatch of the title's program that reads the reflections' hit
@@ -583,14 +623,15 @@ fn hit_off() -> bool {
     turned_off(&OFF, "LARP_RR_HIT")
 }
 
-fn view(fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
+fn view(picture: Option<View>, fresh: &std::ops::RangeInclusive<u64>) -> Option<View> {
     if camera_off() {
         return None;
     }
-    let (mut v, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if !fresh.contains(&frame) {
-        return None;
-    }
+    let seen = || {
+        let (view, frame) = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+        fresh.contains(&frame).then_some(view)
+    };
+    let mut v = picture.or_else(seen)?;
     if translation_off() {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
@@ -815,7 +856,9 @@ fn said_once(why: String) {
 /// where Ray Reconstruction cannot take this dispatch. `flags` are the
 /// context's, `color` the colour input's host copy, `masks` the title's
 /// masks the conversion may combine, `depth` the scene's depth, for the
-/// water ([`water`]), none for an upscaling off the graphics queue.
+/// water ([`water`]), none for an upscaling off the graphics queue,
+/// `picture` the picture's camera where it is known (`crate::framecamera`),
+/// else the constants last seen are taken.
 pub(crate) fn gather(
     list: &HostList,
     render: [u32; 2],
@@ -823,6 +866,7 @@ pub(crate) fn gather(
     color: Option<&ID3D12Resource>,
     masks: &RrMasks,
     depth: Option<&ID3D12Resource>,
+    picture: Option<View>,
 ) -> Option<Guides> {
     if !ready() {
         return None;
@@ -869,7 +913,7 @@ pub(crate) fn gather(
         let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, held, render)
     };
-    let view = view(&fresh);
+    let view = view(picture, &fresh);
     if map.converts() {
         let mut cache: Vec<(usize, ID3D12Resource)> = Vec::new();
         let mut get_slot = |slot: usize, name: &str, held: &mut Vec<crate::resource::Held>| -> Result<ID3D12Resource, String> {
@@ -1102,8 +1146,25 @@ mod tests {
         }
         words[16] = 1.0f32.to_bits();
         words[21] = 1.0f32.to_bits();
-        words[48..51].copy_from_slice(&pos.map(f32::to_bits));
+        // The constants hold the world's origin from the camera.
+        words[48..51].copy_from_slice(&pos.map(|v| (-v).to_bits()));
         let view = View::of_constants(&words).expect("a camera");
+        assert_eq!(view.position, pos);
+        // The title's record of the same camera gives the same.
+        let row = |i: usize| [inv[i][0], inv[i][1], inv[i][2], 0.0];
+        let record = crate::dlssfg::Camera {
+            matrix: [row(0), row(1), row(2), [pos[0], pos[1], pos[2], 1.0]],
+            near: 0.1,
+            far: 1000.0,
+            fov_degrees: 90.0,
+            aspect: 1.0,
+        };
+        let recorded = View::of_camera(&record);
+        assert_eq!((recorded.view_to_world, recorded.position), (view.view_to_world, view.position));
+        for (a, b) in recorded.world_to_view.iter().flatten().zip(view.world_to_view.iter().flatten()) {
+            assert!((a - b).abs() < 1e-5, "{recorded:?} {view:?}");
+        }
+        assert!(recorded.scale.iter().zip(view.scale).all(|(a, b)| (a - b).abs() < 1e-6));
         let p = [pos[0], pos[1], pos[2], 1.0f32];
         let moved: [f32; 4] = std::array::from_fn(|j| (0..4).map(|i| p[i] * view.world_to_view[i][j]).sum());
         for (got, want) in moved.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {

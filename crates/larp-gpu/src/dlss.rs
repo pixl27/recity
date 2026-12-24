@@ -2205,6 +2205,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_color, title_depth, title_vectors) = (color, depth, vectors);
+    let camera_record = crate::dlssfg::camera_record();
+    // (The view constants it is told apart by are noted for Ray Reconstruction.)
+    let picture_camera =
+        if crate::rr::ready() { crate::framecamera::of_dispatch(camera_record, jitter, render) } else { None };
     if crate::rr::asked() {
         // A camera cut: the G-buffer, hit distance and camera of the frames
         // before it are not this picture's.
@@ -2367,7 +2371,14 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // The scene's depth, for the water: made readable above. A compute queue's
             // list could meet the graphics queue's water on the card.
             let depth_res = crate::list::on_graphics(title_list).then(|| crate::resource::host_resource(title_depth)).flatten();
-            let guides = crate::rr::gather(list, render, ctx.flags, color_res, &masks.unwrap_or_default(), depth_res);
+            let view = picture_camera
+                .filter(|camera| {
+                    let planes = [read(desc, 0x19C), read(desc, 0x1A0)];
+                    crate::dlssfg::is_of_dispatch(camera, planes, read(desc, 0x1A4), ctx.flags & FFX_DEPTH_INVERTED != 0)
+                })
+                .map(|camera| crate::rr::View::of_camera(&camera));
+            let guides =
+                crate::rr::gather(list, render, ctx.flags, color_res, &masks.unwrap_or_default(), depth_res, view);
             // Only the conversion reads the glass.
             drop(glass_moved);
             if let Some(guides) = guides {
@@ -2526,6 +2537,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
                                     vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                                    camera: picture_camera.or(camera_record),
                                 },
                             );
                             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
@@ -2712,6 +2724,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
                     vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
                     vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
+                    camera: picture_camera.or(camera_record),
                 },
             );
         } else {

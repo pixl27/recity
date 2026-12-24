@@ -1177,7 +1177,7 @@ mod tests {
     #[test]
     fn the_camera_goes_into_the_constants_only_with_its_scales() {
         let rows = [[1.0f32, 2.0, 3.0, 0.0], [4.0, 5.0, 6.0, 0.0], [7.0, 8.0, 9.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-        let view = super::super::View { world_to_view: rows, view_to_world: rows, position: [0.0; 3], scale: [1.5, 2.5] };
+        let view = super::super::View { world_to_view: rows, view_to_world: rows, position: [0.0; 3], scale: [1.5, 2.5], jitter: [0.0; 2] };
         let words = constants([1280, 720], Some(view), Has::default());
         assert_eq!(&words[..4], &[1280, 720, 0.5f32.to_bits(), 1]);
         let floats: Vec<f32> = words[4..15].iter().map(|w| f32::from_bits(*w)).collect();

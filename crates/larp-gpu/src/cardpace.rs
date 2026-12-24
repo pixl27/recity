@@ -152,6 +152,80 @@ fn steer(sleep_us: u32, over: bool) -> u32 {
     if over { sleep_us.saturating_add(UP_US).min(MOST_US) } else { sleep_us.saturating_sub(DOWN_US) }
 }
 
+/// `LARP_FG_CARD_PACE_EASE` (on unless `0`, `off`, `no` or `false`;
+/// `alt:<seconds>`: in every other period of that many, to compare within one
+/// run): where the card runs out of the title's work ([`Ease`]) the sleep is
+/// halved, and for a while neither grows nor gets a kick.
+///
+/// Why: the target and the kick are for a card that is the frame's limit. In
+/// the player's heavy scenes of 23/12 the processor was: that queue read
+/// 0.4-4 ms at its p10 with 14-18 at its p50, the card 77-90 % busy, and each
+/// kick after a long frame made the next one late by up to half its excess,
+/// so frame times swung (change from one to the next, p95: 32 ms against 9-11
+/// in the calm quarter at the same draws).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum EaseAsked {
+    On,
+    Off,
+    /// On in the odd periods of this many seconds.
+    Alternate(u64),
+}
+
+fn ease_from(text: Option<&str>) -> EaseAsked {
+    let Some(text) = text.map(str::trim) else { return EaseAsked::On };
+    if let Some(s) = text.strip_prefix("alt:") {
+        return s.trim().parse().ok().filter(|s| (1..=600).contains(s)).map_or(EaseAsked::On, EaseAsked::Alternate);
+    }
+    match text.to_ascii_lowercase().as_str() {
+        "0" | "off" | "no" | "false" => EaseAsked::Off,
+        _ => EaseAsked::On,
+    }
+}
+
+/// Whether the ease is on now.
+fn ease_on() -> bool {
+    static ASKED: OnceLock<(EaseAsked, Instant)> = OnceLock::new();
+    static WAS: AtomicU32 = AtomicU32::new(u32::MAX);
+    let &(asked, start) =
+        ASKED.get_or_init(|| (ease_from(std::env::var("LARP_FG_CARD_PACE_EASE").ok().as_deref()), Instant::now()));
+    let on = match asked {
+        EaseAsked::On => true,
+        EaseAsked::Off => false,
+        EaseAsked::Alternate(s) => (start.elapsed().as_secs() / s) % 2 == 1,
+    };
+    if WAS.swap(u32::from(on), Relaxed) != u32::from(on) {
+        tracing::info!(on, "frame generation: the tick's sleep eases where the card runs out of work (LARP_FG_CARD_PACE_EASE)");
+    }
+    on
+}
+
+/// Frames the sleep stays eased after the card last ran out of work: about
+/// two seconds.
+const EASE_FRAMES: u32 = 48;
+
+/// Whether the card has run out of the title's work lately: twice within 16
+/// frames, a queue under a quarter of the target when the next frame began
+/// (one short frame alone moves nothing).
+#[derive(Default)]
+struct Ease {
+    /// The last 16 frames, newest in bit 0: that queue was that short.
+    short: u16,
+    /// Frames the ease still lasts.
+    left: u32,
+}
+
+impl Ease {
+    /// One more frame's queue: whether the sleep is to be halved now, and
+    /// whether it is eased (does not grow, no kick).
+    fn step(&mut self, queued_us: u32, target_us: u32) -> (bool, bool) {
+        let short = queued_us < target_us / 4;
+        self.short = self.short << 1 | u16::from(short);
+        let halve = short && self.short.count_ones() >= 2;
+        self.left = if halve { EASE_FRAMES } else { self.left.saturating_sub(1) };
+        (halve, self.left != 0)
+    }
+}
+
 /// A mark on the card: our fence and its value behind the title's work of a
 /// frame.
 struct Mark(ID3D12Fence, u64);
@@ -226,6 +300,8 @@ static UNMEASURED: AtomicU64 = AtomicU64::new(0);
 static QUEUES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static SLEEPS: AtomicU64 = AtomicU64::new(0);
 static SLEPT_US: AtomicU64 = AtomicU64::new(0);
+/// Of the frames measured, those eased ([`Ease`]).
+static EASED: AtomicU64 = AtomicU64::new(0);
 
 /// The timing thread: for each frame begun, waits (at most 200 ms) for the
 /// card to pass the mark of the frame before, and steers the sleep by how
@@ -238,6 +314,7 @@ fn time(receive: Receiver<Begun>) {
     };
     let event: HANDLE = event;
     let target = target_us().unwrap_or(TARGET_DEFAULT_US);
+    let mut ease = Ease::default();
     while let Ok(Begun(began, Mark(fence, value))) = receive.recv() {
         // SAFETY: our fence and event.
         let passed = unsafe {
@@ -262,10 +339,23 @@ fn time(receive: Receiver<Begun>) {
                 queues.push(queued);
             }
         }
-        steer_by(over);
+        let (halve, eased) = if ease_on() {
+            ease.step(queued, target)
+        } else {
+            ease = Ease::default();
+            (false, false)
+        };
+        if halve {
+            let _ = SLEEP_US.fetch_update(Relaxed, Relaxed, |us| Some(us / 2));
+        } else if !(over && eased) {
+            steer_by(over);
+        }
+        if eased {
+            EASED.fetch_add(1, Relaxed);
+        }
         let k = kick_divisor();
         if k != 0 {
-            let kick = if over { ((queued - target) / k).min(KICK_MOST_US) } else { 0 };
+            let kick = if over && !eased { ((queued - target) / k).min(KICK_MOST_US) } else { 0 };
             KICK_US.store(kick, Relaxed);
         }
     }
@@ -301,6 +391,7 @@ pub(crate) fn log_line() {
         over = OVER.swap(0, Relaxed),
         under = UNDER.swap(0, Relaxed),
         unmeasured = UNMEASURED.swap(0, Relaxed),
+        eased = EASED.swap(0, Relaxed),
         queued_ms = %format_args!("{:.1}/{:.1}/{:.1}", q(0.1), q(0.5), q(0.9)),
         sleeps,
         sleep_mean_ms = %format_args!("{:.1}", SLEPT_US.swap(0, Relaxed).checked_div(sleeps).unwrap_or(0) as f64 / 1e3),
@@ -312,7 +403,44 @@ pub(crate) fn log_line() {
 
 #[cfg(test)]
 mod tests {
-    use super::{DOWN_US, MOST_US, UP_US, steer, target_from};
+    use super::{DOWN_US, EASE_FRAMES, Ease, EaseAsked, MOST_US, UP_US, ease_from, steer, target_from};
+
+    #[test]
+    fn the_ease_is_on_unless_told_and_may_alternate() {
+        assert_eq!(ease_from(None), EaseAsked::On);
+        assert_eq!(ease_from(Some("1")), EaseAsked::On);
+        assert_eq!(ease_from(Some(" OFF ")), EaseAsked::Off);
+        assert_eq!(ease_from(Some("0")), EaseAsked::Off);
+        assert_eq!(ease_from(Some("alt:20")), EaseAsked::Alternate(20));
+        assert_eq!(ease_from(Some("alt:0")), EaseAsked::On);
+    }
+
+    #[test]
+    fn a_card_kept_fed_is_never_eased_and_one_short_queue_moves_nothing() {
+        let mut ease = Ease::default();
+        for _ in 0..1000 {
+            assert_eq!(ease.step(7_700, 8_000), (false, false));
+            assert_eq!(ease.step(11_400, 8_000), (false, false));
+        }
+        assert_eq!(ease.step(400, 8_000), (false, false));
+        for _ in 0..16 {
+            assert_eq!(ease.step(11_400, 8_000), (false, false));
+        }
+        // The first short queue is out of the 16 frames looked at.
+        assert_eq!(ease.step(400, 8_000), (false, false));
+    }
+
+    #[test]
+    fn a_card_that_runs_out_twice_eases_the_sleep_for_a_while() {
+        let mut ease = Ease::default();
+        assert_eq!(ease.step(400, 8_000), (false, false));
+        assert_eq!(ease.step(20_000, 8_000), (false, false));
+        assert_eq!(ease.step(1_900, 8_000), (true, true));
+        for _ in 0..EASE_FRAMES - 1 {
+            assert_eq!(ease.step(20_000, 8_000), (false, true));
+        }
+        assert_eq!(ease.step(20_000, 8_000), (false, false));
+    }
 
     #[test]
     fn the_target_is_read_in_milliseconds() {
