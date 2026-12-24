@@ -285,6 +285,15 @@
                 </StackPanel>
               </Border>
 
+              <Border Style="{StaticResource CardBox}" Tag="Mods">
+                <StackPanel>
+                  <TextBlock Text="Mods" Style="{StaticResource CardTitle}"/>
+                  <Grid x:Name="RowStreetLaw" Margin="0,0,0,14"/>
+                  <Grid x:Name="RowStreetLawPlayer" Margin="0,0,0,14"/>
+                  <Grid x:Name="RowStreetLawFights"/>
+                </StackPanel>
+              </Border>
+
               <Border Style="{StaticResource CardBox}" Tag="Performance">
                 <StackPanel>
                   <TextBlock Text="Performance" Style="{StaticResource CardTitle}"/>

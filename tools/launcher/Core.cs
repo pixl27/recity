@@ -196,13 +196,15 @@ public sealed class Ini
             }
     }
 
-    public void Set(string key, string value)
+    /// <summary>The last line of `key` set to `value`; with none, a line added at the end of `section`.</summary>
+    public void Set(string key, string value, string section = "picture")
     {
         var line = $"{key} = {value}";
         for (int i = lines.Count - 1; i >= 0; i--)
             if (Entry(lines[i]) is { } e && e.key == key) { lines[i] = line; return; }
-        int start = lines.FindIndex(l => l.Trim() == "[picture]");
-        if (start < 0) { lines.Add(""); lines.Add("[picture]"); lines.Add(line); return; }
+        var head = $"[{section}]";
+        int start = lines.FindIndex(l => l.Trim() == head);
+        if (start < 0) { lines.Add(""); lines.Add(head); lines.Add(line); return; }
         int end = lines.FindIndex(start + 1, l => l.TrimStart().StartsWith('['));
         if (end < 0) end = lines.Count;
         int after = start;
@@ -415,6 +417,63 @@ public sealed class Choices
         menu.Save();
         var others = string.Join(", ", MoreKeys.Concat(MenuKeys).Where(moreChanged.Contains).Select(k => $"{k} {more[k]}"));
         Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}{(Fg is "dlss" or "xess" ? " " + Times : "")}, vsync {Vsync}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}{(others.Length > 0 ? "; changed here: " + others : "")}");
+    }
+}
+
+/// <summary>
+/// StreetLaw: the police and street behaviour mod of mods/streetlaw, a DLL the game loads from `&lt;root&gt;\mods`,
+/// the root being the folder above the game executable's (apps/larp/src/mods.rs). Its file StreetLaw.ini is read
+/// when the game starts: `enabled` is the whole mod (at 0 it leaves before it hooks anything, lib.rs start),
+/// `protect_player` the cases opened for a ped that attacks the player, `incidents` the street fights it starts
+/// itself. A line that is missing counts as the mod's own default: on, but for `protect_player`.
+/// </summary>
+public static class StreetLaw
+{
+    public static string Dir(string larpDir) =>
+        Path.Combine(Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(larpDir))) ?? larpDir, "mods");
+    public static string Dll(string larpDir) => Path.Combine(Dir(larpDir), "StreetLaw.dll");
+    public static string IniFile(string larpDir) => Path.Combine(Dir(larpDir), "StreetLaw.ini");
+    public static bool Ready(string larpDir) => File.Exists(Dll(larpDir)) && File.Exists(IniFile(larpDir));
+
+    /// <summary>The section of each key the launcher writes, for a file that lost the line.</summary>
+    static readonly Dictionary<string, string> Sections = new()
+    {
+        ["enabled"] = "general", ["protect_player"] = "police", ["incidents"] = "street",
+    };
+
+    /// <summary>The switch `key` as the mod reads it (config.rs flag); false without the mod's files.</summary>
+    public static bool Flag(string larpDir, string key)
+    {
+        if (!Ready(larpDir)) return false;
+        try
+        {
+            return Ini.Open(IniFile(larpDir)).Get(key).Trim().ToLowerInvariant() switch
+            {
+                "0" or "off" or "false" or "no" => false,
+                "1" or "on" or "true" or "yes" => true,
+                // No line, or one the mod cannot read: its own default (config.rs).
+                _ => key != "protect_player",
+            };
+        }
+        catch (Exception e) { Log.Line($"StreetLaw: {IniFile(larpDir)} not read: {e.Message}"); return false; }
+    }
+
+    /// <summary>The whole mod on: its files are there and `enabled` is not 0.</summary>
+    public static bool On(string larpDir) => Flag(larpDir, "enabled");
+
+    /// <summary>`key = 1` or `0` in the mod's file. False if not written.</summary>
+    public static bool Set(string larpDir, string key, bool on)
+    {
+        if (!Ready(larpDir)) return false;
+        try
+        {
+            var ini = Ini.Open(IniFile(larpDir));
+            ini.Set(key, on ? "1" : "0", Sections[key]);
+            ini.Save();
+            Log.Line($"StreetLaw: {key} = {(on ? 1 : 0)}");
+            return true;
+        }
+        catch (Exception e) { Log.Line($"StreetLaw: {key} not written: {e.Message}"); return false; }
     }
 }
 

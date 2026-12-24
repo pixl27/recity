@@ -139,7 +139,10 @@ public partial class MainWindow : Window
         var b = At(MenuFile.Beside(config.SettingsFile));
         // The proxy's INI names the engine of DLSS / XeSS.
         var e = At(DlssFg.IniFile(config.LarpDir));
+        // The StreetLaw mod's file (its notes say to change it by hand).
+        var s = At(StreetLaw.IniFile(config.LarpDir));
         if (b > a) a = b;
+        if (s > a) a = s;
         return e > a ? e : a;
     }
 
@@ -259,6 +262,38 @@ public partial class MainWindow : Window
         Row(RowWeather, "Weather fix (experimental)", "Unfreezes the game's weather; it then changes slowly on its own. Takes effect at the next start.",
             MoreSwitch("weather_fix", v => v == "on", on => on ? "on" : "default"));
 
+        // Mods. StreetLaw: the mod's own switch, and under it the two of its parts a player may want off. They
+        // show what its file says and are greyed while the mod is off or its files are not in the mods folder.
+        var law = StreetLaw.Ready(config.LarpDir);
+        var lawParts = new List<CheckBox>();
+        void LawParts() { foreach (var p in lawParts) p.IsEnabled = StreetLaw.On(config.LarpDir); }
+        CheckBox LawSwitch(string key, bool part)
+        {
+            var s = Switch(() => StreetLaw.Flag(config.LarpDir, key), on =>
+            {
+                StreetLaw.Set(config.LarpDir, key, on);
+                syncing = true;
+                try { foreach (var sync in syncs) sync(); }
+                finally { syncing = false; }
+            });
+            if (part) lawParts.Add(s);
+            else s.IsEnabled = law;
+            if (!law)
+            {
+                s.ToolTip = $"Needs StreetLaw.dll and StreetLaw.ini in {StreetLaw.Dir(config.LarpDir)}";
+                ToolTipService.SetShowOnDisabled(s, true);
+            }
+            return s;
+        }
+        Row(RowStreetLaw, "StreetLaw: police and street behaviour (experimental)", "Officers deal with a ped who attacks another: they run in, order it to give up, cuff it, call for units when none is near, and draw their weapons on a shooter. Seen working at one place of the game so far. Takes effect at the next start.",
+            LawSwitch("enabled", false));
+        Row(RowStreetLawPlayer, "StreetLaw: help when you are attacked", "A ped who attacks you becomes a suspect too, unless you hit first or are wanted. The help is often too late, and one death of the player in the tests is not explained with this on.",
+            LawSwitch("protect_player", true));
+        Row(RowStreetLawFights, "StreetLaw: street fights", "Now and then a gang member near you picks a fight with a passer-by, so the police have something to do (two in about 40 minutes in the tests, with a player standing still). Off, the mod only reacts to the fights the game starts by itself, which are rare.",
+            LawSwitch("incidents", true));
+        LawParts();
+        syncs.Add(LawParts);
+
         // Performance
         Row(RowFps, "Frame rate limit", "What the game aims for. 30 is the stable choice; 40 and 60 break the picture.",
             Seg(() => c.Fps, v => { c.Fps = v; Keep(); }, null, ("30", "30", true, ""),
@@ -279,7 +314,7 @@ public partial class MainWindow : Window
             ("2x", "2x", true, "One generated picture per game picture"),
             ("3x", "3x", true, "Two generated pictures: smoother, a few ms more delay"),
             ("4x", "4x", true, "Three generated pictures: smoothest, about 10 ms more delay than 2x"),
-            ("auto", "Auto", true, "larp picks while you play: 4x when the game falls under 21 fps, 3x above 23"),
+            ("auto", "Auto", true, "larp picks while you play: 4x when the game falls under 20 fps, 3x above 24.5"),
         };
         if (c.Times is "5x" or "6x") times.Add((c.Times, c.Times, true, "Set in the file: DLSS only"));
         Row(RowTimes, "Frame generation multiplier", "For DLSS and XeSS; FSR always makes one. Higher looks smoother and adds a little controller delay.",
