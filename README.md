@@ -11,7 +11,7 @@ with a launcher that sets the game up, keeps track of your sessions and screensh
 ## Built for frame generation
 
 - **DLSS and XeSS frame generation on RTX 20/30 cards**, 2x to 4x, and FSR frame generation on any card.
-  *Auto* picks 4x when the game drops under ~21 fps and 3x above ~23; switching between them caused no hitch
+  *Auto* picks 4x when the game drops under ~20 fps and 3x above ~24.5; switching between them caused no hitch
   that could be measured.
 - **Frame pacing fix.** With VSync off, generated frames used to arrive in bursts. larp now spaces them itself:
   84-87 % of frame gaps land within 3 ms of the ideal.
@@ -20,6 +20,21 @@ with a launcher that sets the game up, keeps track of your sessions and screensh
 - **Reflex 2 Frame Warp without edge artifacts.** The game renders a margin outside the screen, so turning shows
   real pixels at the edge instead of a smeared strip.
 - **Rain fix.** Rain actually falls, and DLSS no longer erases the streaks (preset M).
+
+## On `main`, not in a release yet
+
+The latest release is v2026.12.18.2. Since then, in the source (changes of 2026-12-24 and before):
+
+- **Long frames while travelling fast are gone** in the flights measured: frames of 60 ms or more went from 12 and
+  18 to none in two alternated pairs of runs, and the 99th percentile from 17.9 to 15.8 ms.
+- **Shorter freeze when the world appears**: 0.85 s to 0.35 s on average, without the white flash.
+- **DLSS Ray Reconstruction** (opt-in, `LARP_RR=1`, needs `nvngx_dlssd.dll`), with the camera of the right frame.
+- **About 350 MB less video memory** for the title's small buffers.
+- **Fixes and translator work from vodka 0.7.3 to 0.9.0 and larp-more-better 0.8.0**, adapted to this engine.
+- **Launcher**: a *Mods* card with switches for [StreetLaw](https://github.com/pixl27/StreetLaw).
+
+Not checked yet: dense city, driving and night with the changes of 2026-12-24, and reflections by eye. The shader
+translator changed, so the first start after an update compiles the shaders again.
 
 ## Tested on
 
@@ -106,5 +121,8 @@ controls, environment variables).
 
 ReCity builds on [LarpCity](https://github.com/larpcity/larp) and everything it credits: CNF's original `larp`,
 [VIctory](https://github.com/Marvisak/VIctory), [Darner](https://github.com/tyr0nsur/Darner) and their
-contributors. Full credits are in [docs/larpcity-README.md](docs/larpcity-README.md#credits-contributors--license).
+contributors. It also carries code adapted from two other GPL-3.0-or-later forks: vodka (`skuza-oss/vodka`) and
+[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better), itself built on larp-frontier. Many of
+the commits that port their work name the version or the commit it comes from. Full credits for LarpCity are in
+[docs/larpcity-README.md](docs/larpcity-README.md#credits-contributors--license).
 Licensed under GPL-3.0-or-later, see [LICENSE](LICENSE).
