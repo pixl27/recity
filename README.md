@@ -119,10 +119,9 @@ controls, environment variables).
 
 ## Credits and license
 
-ReCity builds on [LarpCity](https://github.com/larpcity/larp) and everything it credits: CNF's original `larp`,
-[VIctory](https://github.com/Marvisak/VIctory), [Darner](https://github.com/tyr0nsur/Darner) and their
-contributors. It also carries code adapted from two other GPL-3.0-or-later forks: vodka (`skuza-oss/vodka`) and
-[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better), itself built on larp-frontier. Many of
-the commits that port their work name the version or the commit it comes from. Full credits for LarpCity are in
-[docs/larpcity-README.md](docs/larpcity-README.md#credits-contributors--license).
+ReCity is maintained by [pixl27](https://github.com/pixl27). It is a fork of
+[LarpCity](https://github.com/larpcity/larp) and carries code adapted from vodka (`skuza-oss/vodka`) and
+[larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better), both GPL-3.0-or-later; the commits that
+port their work name the version or the commit it comes from. LarpCity's own documentation, with its license
+notice, is in [docs/larpcity-README.md](docs/larpcity-README.md).
 Licensed under GPL-3.0-or-later, see [LICENSE](LICENSE).
