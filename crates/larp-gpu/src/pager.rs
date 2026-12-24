@@ -660,6 +660,7 @@ impl State {
         }
         add(COMMITS, 1);
         COMMITTED.fetch_add(len as u64, Relaxed);
+        NEW.fetch_add(len as u64, Relaxed);
         true
     }
 
@@ -1207,6 +1208,9 @@ static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 static BREACHES: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the arena committed now.
 static COMMITTED: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the arena committed since the start (pages new to the process
+/// when they are first touched): for the line of a long frame.
+pub(crate) static NEW: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);

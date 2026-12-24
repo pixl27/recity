@@ -604,6 +604,11 @@ impl Stage {
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
     }
+
+    /// Its shader's host code.
+    fn dxil(&self) -> Result<super::code::Bytes<'_>, String> {
+        self.translated().dxil(&self.shader.container)
+    }
 }
 
 fn should_retry_without_replacement(device_healthy: bool, any_replaced: bool) -> bool {
@@ -1162,21 +1167,26 @@ impl HostPipeline {
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
+        // Held here until the pipeline is made ([`super::code`]).
+        let codes = match bound.iter().map(Stage::dxil).collect::<Result<Vec<_>, _>>() {
+            Ok(codes) => codes,
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "host pipeline: a stage's code cannot be read again");
+                return Err(BuildOutcome::Refused);
+            }
+        };
         let code = |i: usize| {
-            bound.get(i).map_or(
+            codes.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |s| {
-                    let t = s.translated();
-                    D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                        BytecodeLength: t.host.dxil.len(),
-                    }
+                |c| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: c.as_ptr().cast(),
+                    BytecodeLength: c.len(),
                 },
             )
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(bound.get(i).map(Stage::translated));
+        let dxil = |i: usize| code_slice(codes.get(i));
         if is_compute {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1305,9 +1315,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = bound.get(1).map(Stage::translated);
-            let vs = &bound[0].translated().host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match larp_shader::emit::rect_list_gs(&codes[0], codes.get(1).map(|c| &c[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1691,11 +1699,10 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
+/// The bytes of a stage's shader code, borrowed (none for an absent stage):
+/// what [`HostPipeline::new`]'s `code` points the description at.
+fn code_slice<'a>(code: Option<&'a super::code::Bytes<'_>>) -> &'a [u8] {
+    code.map_or(&[], |c| &c[..])
 }
 
 fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
@@ -2138,6 +2145,7 @@ mod replacement_fallback_tests {
             stores_images: false,
             threads: None,
             replaced,
+            code: None,
         }
     }
 

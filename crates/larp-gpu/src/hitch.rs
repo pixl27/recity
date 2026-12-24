@@ -13,6 +13,9 @@
 //!   for something outside (the card, the disk, the system);
 //! - what the process read from files, and how many pages the whole system
 //!   read back from disk (memory paged out, files mapped);
+//! - the memory new to it: heaps of placed buffers that threads which asked
+//!   for a buffer made or waited for (`crate::heaps`) and streamed memory committed
+//!   (`crate::pager`), which the system finds and zeroes;
 //! - what our threads waited for while it lasted, from `crate::stall`'s
 //!   slots, as the watching thread saw them ([`look`]).
 //!
@@ -43,6 +46,11 @@ struct Counters {
     /// Microseconds and number of the waits for pipelines.
     pipeline_us: u64,
     pipelines: u64,
+    /// Microseconds takers spent making heaps, and how many they made.
+    heap_us: u64,
+    heaps: u64,
+    /// Bytes of streamed memory committed.
+    streamed: u64,
 }
 
 /// What changed from `before` to `now`, as the line says it; the presenting
@@ -55,13 +63,17 @@ fn changes(before: &Counters, now: &Counters, ms: f64) -> String {
     };
     format!(
         "waited {:.0} ms for pipelines ({} waits); processor time: presenting thread {own}, process {:.1} cores; \
-         {:.1} MB read, {} pages read back by the system, {} page faults",
+         {:.1} MB read, {} pages read back by the system, {} page faults; {} takes waited for a heap of placed buffers, {:.0} ms, {:.1} MB of \
+         streamed memory committed",
         now.pipeline_us.saturating_sub(before.pipeline_us) as f64 / 1e3,
         now.pipelines.saturating_sub(before.pipelines),
         now.process_us.saturating_sub(before.process_us) as f64 / 1e3 / ms.max(0.001),
         now.read.saturating_sub(before.read) as f64 / 1e6,
         now.paged_in.wrapping_sub(before.paged_in),
         now.faults.wrapping_sub(before.faults),
+        now.heaps.saturating_sub(before.heaps),
+        now.heap_us.saturating_sub(before.heap_us) as f64 / 1e3,
+        now.streamed.saturating_sub(before.streamed) as f64 / 1e6,
     )
 }
 
@@ -147,6 +159,8 @@ fn counters() -> Counters {
     }
     c.paged_in = system_paged_in();
     (c.pipeline_us, c.pipelines) = crate::pipeline::blocked();
+    (c.heap_us, c.heaps) = crate::heaps::waited();
+    c.streamed = crate::pager::NEW.load(Relaxed);
     c
 }
 
@@ -234,6 +248,9 @@ mod tests {
             faults: 4,
             pipeline_us: 480_000,
             pipelines: 2,
+            heap_us: 95_000,
+            heaps: 1,
+            streamed: 7_000_000,
         };
         let text = changes(&before, &now, 500.0);
         for part in [
@@ -242,6 +259,7 @@ mod tests {
             "process 2.0 cores",
             "5.0 MB read",
             "10 pages",
+            "1 takes waited for a heap of placed buffers, 95 ms, 7.0 MB of streamed memory",
         ] {
             assert!(text.contains(part), "{part} in {text}");
         }

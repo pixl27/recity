@@ -44,6 +44,19 @@
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
 //!
+//! **The PC's memory.** The system takes a heap in the PC's memory whole at
+//! its making: it finds, zeroes and locks every page before the call
+//! returns. At 128 MiB that held the thread that asked for a buffer, and
+//! the frame with it, for 100 to 113 ms (24/12/2026, three runs of three:
+//! some 35,000 page faults and 128 MB more of shared memory in that one
+//! frame), and kept heaps in the PC's memory of which next to nothing was
+//! used. There a heap is [`PC_HEAP`], and the next one is made ahead by a
+//! thread of its own once less than [`PC_ROOM`] is free ([`ask_ahead`]);
+//! a take that finds no room all the same makes one itself, as before.
+//! Emptied heaps of the PC's go back once they have stayed empty for
+//! several seconds, all but one ([`trim_idle_pc_spares`]).
+//! `LARP_PC_HEAPS=whole` goes back to 128 MiB made by the taker.
+//!
 //! **The lock.** `POOLS` protects the table of heaps and their free pieces.
 //! The driver call that makes a heap is made with no lock held; the heap is
 //! installed under the lock afterwards, its number looked for again there
@@ -63,6 +76,30 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+/// The size of a heap in the PC's memory (module comment, "The PC's
+/// memory"): it holds the largest piece whole.
+const PC_HEAP: u64 = MOST;
+/// The free bytes of a PC kind's heaps under which its next heap is made
+/// ahead.
+const PC_ROOM: u64 = 24 << 20;
+/// How long an emptied heap of a PC kind is kept: a flight over the map
+/// needs three or four more heaps of upload memory every ten seconds or
+/// so, for a moment, and each is 8,000 pages to zero again.
+const PC_SPARE_IDLE_MS: u64 = 60_000;
+/// Emptied heaps of a PC kind kept that long, at most.
+const PC_SPARES: usize = 6;
+/// How long a take waits for the heap being made ahead before it makes one
+/// itself: the system makes them one after the other all the same.
+const PC_WAIT: Duration = Duration::from_millis(60);
+
+/// Whether the PC's heaps are small and made ahead (`LARP_PC_HEAPS=whole`,
+/// `0` or `off`: 128 MiB, made by the taker).
+fn pc_small() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("LARP_PC_HEAPS").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "whole" | "0" | "off"))
+    })
+}
 
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
 /// where it is larger than [`MOST`] (the caller commits it).
@@ -95,18 +132,31 @@ impl Kind {
     fn place(self) -> crate::hostmem::Place {
         if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
     }
+
+    /// Its heaps are small and made ahead (module comment, "The PC's memory").
+    fn ahead(self) -> bool {
+        self != Kind::Card && pc_small()
+    }
+
+    /// The size its next heap is made with.
+    fn heap_bytes(self) -> u64 {
+        if self.ahead() { PC_HEAP } else { HEAP }
+    }
 }
 
 struct Heap<T = ID3D12Heap> {
     heap: T,
+    /// Its bytes ([`Kind::heap_bytes`]).
+    size: u64,
     free: Free,
-    /// When a DEFAULT heap became completely free, cleared on reuse.
+    /// When it became completely free, cleared on reuse (the card's heaps
+    /// and the PC's small ones).
     empty_since: Option<u64>,
 }
 
 impl<T> Heap<T> {
     fn empty(&self) -> bool {
-        self.free.empty(HEAP)
+        self.free.empty(self.size)
     }
 }
 
@@ -119,6 +169,11 @@ struct Free {
 }
 
 impl Free {
+    /// A new heap of `size` bytes with nothing taken.
+    fn whole(size: u64) -> Free {
+        Free { pieces: BTreeMap::from([(0, size)]), bytes: size }
+    }
+
     /// A new heap of `size` bytes whose first piece, `len` bytes at 0, is taken.
     fn first_taken(size: u64, len: u64) -> Free {
         let mut pieces = BTreeMap::new();
@@ -239,6 +294,9 @@ struct Pool<T = ID3D12Heap> {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap<T>>>,
     creation: HeapCreation,
+    /// The thread that makes heaps ahead was asked for one and has not
+    /// answered.
+    asked: bool,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
@@ -285,8 +343,48 @@ impl<T: Clone> Pool<T> {
     }
 }
 
+impl<T> Pool<T> {
+    /// Whether the next heap should be asked for now: too little room left
+    /// and none on its way. Marks it asked.
+    fn ask(&mut self) -> bool {
+        if self.asked || self.heaps.iter().flatten().map(|h| h.free.bytes).sum::<u64>() >= PC_ROOM {
+            return false;
+        }
+        self.asked = true;
+        true
+    }
+
+    /// A made heap in the table, in a free number; the number.
+    fn install(&mut self, made: Heap<T>) -> usize {
+        match self.heaps.iter().position(Option::is_none) {
+            Some(i) => {
+                self.heaps[i] = Some(made);
+                i
+            }
+            None => {
+                self.heaps.push(Some(made));
+                self.heaps.len() - 1
+            }
+        }
+    }
+
+    /// The heaps empty for long at `now`, but for one empty heap kept, out
+    /// of the table.
+    fn idle_spares(&mut self, now: u64) -> Vec<Heap<T>> {
+        let mut spares = self.heaps.iter().flatten().filter(|h| h.empty()).count();
+        let mut out = Vec::new();
+        for place in &mut self.heaps {
+            if spares > 1 && place.as_ref().is_some_and(|h| h.empty() && h.empty_since.is_some_and(|since| now.saturating_sub(since) >= PC_SPARE_IDLE_MS)) {
+                out.extend(place.take());
+                spares -= 1;
+            }
+        }
+        out
+    }
+}
+
 static POOLS: Mutex<[Pool; 4]> = Mutex::new(
-    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0) } }; 4],
+    [const { Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0), asked: false } }; 4],
 );
 
 /// Buffers placed, buffers given back, buffers that refused the piece that
@@ -313,12 +411,89 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// Out of memory pauses growth of that kind and admits one retry at a time.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
-    let attempt = match pools()[kind as usize].request(len, Instant::now)? {
+    let (request, short) = {
+        let mut pools = pools();
+        if kind.ahead() && pools[kind as usize].asked && fullest_fit(&pools[kind as usize].heaps, len).is_none() {
+            // The next heap is on its way: it is this take's.
+            let began = Instant::now();
+            pools = MADE_AHEAD
+                .wait_timeout_while(pools, PC_WAIT, |p| {
+                    p[kind as usize].asked && fullest_fit(&p[kind as usize].heaps, len).is_none()
+                })
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+            WAITED[0].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            WAITED[1].fetch_add(1, Ordering::Relaxed);
+        }
+        let pool = &mut pools[kind as usize];
+        let request = pool.request(len, Instant::now)?;
+        // Asked for once the first heap stands: the thread makes the next.
+        let short = kind.ahead() && matches!(request, HeapRequest::Existing(..)) && pool.ask();
+        (request, short)
+    };
+    if short {
+        ask_ahead(device, kind);
+    }
+    let attempt = match request {
         HeapRequest::Existing(heap, number, at) => return Some((heap, number, at)),
         HeapRequest::Grow(attempt) => attempt,
     };
+    let began = Instant::now();
+    let heap = make(device, kind, attempt)?;
+    let took = began.elapsed();
+    WAITED[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
+    WAITED[1].fetch_add(1, Ordering::Relaxed);
+    let size = kind.heap_bytes();
+    let made = Heap { heap: heap.clone(), size, free: Free::first_taken(size, len), empty_since: None };
+    let (number, recovered, short) = {
+        let mut pools = pools();
+        let pool = &mut pools[kind as usize];
+        let number = pool.install(made);
+        (number, pool.creation.succeeded(attempt), kind.ahead() && pool.ask())
+    };
+    if short {
+        ask_ahead(device, kind);
+    }
+    say_made(kind, size, took, false, recovered);
+    Some((heap, number, 0))
+}
+
+/// Told when the thread that makes heaps ahead has answered.
+static MADE_AHEAD: std::sync::Condvar = std::sync::Condvar::new();
+
+/// The time takers spent making heaps themselves or waiting for one being
+/// made ahead, in microseconds, and how many times (`crate::hitch`).
+static WAITED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`WAITED`], for the line of a long frame.
+pub(crate) fn waited() -> (u64, u64) {
+    (WAITED[0].load(Ordering::Relaxed), WAITED[1].load(Ordering::Relaxed))
+}
+
+/// The line of a heap made, for the first ones only.
+fn say_made(kind: Kind, size: u64, took: Duration, ahead: bool, recovered: bool) {
+    if recovered {
+        tracing::info!(kind = kind as usize, "heap creation for placed buffers resumed");
+    }
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 100 {
+        tracing::info!(
+            kind = ["card", "upload", "read-back", "shared"][kind as usize],
+            mb = size >> 20,
+            ms = format_args!("{:.1}", took.as_secs_f64() * 1e3),
+            by = if ahead { "the thread that makes them ahead" } else { "the thread that asked for a buffer" },
+            "a heap of placed buffers was made (LARP_PC_HEAPS)"
+        );
+    }
+}
+
+/// A new heap of `kind`, made with no lock held; a failure is noted in the
+/// kind's [`HeapCreation`] under `attempt`.
+#[track_caller]
+fn make(device: &ID3D12Device, kind: Kind, attempt: u64) -> Option<ID3D12Heap> {
+    let size = kind.heap_bytes();
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -354,37 +529,63 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let made = Heap {
-        heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
-        empty_since: None,
-    };
+    Some(heap)
+}
+
+/// Has a heap of `kind` made by the thread that makes them ahead
+/// ([`Pool::ask`] marked it asked). With no thread the mark goes, and
+/// takers make their heaps themselves.
+fn ask_ahead(device: &ID3D12Device, kind: Kind) {
+    use std::sync::{OnceLock, mpsc};
+    static AHEAD: OnceLock<Option<mpsc::Sender<(ID3D12Device, Kind)>>> = OnceLock::new();
+    let thread = AHEAD.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<(ID3D12Device, Kind)>();
+        std::thread::Builder::new()
+            .name("larp-heap-ahead".into())
+            .spawn(move || {
+                for (device, kind) in rx {
+                    // Again while a burst has taken the room meanwhile.
+                    while make_ahead(&device, kind) {}
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    if !thread.as_ref().is_some_and(|tx| tx.send((device.clone(), kind)).is_ok()) {
+        pools()[kind as usize].asked = false;
+    }
+}
+
+/// One heap of `kind` made ahead and put in the table, empty; whether
+/// another is wanted at once.
+fn make_ahead(device: &ID3D12Device, kind: Kind) -> bool {
+    let attempt = pools()[kind as usize].creation.begin(Instant::now);
+    let began = Instant::now();
+    let heap = attempt.and_then(|attempt| Some((make(device, kind, attempt)?, attempt)));
+    let took = began.elapsed();
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
-    let number = match pool.heaps.iter().position(Option::is_none) {
-        Some(i) => {
-            pool.heaps[i] = Some(made);
-            i
-        }
-        None => {
-            pool.heaps.push(Some(made));
-            pool.heaps.len() - 1
-        }
+    pool.asked = false;
+    let Some((heap, attempt)) = heap else {
+        MADE_AHEAD.notify_all();
+        return false;
     };
+    let size = kind.heap_bytes();
+    pool.install(Heap { heap, size, free: Free::whole(size), empty_since: Some(crate::host::now_ms()) });
     let recovered = pool.creation.succeeded(attempt);
+    let again = pool.ask();
     drop(pools);
-    if recovered {
-        tracing::info!(kind = kind as usize, "heap creation for placed buffers resumed");
-    }
-    Some((heap, number, 0))
+    MADE_AHEAD.notify_all();
+    say_made(kind, size, took, true, recovered);
+    again
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -405,10 +606,13 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
         if !h.empty() {
             return;
         }
-        if kind == Kind::Card {
+        if kind == Kind::Card || kind.ahead() {
             h.empty_since = Some(crate::host::now_ms());
         }
-        if pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)) {
+        if kind.ahead() {
+            // Kept for the sweep ([`trim_idle_pc_spares`]) up to a bound.
+            if pool.heaps.iter().flatten().filter(|h| h.empty()).count() > PC_SPARES { pool.heaps[heap].take() } else { None }
+        } else if pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty)) {
             pool.heaps[heap].take()
         } else {
             None
@@ -420,9 +624,9 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
 
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
-        crate::hostmem::heap_of_pieces_gone(kind.place(), HEAP);
+        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
-        if let Err(heap) = drop_later(h.heap) {
+        if let Err(heap) = drop_later(kind, h.heap, h.size) {
             drop(heap);
         }
     }
@@ -439,7 +643,7 @@ fn reaper_on() -> bool {
 }
 
 /// Bytes counted against [`MAX_DEFERRED_BYTES`] until the heap is dropped.
-struct Reserved(&'static AtomicU64);
+struct Reserved(&'static AtomicU64, u64);
 
 /// A released heap on its way to the dropping thread, its reservation
 /// dropped after it.
@@ -451,19 +655,19 @@ unsafe impl Send for Doomed {}
 
 impl Drop for Reserved {
     fn drop(&mut self) {
-        self.0.fetch_sub(HEAP, Ordering::Relaxed);
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
     }
 }
 
-/// Whether a heap may wait for the dropping thread: not past
+/// Whether a heap of `size` bytes may wait for the dropping thread: not past
 /// [`MAX_DEFERRED_BYTES`] waiting, and not while the card is at its target
 /// (`figures` given), where the memory is wanted back now.
-fn may_defer(pending: &AtomicU64, card: Option<(u64, u64)>) -> bool {
+fn may_defer(pending: &AtomicU64, size: u64, card: Option<(u64, u64)>) -> bool {
     if card.is_some_and(|(used, target)| target != 0 && used >= target) {
         return false;
     }
     pending
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(HEAP).filter(|&t| t <= MAX_DEFERRED_BYTES))
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(size).filter(|&t| t <= MAX_DEFERRED_BYTES))
         .is_ok()
 }
 
@@ -473,18 +677,19 @@ fn may_defer(pending: &AtomicU64, card: Option<(u64, u64)>) -> bool {
 /// translator's. `Err(heap)` when it is to be dropped by the caller: the
 /// switch off, too much waiting already, the card at its target, or no
 /// thread (vodka v0.7.3, `larp-heap-release`).
-fn drop_later(heap: ID3D12Heap) -> Result<(), ID3D12Heap> {
+fn drop_later(kind: Kind, heap: ID3D12Heap, size: u64) -> Result<(), ID3D12Heap> {
     use std::sync::{OnceLock, mpsc};
     static PENDING: AtomicU64 = AtomicU64::new(0);
     static REAPER: OnceLock<Option<mpsc::SyncSender<Doomed>>> = OnceLock::new();
     if !reaper_on() {
         return Err(heap);
     }
-    let card = crate::cardmem::figures().map(|f| (f.used, f.target()));
-    if !may_defer(&PENDING, card) {
+    // The PC's small heaps are no memory of the card's.
+    let card = if kind.ahead() { None } else { crate::cardmem::figures().map(|f| (f.used, f.target())) };
+    if !may_defer(&PENDING, size, card) {
         return Err(heap);
     }
-    let reserved = Reserved(&PENDING);
+    let reserved = Reserved(&PENDING, size);
     let worker = REAPER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel::<Doomed>(8);
         std::thread::Builder::new()
@@ -531,6 +736,20 @@ pub(crate) fn trim_idle_card_spare() {
             .and_then(Option::take)
     };
     release(Kind::Card, released);
+}
+
+/// Releases the PC kinds' heaps that have stayed empty, all but one each.
+pub(crate) fn trim_idle_pc_spares() {
+    if !pc_small() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+        let idle = pools()[kind as usize].idle_spares(now);
+        for heap in idle {
+            release(kind, Some(heap));
+        }
+    }
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -773,7 +992,7 @@ mod tests {
         let pieces: BTreeMap<u64, u64> = free.iter().copied().collect();
         let bytes = pieces.values().sum();
         assert!(bytes <= size);
-        Some(Heap { heap: (), free: Free { pieces, bytes }, empty_since: None })
+        Some(Heap { heap: (), size, free: Free { pieces, bytes }, empty_since: None })
     }
 
     /// What the old selection chose: the least free bytes among the heaps
@@ -894,8 +1113,9 @@ mod tests {
     fn a_freed_range_bypasses_growth_during_cooldown_and_retry() {
         let start = Instant::now();
         let mut pool = Pool {
-            heaps: vec![Some(Heap { heap: 17u8, free: Free::first_taken(HEAP, HEAP), empty_since: None })],
+            heaps: vec![Some(Heap { heap: 17u8, size: HEAP, free: Free::first_taken(HEAP, HEAP), empty_since: None })],
             creation: HeapCreation::Ready(0),
+            asked: false,
         };
         let growth = |pool: &mut Pool<u8>, now| match pool.request(STEP, || now) {
             Some(HeapRequest::Grow(epoch)) => epoch,
@@ -1057,17 +1277,46 @@ mod tests {
     #[test]
     fn released_heaps_wait_for_the_dropping_thread_within_a_bound_and_never_at_the_cards_target() {
         let pending = AtomicU64::new(0);
-        assert!(may_defer(&pending, None));
-        assert!(may_defer(&pending, Some((1000, 2000))));
+        assert!(may_defer(&pending, HEAP, None));
+        assert!(may_defer(&pending, HEAP, Some((1000, 2000))));
         assert_eq!(pending.load(Ordering::Relaxed), 2 * HEAP);
         // 256 MiB: two 128 MiB heaps waiting, a third is dropped by its caller.
-        assert!(!may_defer(&pending, None));
+        assert!(!may_defer(&pending, HEAP, None));
         assert_eq!(pending.load(Ordering::Relaxed), 2 * HEAP);
         let pending = AtomicU64::new(0);
-        assert!(!may_defer(&pending, Some((2000, 2000))));
+        assert!(!may_defer(&pending, HEAP, Some((2000, 2000))));
         assert_eq!(pending.load(Ordering::Relaxed), 0);
         // No budget known yet (target 0): not pressure.
-        assert!(may_defer(&pending, Some((5, 0))));
+        assert!(may_defer(&pending, HEAP, Some((5, 0))));
+    }
+
+    #[test]
+    fn a_pc_heap_is_asked_for_once_while_room_is_short() {
+        let mut pool = Pool { heaps: Vec::new(), creation: HeapCreation::Ready(0), asked: false };
+        assert_eq!(pool.install(Heap { heap: 1u8, size: PC_HEAP, free: Free::first_taken(PC_HEAP, STEP), empty_since: None }), 0);
+        assert!(!pool.ask(), "a heap all but free has room");
+        let len = PC_HEAP - PC_ROOM;
+        assert_eq!(pool.request(len, unexpected_clock), Some(HeapRequest::Existing(1, 0, STEP)));
+        assert!(pool.ask(), "a step under the room wanted");
+        assert!(!pool.ask(), "one on its way already");
+        assert_eq!(pool.install(Heap { heap: 2, size: PC_HEAP, free: Free::whole(PC_HEAP), empty_since: Some(0) }), 1);
+        pool.asked = false;
+        assert!(!pool.ask(), "the heap made ahead is room");
+        // The fuller heap is taken from first, the one made ahead after it.
+        assert_eq!(pool.request(STEP, unexpected_clock), Some(HeapRequest::Existing(1, 0, STEP + len)));
+        assert_eq!(pool.request(PC_HEAP, unexpected_clock), Some(HeapRequest::Existing(2, 1, 0)));
+        assert_eq!(pool.heaps[1].as_ref().unwrap().empty_since, None);
+        assert!(pool.ask());
+    }
+
+    #[test]
+    fn the_sweep_keeps_one_empty_pc_heap() {
+        let empty = |since| Some(Heap { heap: (), size: PC_HEAP, free: Free::whole(PC_HEAP), empty_since: Some(since) });
+        let mut pool = Pool { heaps: vec![empty(0), None, empty(0), empty(4_000)], creation: HeapCreation::Ready(0), asked: false };
+        assert_eq!(pool.idle_spares(PC_SPARE_IDLE_MS - 1).len(), 0, "none for long yet");
+        assert_eq!(pool.idle_spares(PC_SPARE_IDLE_MS).len(), 2, "the two idle ones: the third is the spare kept");
+        assert_eq!(pool.idle_spares(10 * PC_SPARE_IDLE_MS).len(), 0, "the last empty heap stays");
+        assert_eq!(pool.heaps.iter().flatten().count(), 1);
     }
 
     #[test]

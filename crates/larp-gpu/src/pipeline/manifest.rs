@@ -51,7 +51,8 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 129] = [
+const RUNTIME_ONLY: [&str; 132] = [
+    "LARP_KEEP_CODE",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -165,6 +166,8 @@ const RUNTIME_ONLY: [&str; 129] = [
     "LARP_FG_CARD_PACE_KICK",
     "LARP_FG_CARD_PACE_EASE",
     "LARP_FRAME_CAMERA",
+    "LARP_PC_HEAPS",
+    "LARP_SUBMIT_PRIORITY",
     // How the frame clock ends a late or polled wait (`crate::frame`).
     "LARP_FRAME_CATCH_UP",
     "LARP_FLIP_REBASE",

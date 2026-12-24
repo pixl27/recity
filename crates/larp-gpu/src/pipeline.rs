@@ -154,6 +154,28 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// Its code once out of `host.dxil`, held only while pipelines are made
+    /// ([`code`]); none where it stays there.
+    pub(crate) code: Option<Arc<code::Code>>,
+}
+
+impl Translated {
+    /// Its code goes where it is let go once the pipelines are made; a
+    /// replacement's stays.
+    fn put_code_away(&mut self, quad: bool) {
+        if !self.replaced {
+            self.code = code::put_away(&mut self.host.dxil, quad);
+        }
+    }
+
+    /// Its host code, for the program of `container`: read again where it was
+    /// let go.
+    pub(crate) fn dxil(&self, container: &[u8]) -> Result<code::Bytes<'_>, String> {
+        match &self.code {
+            Some(code) => code.bytes(container).map(code::Bytes::Held),
+            None => Ok(code::Bytes::Here(&self.host.dxil)),
+        }
+    }
 }
 
 impl Shader {
@@ -255,6 +277,9 @@ impl Shader {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
+                if let Ok(t) = &mut done {
+                    t.put_code_away(false);
+                }
                 match &done {
                     Ok(t) => tracing::trace!(
                         stage = self.stage,
@@ -327,9 +352,10 @@ impl Shader {
             let done = catch_translation(self.stage, &self.hash, quad, || translate(&self.container, quad, None));
             drop(zone);
             match done {
-                Ok(t) => {
+                Ok(mut t) => {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    t.put_code_away(quad);
                     Some(t)
                 }
                 Err(error) => {
@@ -391,7 +417,8 @@ impl Shader {
                 let done = catch_translation(self.stage, &self.hash, true, || translate(&self.container, true, None));
                 drop(zone);
                 match done {
-                    Ok(t) => {
+                    Ok(mut t) => {
+                        t.put_code_away(true);
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -555,7 +582,10 @@ fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
 /// that the first stage will use.
 pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
     let source = quad_mask_source(first, fallback)?;
-    let host = match larp_shader::emit::quad_mask_ps(&source.host.dxil) {
+    let made = source
+        .dxil(&first.container)
+        .and_then(|dxil| larp_shader::emit::quad_mask_ps(&dxil).map_err(|e| e.to_string()));
+    let host = match made {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -571,6 +601,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
         stores_images: false,
         threads: None,
         replaced: false,
+        code: None,
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -674,7 +705,7 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated { host, used, stores, stores_by_address, stores_images, threads, replaced: false, code: None }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the
@@ -1188,6 +1219,8 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod catalog;
+mod code;
+pub use code::give_back_with;
 mod created;
 pub(crate) mod host;
 mod known;

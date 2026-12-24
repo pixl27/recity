@@ -1424,7 +1424,7 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
         thread_local! {
             static RAISED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         }
-        if !RAISED.replace(true) {
+        if !RAISED.replace(true) && !larp_gpu::is_submitter() {
             // SAFETY: the current thread's pseudo handle.
             unsafe {
                 windows_sys::Win32::System::Threading::SetThreadPriority(

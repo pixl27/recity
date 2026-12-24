@@ -69,6 +69,18 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
 
+/// Has mimalloc give the pages with no block left back to Windows now, not
+/// at the next allocations that find their delay over: after the shaders'
+/// code was let go (`larp_gpu::pipeline::give_back_with`).
+fn give_back() {
+    unsafe extern "C" {
+        fn mi_collect(force: bool);
+    }
+    // SAFETY: mimalloc's own function, linked with the allocator above; any
+    // thread may call it, at any time.
+    unsafe { mi_collect(true) }
+}
+
 #[derive(Parser)]
 #[command(
     name = "larp",
@@ -250,6 +262,7 @@ fn main() -> Result<()> {
     }
     let _flush = FlushLog;
     larp_tracy::thread_name("larp-main");
+    larp_gpu::pipeline::give_back_with(give_back);
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
     larp_core::i18n::initialize(cli.lang.as_deref());

@@ -1848,6 +1848,7 @@ fn sweep() {
     crate::heapfeed::trim_uploads(finished, now);
     sweep_spare(crate::frame::current());
     crate::heaps::trim_idle_card_spare();
+    crate::heaps::trim_idle_pc_spares();
     crate::rt::trim_transients();
     crate::copyslab::warm();
 }
@@ -3160,6 +3161,98 @@ pub(crate) fn raise_frame_thread() {
     if let Some(p) = frame_priority() {
         use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(p)) };
+    }
+}
+
+thread_local!(static SUBMITS: std::cell::Cell<i32> = const { std::cell::Cell::new(i32::MIN) });
+
+/// Whether the calling thread submits the title's lists: its priority is
+/// [`raise_submitter`]'s, whatever else would set it.
+pub fn is_submitter() -> bool {
+    SUBMITS.get() != i32::MIN
+}
+
+/// `LARP_SUBMIT_PRIORITY`: the Win32 thread priority of the title's thread
+/// that submits lists; what [`parse_submit_priority`] says.
+fn submit_priority() -> &'static SubmitPriority {
+    static SET: OnceLock<SubmitPriority> = OnceLock::new();
+    SET.get_or_init(|| parse_submit_priority(std::env::var("LARP_SUBMIT_PRIORITY").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmitPriority {
+    /// [`frame_priority`]'s, as before.
+    Frame,
+    /// This one.
+    Set(i32),
+    /// 15 and [`frame_priority`]'s in turns of so many seconds (a bench's
+    /// comparison within one run).
+    Turns(u64),
+}
+
+fn parse_submit_priority(value: Option<&str>) -> SubmitPriority {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else { return SubmitPriority::Set(15) };
+    if let Some(s) = v.strip_prefix("alt:").and_then(|s| s.parse().ok()).filter(|&s| s > 0) {
+        return SubmitPriority::Turns(s);
+    }
+    match v.parse::<i32>() {
+        Ok(p) if (-2..=2).contains(&p) || p == 15 => SubmitPriority::Set(p),
+        _ => SubmitPriority::Frame,
+    }
+}
+
+/// On the title's thread that submits lists, at each submission. That
+/// thread computes for most of a frame without a wait, and the frame is
+/// done when it is: at the priority of the title's twenty job workers
+/// (`LARP_FRAME_PRIORITY` 2, base 10) Windows lowers it a step below them
+/// after each quantum it computes through (they wait often, so they keep
+/// their raise), and while the world streamed it stood ready behind them
+/// for up to 32 ms at a stretch (24/12/2026). At 15, the title's own
+/// choice for its main thread, it is neither lowered nor overtaken. It is
+/// one thread, and never more than one processor.
+pub(crate) fn raise_submitter() {
+    let wanted = match *submit_priority() {
+        SubmitPriority::Frame => return raise_frame_thread(),
+        SubmitPriority::Set(p) => p,
+        SubmitPriority::Turns(s) if now_ms() / 1000 / s % 2 == 0 => 15,
+        SubmitPriority::Turns(_) => frame_priority().unwrap_or(0),
+    };
+    let had = SUBMITS.replace(wanted);
+    if had == wanted {
+        return;
+    }
+    use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY};
+    // SAFETY: the calling thread's own priority.
+    let done = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(wanted)) }.is_ok();
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 40 {
+        tracing::info!(
+            // SAFETY: a plain query.
+            thread = unsafe { GetCurrentThreadId() },
+            priority = wanted,
+            done,
+            first = had == i32::MIN,
+            "the title's submitting thread runs at this thread priority (LARP_SUBMIT_PRIORITY)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod submit_priority_tests {
+    use super::{SubmitPriority as P, parse_submit_priority as parse};
+
+    #[test]
+    fn the_submitting_thread_runs_at_15_unless_told() {
+        assert_eq!(parse(None), P::Set(15));
+        assert_eq!(parse(Some(" ")), P::Set(15));
+        assert_eq!(parse(Some("15")), P::Set(15));
+        assert_eq!(parse(Some("-2")), P::Set(-2));
+        assert_eq!(parse(Some("2")), P::Set(2));
+        // No priority a thread of this class takes, or no number: the frame priority, as before.
+        for other in ["3", "-15", "31", "frame", "alt:", "alt:0"] {
+            assert_eq!(parse(Some(other)), P::Frame, "{other}");
+        }
+        assert_eq!(parse(Some("alt:20")), P::Turns(20));
     }
 }
 
