@@ -661,6 +661,16 @@ pub(crate) fn took(by_rr: bool) {
     }
 }
 
+/// Has the guides' pass made on its thread, ahead of the first dispatch: one
+/// that finds it still being made goes to SR.
+pub(crate) fn prepare() {
+    if ready()
+        && let Some(host) = crate::host::host()
+    {
+        let _ = convert::made_for_map(&host.device);
+    }
+}
+
 /// Whether the guides pack the roughness in the normals' alpha, as the
 /// feature is to be made for them ([`Guides::packed`]); none without a
 /// usable map.

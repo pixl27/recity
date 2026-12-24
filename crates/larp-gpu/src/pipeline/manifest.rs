@@ -51,7 +51,10 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 132] = [
+const RUNTIME_ONLY: [&str; 135] = [
+    "LARP_FIRST_PICTURE",
+    "LARP_TEXTURES_TOGETHER",
+    "LARP_UPSCALER_AHEAD",
     "LARP_KEEP_CODE",
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",

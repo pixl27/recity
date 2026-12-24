@@ -819,6 +819,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
                     };
                     #[cfg(feature = "diagnostics")]
                     stats::add(stats::TEXTURE_ENTRIES, u64::from(group.count));
+                    crate::resource::make_together(records.iter().map(|r| r.resource as crate::object::This));
                     for r in records {
                         #[cfg(feature = "diagnostics")]
                         {

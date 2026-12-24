@@ -47,7 +47,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, ID3D12Resource};
 use windows::core::Interface;
@@ -1374,12 +1374,216 @@ impl Drop for Feature {
     }
 }
 
+/// Where a context keeps a feature; shared with what is made ahead for it
+/// ([`next_ahead`]).
+type Slot = Arc<Mutex<Option<Arc<Feature>>>>;
+
+/// What the title's newest context will ask of NGX at its first dispatch,
+/// not made yet. Three features and the guides' pass were made one after
+/// another inside the frame that shows the world for the first time, half a
+/// second of its 0.85 (24/12/2026): Ray Reconstruction's (0.25 s), the frame
+/// generation's (0.13 s), and SR's (0.1 to 0.15 s) for the one dispatch that
+/// found the guides' pass still being made. The title makes its context a
+/// minute before, with the sizes: they are made then, one a frame, behind the
+/// loading pictures (`crate::dlssfg::present`). A dispatch that asks for
+/// something else makes its own, as before. `LARP_UPSCALER_AHEAD=0`: nothing
+/// is made ahead.
+struct Ahead {
+    flags: u32,
+    render: [u32; 2],
+    output: [u32; 2],
+    rr: Option<Weak<Mutex<Option<Arc<Feature>>>>>,
+    sr: Option<Weak<Mutex<Option<Arc<Feature>>>>>,
+    generation: bool,
+}
+
+static AHEAD: Mutex<Option<Ahead>> = Mutex::new(None);
+
+/// One thing to make ahead.
+pub(crate) enum AheadJob {
+    Upscaler(UpscalerAhead),
+    /// The frame generation's feature, for this render size.
+    Generation([u32; 2]),
+}
+
+pub(crate) struct UpscalerAhead {
+    flags: u32,
+    render: [u32; 2],
+    output: [u32; 2],
+    slot: Slot,
+    /// Ray Reconstruction's, with the roughness packed or not; SR's if none.
+    rr_packed: Option<bool>,
+}
+
+/// A feature made ahead, its context's only once the list it was made on was
+/// sent ([`UpscalerAhead::keep`]).
+#[derive(Clone)]
+pub(crate) struct MadeAhead {
+    feature: Arc<Feature>,
+    /// What it was run on ([`run_ahead`]): until the list has run.
+    _run_on: Arc<Vec<ID3D12Resource>>,
+}
+
+impl UpscalerAhead {
+    /// Gives it to the context, unless a dispatch made its own meanwhile.
+    pub(crate) fn keep(self, made: MadeAhead) {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(made.feature);
+    }
+
+    /// Makes it on `list`, open and ours.
+    pub(crate) fn make(&self, list: *mut c_void) -> Option<MadeAhead> {
+        let ngx = ngx()?;
+        let preset = if self.rr_packed.is_some() { crate::rr::preset() } else { preset_now(ngx) };
+        let _held = lock();
+        let feature =
+            make_feature(ngx, self.flags, list, self.render, self.output, self.flags & FFX_AUTO_EXPOSURE != 0, preset, self.rr_packed)?;
+        let run_on = if self.rr_packed.is_some() { run_ahead(ngx, &feature, list, self.render, self.output) } else { Vec::new() };
+        Some(MadeAhead { feature: Arc::new(feature), _run_on: Arc::new(run_on) })
+    }
+}
+
+/// Runs Ray Reconstruction's new feature once on black textures of its
+/// sizes, on `list`: part of what it makes, it makes at its first run, not
+/// when it is made (0.1 s of the world's first frame: 338 and 341 ms with
+/// this, 433 and 446 without, 24/12/2026). Its history says nothing of it,
+/// so the first dispatch starts it anew ([`History::needs_reset`]). The
+/// textures, for the list to have run before they go.
+fn run_ahead(ngx: &Ngx, feature: &Feature, list: *mut c_void, render: [u32; 2], output: [u32; 2]) -> Vec<ID3D12Resource> {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let Some(host) = crate::host::host() else { return Vec::new() };
+    let texture = |[width, height]: [u32; 2], format, written: bool| {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: if written { D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS } else { D3D12_RESOURCE_FLAG_NONE },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let state = if written { D3D12_RESOURCE_STATE_UNORDERED_ACCESS } else { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: a plain texture; the out pointer is ours.
+        unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made) }.ok()?;
+        made
+    };
+    let inputs = [
+        (c"Color", render, DXGI_FORMAT_R16G16B16A16_FLOAT),
+        (c"Output", output, DXGI_FORMAT_R16G16B16A16_FLOAT),
+        (c"Depth", render, DXGI_FORMAT_R32_FLOAT),
+        (c"MotionVectors", render, DXGI_FORMAT_R16G16_FLOAT),
+        (c"DLSS.Input.DiffuseAlbedo", render, DXGI_FORMAT_R8G8B8A8_UNORM),
+        (c"DLSS.Input.SpecularAlbedo", render, DXGI_FORMAT_R8G8B8A8_UNORM),
+        (c"GBuffer.Normals", render, DXGI_FORMAT_R16G16B16A16_FLOAT),
+        (c"DLSSD.SpecularHitDistance", render, DXGI_FORMAT_R16_FLOAT),
+        (c"DLSS.Input.Bias.Current.Color.Mask", render, DXGI_FORMAT_R8_UNORM),
+    ];
+    let textures: Vec<ID3D12Resource> =
+        inputs.iter().map_while(|&(name, size, format)| texture(size, format, name == c"Output")).collect();
+    if textures.len() != inputs.len() {
+        return Vec::new();
+    }
+    let map = Map { params: feature.params as *mut Params, layout: ngx.layout };
+    for ((name, ..), texture) in inputs.iter().zip(&textures) {
+        map.set_resource(name, texture.as_raw());
+    }
+    for none in [c"ExposureTexture", c"GBuffer.Roughness", c"GBuffer.SpecularMvec"] {
+        map.set_resource(none, std::ptr::null_mut());
+    }
+    let same: [f32; 16] = std::array::from_fn(|i| if i % 5 == 0 { 1.0 } else { 0.0 });
+    let matrices = [c"WorldToViewMatrix", c"ViewToClipMatrix"];
+    for name in matrices {
+        map.set_pointer(name, same.as_ptr().cast());
+    }
+    for (name, value) in [
+        (c"Jitter.Offset.X", 0.0),
+        (c"Jitter.Offset.Y", 0.0),
+        (c"MV.Scale.X", 1.0),
+        (c"MV.Scale.Y", 1.0),
+        (c"Sharpness", 0.0),
+        (c"DLSS.Pre.Exposure", 1.0),
+        (c"DLSS.Exposure.Scale", 1.0),
+        (c"FrameTimeDeltaInMsec", 33.0),
+    ] {
+        map.set_f32(name, value);
+    }
+    map.set_i32(c"Reset", 1);
+    map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+    map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+    // SAFETY: an open list of ours, a live feature, its map and textures the
+    // list's run keeps.
+    let result = unsafe { (ngx.evaluate)(list, feature.handle as *const c_void, map.params, std::ptr::null()) };
+    // Nothing of ours is pointed at once NGX has returned: a dispatch names
+    // its own.
+    for name in matrices {
+        map.set_pointer(name, std::ptr::null());
+    }
+    for (name, ..) in inputs {
+        map.set_resource(name, std::ptr::null_mut());
+    }
+    if !succeeded(result) {
+        tracing::warn!(result = %result_text(result), "Ray Reconstruction: its run ahead of the world failed; the first dispatch does its part");
+    }
+    textures
+}
+
+fn ahead_asked(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim() != "0")
+}
+
+impl Ahead {
+    fn of(ctx: &Context) -> Option<Ahead> {
+        (ctx.max_render.iter().chain(&ctx.max_upscale).all(|&n| n > 0)).then(|| Ahead {
+            flags: ctx.flags,
+            render: ctx.max_render,
+            output: ctx.max_upscale,
+            rr: Some(Arc::downgrade(&ctx.rr_feature)),
+            sr: Some(Arc::downgrade(&ctx.feature)),
+            generation: true,
+        })
+    }
+
+    /// Ray Reconstruction's feature where it runs (`rr_packed`), SR's, then
+    /// the frame generation's; not one a dispatch made meanwhile, nor one
+    /// whose context the title destroyed.
+    fn next(&mut self, rr_packed: Option<bool>) -> Option<AheadJob> {
+        let empty = |slot: Weak<Mutex<Option<Arc<Feature>>>>| {
+            slot.upgrade().filter(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).is_none())
+        };
+        let (flags, render, output) = (self.flags, self.render, self.output);
+        if let Some(slot) = self.rr.take().and_then(empty)
+            && rr_packed.is_some()
+        {
+            return Some(AheadJob::Upscaler(UpscalerAhead { flags, render, output, slot, rr_packed }));
+        }
+        if let Some(slot) = self.sr.take().and_then(empty) {
+            return Some(AheadJob::Upscaler(UpscalerAhead { flags, render, output, slot, rr_packed: None }));
+        }
+        std::mem::take(&mut self.generation).then_some(AheadJob::Generation(render))
+    }
+}
+
+/// The next thing to make ahead for the title's newest context, if any: one
+/// a call, each once.
+pub(crate) fn next_ahead(rr_packed: Option<bool>) -> Option<AheadJob> {
+    let mut ahead = AHEAD.lock().unwrap_or_else(|e| e.into_inner());
+    let job = ahead.as_mut()?.next(rr_packed);
+    if job.is_none() {
+        *ahead = None;
+    }
+    job
+}
+
 /// A context the title made.
 struct Context {
     flags: u32,
     max_render: [u32; 2],
     max_upscale: [u32; 2],
-    feature: Mutex<Option<Arc<Feature>>>,
+    feature: Slot,
     /// Includes dispatches for which the title's list or inputs were unavailable.
     dispatches: AtomicU64,
     /// What the last feature that could not be made was asked for (render
@@ -1389,7 +1593,7 @@ struct Context {
     /// The Ray Reconstruction feature (`crate::rr`), beside SR's, and what
     /// the last one that could not be made was asked for (render and output
     /// size, auto exposure, roughness packed): no rain preset in it.
-    rr_feature: Mutex<Option<Arc<Feature>>>,
+    rr_feature: Slot,
     rr_refused: Mutex<Option<([u32; 2], [u32; 2], bool, bool)>>,
     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
     fsr: Option<crate::fsr::Context>,
@@ -1657,10 +1861,10 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         flags: read(desc, 0x10),
         max_render: [read(desc, 0x14), read(desc, 0x18)],
         max_upscale: [read(desc, 0x1C), read(desc, 0x20)],
-        feature: Mutex::new(None),
+        feature: Slot::default(),
         dispatches: AtomicU64::new(0),
         refused: Mutex::new(None),
-        rr_feature: Mutex::new(None),
+        rr_feature: Slot::default(),
         rr_refused: Mutex::new(None),
         fsr,
     };
@@ -1674,6 +1878,11 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         max_upscale = format_args!("{}x{}", ctx.max_upscale[0], ctx.max_upscale[1]),
         "upscaler: the title made its FidelityFX context"
     );
+    if upscaler == DLSS && ahead_asked(std::env::var("LARP_UPSCALER_AHEAD").ok().as_deref()) {
+        *AHEAD.lock().unwrap_or_else(|e| e.into_inner()) = Ahead::of(&ctx);
+        crate::rr::prepare();
+        crate::host::compile_ahead();
+    }
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
     code
@@ -1824,7 +2033,7 @@ fn perf_quality(ratio: f32) -> i32 {
 #[allow(clippy::too_many_arguments)]
 fn make_feature(
     ngx: &Ngx,
-    ctx: &Context,
+    context_flags: u32,
     list: *mut c_void,
     render: [u32; 2],
     output: [u32; 2],
@@ -1843,16 +2052,16 @@ fn make_feature(
     let map = Map { params, layout: ngx.layout };
     let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
     let mut flags = 0;
-    if ctx.flags & FFX_HDR != 0 {
+    if context_flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
     }
-    if ctx.flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
+    if context_flags & FFX_DISPLAY_RESOLUTION_MV == 0 {
         flags |= DLSS_MV_LOW_RES;
     }
-    if ctx.flags & FFX_MV_JITTERED != 0 {
+    if context_flags & FFX_MV_JITTERED != 0 {
         flags |= DLSS_MV_JITTERED;
     }
-    if ctx.flags & FFX_DEPTH_INVERTED != 0 {
+    if context_flags & FFX_DEPTH_INVERTED != 0 {
         flags |= DLSS_DEPTH_INVERTED;
     }
     if auto_exposure {
@@ -2405,7 +2614,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             let _held = lock();
                             make_feature(
                                 ngx,
-                                ctx,
+                                ctx.flags,
                                 raw,
                                 wanted_render,
                                 upscale,
@@ -2577,7 +2786,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 crate::cardzones::own(list, CARD_UPSCALING);
                 let made = {
                     let _held = lock();
-                    make_feature(ngx, ctx, raw, wanted_render, upscale, auto_exposure, preset, None)
+                    make_feature(ngx, ctx.flags, raw, wanted_render, upscale, auto_exposure, preset, None)
                 };
                 if made.is_none() && preset != ngx.preset && !RAIN_REFUSED.swap(true, Relaxed) {
                     tracing::warn!(
@@ -2748,7 +2957,44 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{Ahead, AheadJob, History, Slot, ahead_asked, parse_negate_jitter, parse_preset};
+
+    #[test]
+    fn what_the_world_asks_for_is_made_ahead_one_at_a_time() {
+        let (rr, sr) = (Slot::default(), Slot::default());
+        let ahead = || Ahead {
+            flags: 0x29,
+            render: [1280, 720],
+            output: [1920, 1080],
+            rr: Some(std::sync::Arc::downgrade(&rr)),
+            sr: Some(std::sync::Arc::downgrade(&sr)),
+            generation: true,
+        };
+        let what = |job: Option<AheadJob>| match job {
+            Some(AheadJob::Upscaler(u)) => match u.rr_packed {
+                Some(true) => "ray reconstruction, packed",
+                Some(false) => "ray reconstruction",
+                None => "super resolution",
+            },
+            Some(AheadJob::Generation([1280, 720])) => "generation",
+            Some(AheadJob::Generation(_)) => "generation, another size",
+            None => "nothing",
+        };
+        let all = |mut a: Ahead, packed| -> Vec<&str> { (0..5).map(|_| what(a.next(packed))).collect() };
+        assert_eq!(all(ahead(), Some(true)), ["ray reconstruction, packed", "super resolution", "generation", "nothing", "nothing"]);
+        assert_eq!(all(ahead(), None), ["super resolution", "generation", "nothing", "nothing", "nothing"]);
+        // The title destroyed the context: only what is not the context's.
+        let gone = ahead();
+        drop((rr, sr));
+        assert_eq!(all(gone, Some(true)), ["generation", "nothing", "nothing", "nothing", "nothing"]);
+    }
+
+    #[test]
+    fn it_is_made_ahead_unless_told() {
+        assert!(ahead_asked(None));
+        assert!(ahead_asked(Some("1")));
+        assert!(!ahead_asked(Some(" 0 ")));
+    }
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;

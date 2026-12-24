@@ -2300,6 +2300,42 @@ impl Presenting {
         }
     }
 
+    /// Makes one of the features the world's first frame will ask for
+    /// (`crate::dlss::next_ahead`), on a list of ours sent now: at a present
+    /// with nothing to generate from, a loading picture's.
+    fn make_ahead(&mut self, host: &Host, picture: (u32, u32, i32)) {
+        let packed = if crate::rr::ready() { crate::rr::packed_guides() } else { None };
+        let Some(job) = crate::dlss::next_ahead(packed) else { return };
+        let began = Instant::now();
+        let what = match job {
+            crate::dlss::AheadJob::Upscaler(job) => {
+                let mut made = None;
+                let ran = self.run(host, CARD_KEPT, None, |list, _| made = job.make(list.as_raw()));
+                let Some(made) = made else { return };
+                self.retire(Box::new(made.clone()));
+                if ran {
+                    job.keep(made);
+                }
+                "an upscaler's"
+            }
+            crate::dlss::AheadJob::Generation(render) => {
+                let wanted = Made { generator: Generator::Dlss, picture, render, flags: 0 };
+                if self.feature.is_some() || self.refused == Some(wanted) {
+                    return;
+                }
+                let mut made = None;
+                let ran = self.run(host, CARD_KEPT, None, |list, _| made = make_feature(list, wanted).map(Arc::new));
+                let Some(made) = made else { return };
+                self.retire(Box::new(made.clone()));
+                if ran {
+                    self.feature = Some(made);
+                }
+                "the frame generation's"
+            }
+        };
+        tracing::info!(what, ms = began.elapsed().as_millis() as u64, "NGX: a feature made ahead of the world (LARP_UPSCALER_AHEAD)");
+    }
+
     /// Keeps `thing` until the lists of ours sent so far have run, on the
     /// graphics queue and on the present queue.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
@@ -3619,7 +3655,24 @@ pub(crate) fn present(
         }
         return aside(p, &STEPPED_ASIDE);
     }
-    let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    let Some(inputs) = inputs else {
+        if generator == Generator::Dlss {
+            p.make_ahead(host, (size[0], size[1], format.0));
+        }
+        return aside(p, &NO_INPUTS);
+    };
+    // The first picture of the world, once a run: not shown. The title grades
+    // it before its exposure has measured anything, and it is white from edge
+    // to edge (254 to 255 of 255, with any upscaler, with and without
+    // generated frames, 24/12/2026); its next one is black, where its fade
+    // begins. The loading picture stays for the 30 ms.
+    static FIRST: AtomicBool = AtomicBool::new(true);
+    if FIRST.swap(false, Relaxed) && !std::env::var("LARP_FIRST_PICTURE").is_ok_and(|v| v.trim() == "1") {
+        tracing::info!("the world's first picture is not shown: the title makes it white (LARP_FIRST_PICTURE=1 shows it)");
+        p.anew = true;
+        p.earlier = None;
+        return true;
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {

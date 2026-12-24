@@ -4877,6 +4877,22 @@ pub(crate) fn compile(
     Ok(bytes.to_vec())
 }
 
+/// Compiles the layer's own programs the world's first frame needs (the
+/// depth planes' and the argument clamp's) on a thread of their own, once:
+/// 65 ms of that frame otherwise, on the threads recording it.
+pub(crate) fn compile_ahead() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-compile".into()).spawn(|| {
+            let _ = crate::indirect::own_pipeline();
+            let _ = plane_pass();
+            for steps in [None, Some(true), Some(false)] {
+                let _ = PlanePass::code(steps);
+            }
+        });
+    });
+}
+
 impl PlanePass {
     /// The root signature and pipeline for a twin of 16-bit steps (`steps`)
     /// or of floats and the depth format `format`.
@@ -4901,12 +4917,26 @@ impl PlanePass {
         pipeline
     }
 
-    fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
+    /// The code of the corners' program, or of a kind of twin's: compiled
+    /// once, for every depth format.
+    fn code(steps: Option<bool>) -> windows::core::Result<&'static [u8]> {
         use windows::core::s;
+        type Code = OnceLock<windows::core::Result<Vec<u8>>>;
+        static CORNERS: Code = OnceLock::new();
+        static PLANES: [Code; 2] = [const { OnceLock::new() }; 2];
+        let code = match steps {
+            None => CORNERS.get_or_init(|| compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))),
+            Some(steps) => PLANES[usize::from(steps)].get_or_init(|| {
+                compile(if steps { PLANE_STEPS } else { PLANE_FLOATS }, s!("plane"), s!("ps_5_1"))
+            }),
+        };
+        code.as_deref().map_err(Clone::clone)
+    }
+
+    fn make(steps: bool, format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
         let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-        let vs = compile(PLANE_CORNERS, s!("corner"), s!("vs_5_1"))?;
-        let source = if steps { PLANE_STEPS } else { PLANE_FLOATS };
-        let ps = compile(source, s!("plane"), s!("ps_5_1"))?;
+        let vs = Self::code(None)?;
+        let ps = Self::code(Some(steps))?;
         let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
@@ -4934,8 +4964,8 @@ impl PlanePass {
             let root = root_signature_from_params(device, &[param])?;
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
-                VS: code(&vs[..]),
-                PS: code(&ps[..]),
+                VS: code(vs),
+                PS: code(ps),
                 SampleMask: u32::MAX,
                 RasterizerState: D3D12_RASTERIZER_DESC {
                     FillMode: D3D12_FILL_MODE_SOLID,
@@ -4962,6 +4992,15 @@ impl PlanePass {
             Ok((root, pipeline))
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn the_planes_programs_compile_and_are_kept() {
+    let codes = [None, Some(true), Some(false)].map(|steps| PlanePass::code(steps).unwrap());
+    assert!(codes.iter().all(|code| code.starts_with(b"DXBC")));
+    assert_ne!(codes[1], codes[2]);
+    assert!(std::ptr::eq(codes[1], PlanePass::code(Some(true)).unwrap()));
 }
 
 /// Records into `list` the pass that draws `plane`, the twin of the depth

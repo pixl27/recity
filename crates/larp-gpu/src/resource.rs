@@ -2158,6 +2158,62 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     r.host.made.get().cloned()
 }
 
+/// The least of textures without a host copy that are made on several
+/// threads ([`make_together`]).
+const TOGETHER: usize = 4;
+
+/// Makes the host copies the title's barrier entries `named` are the first
+/// use of, on this thread and four more, when there are several: the title
+/// names the render targets of its world in one call at the world's first
+/// frame, and one after another they kept that frame 0.2 s, each waiting for
+/// the card to map it. Only targets the title's events do not fill; the
+/// entries find them made ([`hosted`]). `LARP_TEXTURES_TOGETHER=0`: one after
+/// another, as their entries come.
+pub(crate) fn make_together(named: impl Iterator<Item = This>) {
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mut waiting: Vec<usize> = Vec::new();
+    for this in named {
+        if host_waits(this) && !fills(&resource(this).desc) && !waiting.contains(&(this as usize)) {
+            let host = &resource(this).host;
+            if !host.evented.load(Relaxed) && !host.locked.load(Relaxed) {
+                waiting.push(this as usize);
+            }
+        }
+    }
+    if waiting.len() < TOGETHER || !*ON.get_or_init(|| std::env::var("LARP_TEXTURES_TOGETHER").map_or(true, |v| v.trim() != "0")) {
+        return;
+    }
+    let began = std::time::Instant::now();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        while let Some(&this) = waiting.get(next.fetch_add(1, Relaxed)) {
+            // (The title's call names it: it lives until the call returns.)
+            let _ = hosted(this as This, true);
+        }
+    };
+    std::thread::scope(|s| {
+        for _ in 0..4.min(waiting.len() - 1) {
+            // Refused a thread, the others do its part.
+            let _ = std::thread::Builder::new().name("larp-textures".into()).spawn_scoped(s, || {
+                use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+                // SAFETY: this thread's own priority; the title waits for it.
+                let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+                work();
+            });
+        }
+        work();
+    });
+    static SAID: AtomicU32 = AtomicU32::new(0);
+    if SAID.fetch_add(1, Relaxed) < 8 {
+        tracing::info!(
+            textures = waiting.len(),
+            ms = began.elapsed().as_millis() as u64,
+            "host copies of the textures a barrier call names made together (LARP_TEXTURES_TOGETHER; said eight times)"
+        );
+    }
+}
+
 /// A statement of the title's said the memory of texture `resource` written
 /// while it had no host copy (`crate::texevents` `feed`), or a slot made
 /// inside a submission's drain found it so (`crate::descriptor`
