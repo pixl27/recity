@@ -187,7 +187,7 @@ pub struct Region {
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
 pub(crate) struct Queued {
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: Source,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
@@ -199,6 +199,305 @@ pub(crate) struct Queued {
     /// ours (a slot of a [`Chunk`]), for the send to merge this copy with
     /// those it touches ([`merged`]); 0 for none.
     slot: usize,
+    /// The first and last of the announcements in it, by [`SEQ`].
+    first: u64,
+    last: u64,
+}
+
+/// The upload buffer a queued copy reads: its own reference to it, or, for a
+/// lane's block ([`Lane`]), its arena's, which keeps it until the submission
+/// that takes the copy has finished (`crate::staging`: an arena is let go
+/// only once nothing waits in it and its last submission has finished).
+pub(crate) struct Source {
+    buffer: std::mem::ManuallyDrop<ID3D12Resource>,
+    own: bool,
+}
+
+impl Source {
+    fn own(buffer: ID3D12Resource) -> Source {
+        Source { buffer: std::mem::ManuallyDrop::new(buffer), own: true }
+    }
+
+    /// Without a reference of its own (no call into the runtime, and none of
+    /// the count all the announcing threads would write).
+    fn of_arena(buffer: &ID3D12Resource) -> Source {
+        // SAFETY: a copy of the pointer that is never released (`own`), of an
+        // arena's buffer, which outlives the copy (the type's text).
+        Source { buffer: unsafe { std::mem::transmute_copy(buffer) }, own: false }
+    }
+
+    /// A reference to the buffer, for the caller to keep or let go.
+    pub(crate) fn into_inner(self) -> ID3D12Resource {
+        (*self.buffer).clone()
+    }
+}
+
+impl std::ops::Deref for Source {
+    type Target = ID3D12Resource;
+    fn deref(&self) -> &ID3D12Resource {
+        &self.buffer
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        if self.own {
+            // SAFETY: its own reference, let go once.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.buffer) };
+        }
+    }
+}
+
+/// Numbers the announcements in the order their copies must land: taken
+/// under the feed's lock or a lane's, ahead of the bytes' reading.
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// How many [`Lane`]s there are: more than the title's announcing threads
+/// (its draw-packet and recording workers, about 25), so that few share one.
+const LANES: usize = 32;
+/// The upload memory a lane cuts its pieces from, cut from the feed's arenas.
+const LANE_BLOCK: u64 = 64 << 10;
+/// A larger announcement goes the feed's own way.
+const LANE_PIECE_MOST: usize = 8 << 10;
+/// Sends in a row a lane's block is kept through with nothing cut from it.
+const LANE_IDLE_SENDS: u32 = 64;
+
+/// The announcements of one thread (or of a few: the threads take the lanes
+/// in turn), behind a lock no other announcing thread asks for. Under the
+/// feed's one lock the title's draw-packet jobs, seven or more at once and
+/// 6,400 announcements a frame, spent up to half their time waiting for each
+/// other (driving, 25/12). An announcement's bytes are read under its lane's
+/// lock, and a send takes every lane's lock before it takes from any
+/// ([`gather`]), so it finds whole copies, and no announcement it leaves
+/// behind is older than one it takes.
+#[repr(align(128))]
+struct Lane(Mutex<Held>);
+
+struct Held {
+    /// The feed's `cards_own`, kept here too.
+    cards_own: Vec<(usize, usize)>,
+    block: Option<LaneBlock>,
+    /// The arenas of blocks with no room left, whose copies the next send takes.
+    spent: Vec<usize>,
+    queued: Vec<Queued>,
+    /// Per [`Event`], copies queued and their bytes, since the last send.
+    counts: [u64; 2 * EVENTS],
+    counted: bool,
+}
+
+/// A lane's block of upload memory.
+struct LaneBlock {
+    buffer: ID3D12Resource,
+    offset: u64,
+    data: *mut u8,
+    arena: usize,
+    used: u64,
+    /// Cut from since the last send; and the sends since it last was.
+    fresh: bool,
+    idle: u32,
+}
+
+// SAFETY: the mapping is written under the lane's lock alone; D3D12 objects
+// are free-threaded.
+unsafe impl Send for LaneBlock {}
+
+static LANE: [Lane; LANES] = [const {
+    Lane(Mutex::new(Held {
+        cards_own: Vec::new(),
+        block: None,
+        spent: Vec::new(),
+        queued: Vec::new(),
+        counts: [0; 2 * EVENTS],
+        counted: false,
+    }))
+}; LANES];
+
+impl Lane {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// `LARP_HEAP_LANES=0`: every announcement under the feed's one lock, as
+/// before. 0 not read yet, 1 off, 2 on.
+static LANES_ON: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// `lanes=0|1` in `LARP_LIVE_FILE` ([`crate::live`]).
+pub(crate) fn live_lanes(on: bool) {
+    LANES_ON.store(1 + u8::from(on), Ordering::Relaxed);
+}
+
+fn lanes_on() -> bool {
+    match LANES_ON.load(Ordering::Relaxed) {
+        0 => {
+            let on = !std::env::var("LARP_HEAP_LANES").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+            let _ = LANES_ON.compare_exchange(0, 1 + u8::from(on), Ordering::Relaxed, Ordering::Relaxed);
+            on
+        }
+        v => v == 2,
+    }
+}
+
+/// This thread's lane.
+fn lane() -> &'static Lane {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local!(static MINE: usize = NEXT.fetch_add(1, Ordering::Relaxed) % LANES);
+    // (A thread at its end, its locals gone: any lane will do.)
+    &LANE[MINE.try_with(|&i| i).unwrap_or(0)]
+}
+
+/// What [`Held::cut`] made of an announcement.
+enum Cut {
+    Queued,
+    /// The lane needs another block.
+    NoRoom,
+    /// Bytes of the card's own are among it.
+    NotOurs,
+}
+
+impl Held {
+    /// Title bytes `[from, to)` of the heap (which begins at `start`) into
+    /// the lane's block, and their copy queued, under the lane's lock.
+    fn cut(&mut self, start: usize, from: usize, to: usize, event: Event) -> Cut {
+        if self.cards_own.iter().any(|&(a, b)| a < to && from < b) {
+            return Cut::NotOurs;
+        }
+        let len = (to - from) as u64;
+        let room = len.next_multiple_of(16);
+        let Some(block) = self.block.as_mut().filter(|b| b.used + room <= LANE_BLOCK) else { return Cut::NoRoom };
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let (offset, at) = (block.offset + block.used, (from - start) as u64);
+        // SAFETY: inside the block's mapping, cut for this piece here.
+        let data = unsafe { block.data.add(block.used as usize) };
+        block.used += room;
+        (block.fresh, block.idle) = (true, 0);
+        take(from, data, to - from);
+        match self.queued.last_mut() {
+            Some(prev)
+                if prev.last + 1 == seq
+                    && *prev.buffer == block.buffer
+                    && prev.offset + prev.len == offset
+                    && prev.at + prev.len == at =>
+            {
+                prev.len += len;
+                prev.last = seq;
+            }
+            _ => self.queued.push(Queued {
+                buffer: Source::of_arena(&block.buffer),
+                offset,
+                arena: Some(block.arena),
+                at,
+                len,
+                // (The block is counted in its arena, not its pieces.)
+                pieces: 0,
+                slot: 0,
+                first: seq,
+                last: seq,
+            }),
+        }
+        self.counts[2 * event as usize] += 1;
+        self.counts[2 * event as usize + 1] += len;
+        self.counted = true;
+        if !QUEUED.load(Ordering::Relaxed) {
+            QUEUED.store(true, Ordering::Release);
+        }
+        Cut::Queued
+    }
+}
+
+/// An announcement of title bytes `[from, to)`, all of them the heap's (which
+/// begins at `start`) and few, through this thread's lane. False: not taken,
+/// the feed's own way has it (bytes of the card's own among them, or no
+/// upload memory ready).
+fn lane_written(start: usize, from: usize, to: usize, event: Event) -> bool {
+    let lane = lane();
+    let cut = lane.lock().cut(start, from, to, event);
+    match cut {
+        Cut::Queued => return true,
+        Cut::NotOurs => return false,
+        Cut::NoRoom => {}
+    }
+    // The feed's lock is never asked for with a lane's held: a send holds the
+    // feed's and asks for the lanes'.
+    let Some(block) = new_block() else { return false };
+    let mut held = lane.lock();
+    if let Some(old) = held.block.replace(block) {
+        held.spent.push(old.arena);
+    }
+    matches!(held.cut(start, from, to, event), Cut::Queued)
+}
+
+/// A lane's next block, if the feed's arenas have room for it.
+fn new_block() -> Option<LaneBlock> {
+    let piece = feed().staging.cut(LANE_BLOCK).ok()?;
+    Some(LaneBlock { buffer: piece.buffer, offset: piece.offset, data: piece.data, arena: piece.arena?, used: 0, fresh: false, idle: 0 })
+}
+
+/// Under the feed's lock, for submission `number`: every copy queued, the
+/// feed's and the lanes', in the order announced; their upload memory taken
+/// by `number`.
+fn gather(feed: &mut Feed, number: u64) -> Vec<Queued> {
+    let mut lanes: [_; LANES] = std::array::from_fn(|i| LANE[i].lock());
+    wait_taken();
+    QUEUED.store(false, Ordering::Release);
+    let queued = std::mem::take(&mut feed.queued);
+    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+    let mut runs: Vec<Vec<Queued>> = Vec::with_capacity(LANES + 1);
+    if !queued.is_empty() {
+        runs.push(queued);
+    }
+    for held in &mut lanes {
+        let held = &mut **held;
+        for arena in held.spent.drain(..) {
+            feed.staging.taken(Some(arena), number);
+        }
+        if let Some(block) = &mut held.block {
+            if block.fresh {
+                feed.staging.sent(block.arena, number);
+                block.fresh = false;
+            } else {
+                block.idle += 1;
+                if block.idle > LANE_IDLE_SENDS {
+                    // (Its copies went with sends noted then.)
+                    feed.staging.taken(Some(block.arena), 0);
+                    held.block = None;
+                }
+            }
+        }
+        if !held.queued.is_empty() {
+            let next = Vec::with_capacity(held.queued.len());
+            runs.push(std::mem::replace(&mut held.queued, next));
+        }
+        if std::mem::take(&mut held.counted) {
+            for (i, n) in held.counts.iter_mut().enumerate() {
+                count(i, std::mem::take(n));
+            }
+        }
+    }
+    drop(lanes);
+    in_order(runs)
+}
+
+/// `runs`, each in the order announced, as one in that order.
+fn in_order(mut runs: Vec<Vec<Queued>>) -> Vec<Queued> {
+    if runs.len() < 2 {
+        return runs.pop().unwrap_or_default();
+    }
+    let mut out = Vec::with_capacity(runs.iter().map(Vec::len).sum());
+    let mut heads: Vec<(u64, std::vec::IntoIter<Queued>)> =
+        runs.into_iter().map(|run| (run.first().map_or(u64::MAX, |q| q.first), run.into_iter())).collect();
+    while let Some(k) = (0..heads.len()).min_by_key(|&k| heads[k].0) {
+        let (first, run) = &mut heads[k];
+        match run.next() {
+            Some(q) => out.push(q),
+            None => break,
+        }
+        match run.as_slice().first() {
+            Some(q) => *first = q.first,
+            None => drop(heads.swap_remove(k)),
+        }
+    }
+    out
 }
 
 /// The card buffer and what it is of.
@@ -376,18 +675,22 @@ impl Feed {
     /// chunk, and one without only into one without ([`slots_follow`]): a
     /// queued copy's bytes are in its slot whole, or it has none.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64, slot: usize) {
+        // (One a lane was given since lies between the two: not joined.)
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         if let Some(prev) = self.queued.last_mut()
+            && prev.last + 1 == seq
             && slots_follow(prev.slot, prev.len, slot, slot != 0 && self.scratch.starts_chunk(slot))
-            && prev.buffer == buffer
+            && *prev.buffer == buffer
             && let Some(merged_len) =
                 can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
         {
             prev.len = merged_len;
             prev.pieces += 1;
+            prev.last = seq;
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1, slot });
+        self.queued.push(Queued { buffer: Source::own(buffer), offset, arena, at, len, pieces: 1, slot, first: seq, last: seq });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -589,6 +892,16 @@ fn coalescing() -> bool {
         }
         on
     })
+}
+
+/// What keeps the lanes out: merging by slots ([`coalescing`]) and the
+/// diagnostics' model are of the feed's one lock.
+fn one_lock() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return true;
+    }
+    coalescing()
 }
 
 /// The copy pump's period where `LARP_COPY_PUMP` asks for it, read as
@@ -1072,7 +1385,7 @@ fn merged(queued: Vec<Queued>, slots: Slots, number: u64) -> Vec<Queued> {
     // The copies that would have gone up without the slots.
     let unslotted = unfolded(before, |a, b| {
         let (p, q) = (&queued[a], &queued[b]);
-        p.buffer == q.buffer
+        *p.buffer == *q.buffer
             && can_coalesce_span(p.arena, p.offset, p.at, p.len, p.pieces, q.arena, q.offset, q.at, q.len).is_some()
     });
     let mut out = Vec::with_capacity(sent.up.len());
@@ -1090,7 +1403,8 @@ fn merged(queued: Vec<Queued>, slots: Slots, number: u64) -> Vec<Queued> {
             }
             Up::Block(block, Piece { buffer, offset, arena, .. }) => {
                 bytes += block.len;
-                out.push(Queued { buffer, offset, arena, at: block.at, len: block.len, pieces: 1, slot: 0 });
+                let buffer = Source::own(buffer);
+                out.push(Queued { buffer, offset, arena, at: block.at, len: block.len, pieces: 1, slot: 0, first: 0, last: 0 });
             }
         }
     }
@@ -1385,6 +1699,11 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    if stop != 0 && len <= LANE_PIECE_MOST && address >= start && end <= stop && lanes_on() && !one_lock() {
+        if lane_written(start, address, end, event) {
+            return;
+        }
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -1480,7 +1799,13 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut feed = feed();
+    if feed.cards_own != joined {
+        for lane in &LANE {
+            lane.lock().cards_own.clone_from(&joined);
+        }
+        feed.cards_own = joined;
+    }
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -2463,7 +2788,7 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(*q.buffer == *r.buffer && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -2527,13 +2852,10 @@ fn take_queued_pieces<T>(
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer, slots) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        let queued = gather(&mut feed, number);
+        if queued.is_empty() {
             return None;
         }
-        wait_taken();
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let slots = take_slots(&mut feed);
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone(), slots)
@@ -2554,13 +2876,13 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 pub(crate) fn take_for_pump(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer, slots) = {
         let mut feed = feed();
-        if feed.queued.is_empty() || feed.queued.iter().any(|q| q.arena.is_none()) {
+        if feed.queued.iter().any(|q| q.arena.is_none()) {
             return None;
         }
-        wait_taken();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
+        let queued = gather(&mut feed, number);
+        if queued.is_empty() {
+            return None;
+        }
         let slots = take_slots(&mut feed);
         let heap = feed.heap.as_ref()?;
         (queued, heap.shadow.buffer.clone(), slots)
@@ -2576,15 +2898,15 @@ pub(crate) fn take_for_pump(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
+    // From the take to the send, as the copy pump (`Host::pump_heap`): else a
+    // pump that has taken earlier copies could send them after these.
+    let _order = crate::host::copy_order();
     let (queued, buffer, slots) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        if feed.queued.is_empty() {
+        let queued = gather(&mut feed, number);
+        if queued.is_empty() {
             return;
         }
-        wait_taken();
-        let queued = std::mem::take(&mut feed.queued);
-        take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let slots = take_slots(&mut feed);
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone(), slots)
@@ -2612,7 +2934,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
         if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+            crate::host::retire(q.buffer.into_inner());
         }
     }
 }
@@ -2620,6 +2942,90 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Threads write and announce ranges of one heap, some of them the same
+    /// ones in turn, while sends are taken: what the sends leave, applied in
+    /// order, is the heap.
+    #[test]
+    fn lanes_leave_the_heap_as_it_was_last_announced() {
+        use std::sync::atomic::AtomicUsize;
+        let Some(_) = crate::host::host() else { return };
+        const CELL: usize = 512;
+        const CELLS: usize = 256;
+        const THREADS: usize = 12;
+        // (Zeros are in no byte announced.)
+        let heap = vec![0u8; CELL * CELLS];
+        let start = heap.as_ptr() as usize;
+        let cells: Vec<Mutex<()>> = (0..CELLS).map(|_| Mutex::new(())).collect();
+        let (left, sends) = (AtomicUsize::new(THREADS), AtomicUsize::new(0));
+        // An arena of upload memory, for the lanes' blocks.
+        let arena = || {
+            let want = match feed().staging.cut(LANE_BLOCK) {
+                Err(want) => want,
+                Ok(piece) => {
+                    feed().staging.taken(piece.arena, 0);
+                    return;
+                }
+            };
+            let made = want.make().expect("upload memory");
+            let piece = feed().staging.cut_with(LANE_BLOCK, made).ok().expect("an arena holds a block");
+            feed().staging.taken(piece.arena, 0);
+        };
+        let mut card = vec![0u8; CELL * CELLS];
+        // Never finished: no arena is used again in the test.
+        let mut send = || {
+            let mut feed = feed();
+            let queued = gather(&mut feed, u64::MAX / 2);
+            drop(feed);
+            for q in &queued {
+                let mut data = std::ptr::null_mut();
+                // SAFETY: a live upload buffer; the copy's bytes are inside it, written before the send.
+                let bytes = unsafe {
+                    q.buffer.Map(0, None, Some(&mut data)).unwrap();
+                    std::slice::from_raw_parts(data.cast::<u8>().add(q.offset as usize), q.len as usize)
+                };
+                card[q.at as usize..][..bytes.len()].copy_from_slice(bytes);
+                // SAFETY: mapped above (the arena's own mapping stays).
+                unsafe { q.buffer.Unmap(0, None) };
+            }
+            assert!(queued.windows(2).all(|w| w[0].last < w[1].first), "not in the order announced");
+            sends.fetch_add(1, Ordering::Relaxed);
+        };
+        std::thread::scope(|scope| {
+            for thread in 0..THREADS {
+                let (cells, left, arena) = (&cells, &left, &arena);
+                scope.spawn(move || {
+                    let mut seed = 77 + thread as u64;
+                    let mut next = move || {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        (seed >> 33) as usize
+                    };
+                    for _ in 0..4000 {
+                        // Two cells in three are shared by all threads.
+                        let cell = if next() % 3 == 0 { thread * 4 + next() % 4 } else { 64 + next() % (CELLS - 64) };
+                        let (at, len) = (next() % (CELL / 2), 1 + next() % (CELL / 2));
+                        let from = start + cell * CELL + at;
+                        let _one = cells[cell].lock().unwrap();
+                        // SAFETY: inside the heap, its cell's lock held.
+                        unsafe { std::ptr::write_bytes(from as *mut u8, 1 + (next() % 255) as u8, len) };
+                        while !lane_written(start, from, from + len, Event::WriteBack) {
+                            arena();
+                        }
+                    }
+                    left.fetch_sub(1, Ordering::Release);
+                });
+            }
+            while left.load(Ordering::Acquire) != 0 {
+                send();
+            }
+        });
+        send();
+        assert!(sends.load(Ordering::Relaxed) > 2);
+        // SAFETY: the threads are done.
+        let heap = unsafe { std::slice::from_raw_parts(start as *const u8, CELL * CELLS) };
+        assert!(card == heap, "the card's bytes are not the heap's");
+        assert!(LANE.iter().all(|l| l.lock().queued.is_empty()));
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();

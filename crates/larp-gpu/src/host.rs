@@ -927,6 +927,18 @@ mod copy_engine_bench;
 #[cfg(all(test, windows))]
 mod present_queue_bench;
 
+/// Whether [`Host::copy_send_refs`] plans in one pass
+/// ([`copy_stream::latest`]); `plan=0|1` in `LARP_LIVE_FILE`.
+static PLAN_ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+fn plan_once() -> bool {
+    PLAN_ONCE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn live_plan(on: bool) {
+    PLAN_ONCE.store(on, Ordering::Relaxed);
+}
+
 /// `copies` with every byte written once: by the last copy, in the order
 /// taken, that writes it (it holds the latest bytes). A copy part of whose
 /// bytes later copies write keeps only its other bytes, as copies of their
@@ -1546,6 +1558,20 @@ pub(crate) fn copy_line(frames: f64) {
 /// ([`Host::behind_copies`]).
 static COPY_ORDER: Mutex<()> = Mutex::new(());
 
+/// [`COPY_ORDER`], held from a take of the fed heap's copies to their send:
+/// two sends of them reach the copy queue in the order they were taken.
+pub(crate) fn copy_order() -> std::sync::MutexGuard<'static, ()> {
+    COPY_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The copy pump's period, microseconds; 0: it rests.
+static PUMP_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `pump=<microseconds>|0` in `LARP_LIVE_FILE` ([`crate::live`]).
+pub(crate) fn live_pump(us: u64) {
+    PUMP_US.store(us, Ordering::Relaxed);
+}
+
 /// The copy pump's sends and the fed heap's copies they carried, since the
 /// last line ([`copy_line`]).
 static PUMPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
@@ -1561,15 +1587,21 @@ static PUMPED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::A
 /// last send only. Started once, when the fed heap is made.
 pub(crate) fn start_copy_pump() {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    let Some(us) = std::env::var("LARP_COPY_PUMP").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&us| us >= 200)
-    else {
+    let us = std::env::var("LARP_COPY_PUMP").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&us| us >= 200);
+    // (Resting, for a run whose live file may ask for it.)
+    if us.is_none() && std::env::var_os("LARP_LIVE_FILE").is_none() {
         return;
-    };
+    }
+    let us = us.unwrap_or(0);
+    PUMP_US.store(us, Ordering::Relaxed);
     ONCE.call_once(|| {
         let spawned = std::thread::Builder::new().name("larp-copypump".into()).spawn(move || {
-            let every = std::time::Duration::from_micros(us);
             loop {
-                std::thread::sleep(every);
+                let us = PUMP_US.load(Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_micros(if us == 0 { 50_000 } else { us }));
+                if us == 0 {
+                    continue;
+                }
                 if !crate::heapfeed::queued() {
                     continue;
                 }
@@ -10076,6 +10108,15 @@ impl Host {
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some());
+        // (Ahead of the lock below, which the tiles' send takes too: its queue
+        // goes behind the copies sent, `Host::behind_copies`.)
+        if !pieces.is_empty() {
+            crate::sparse::send(self);
+            self.copies_behind_tiles();
+        }
+        // From the take to the send, as the copy pump ([`Host::pump_heap`]):
+        // else a pump that has taken earlier copies could send them after these.
+        let order = copy_order();
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
@@ -10083,10 +10124,6 @@ impl Host {
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
-            if !pieces.is_empty() {
-                crate::sparse::send(self);
-                self.copies_behind_tiles();
-            }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
                 copies.push(CopyRef {
@@ -10129,6 +10166,7 @@ impl Host {
                 }
             }
             self.copy_send_refs(number, &copies);
+            drop(order);
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -10150,7 +10188,7 @@ impl Host {
                 for q in queued {
                     if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                        retired_up.push(q.buffer.into_inner());
                     }
                 }
             }
@@ -10383,6 +10421,9 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        if crate::perf_flags::opt_copy_trim() && crate::perf_flags::opt_copy_batch() && plan_once() {
+            return self.copy_send_latest(number, copies);
+        }
         let kept;
         let copies = match crate::perf_flags::opt_copy_trim().then(|| trimmed(copies)).flatten() {
             Some(t) => {
@@ -10492,6 +10533,47 @@ impl Host {
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
             COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// [`Host::copy_send_refs`] with every byte sent once, planned in one
+    /// pass ([`copy_stream::latest`]): one list, no barrier inside it.
+    fn copy_send_latest(&self, number: u64, copies: &[CopyRef<'_>]) {
+        let Some((lease, list)) = self.copy_list() else {
+            fail(format_args!("no list for the copy queue"));
+        };
+        let info = |i: usize| {
+            let c = &copies[i];
+            (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
+        };
+        let mut local = [0u64; 2 * COPY_CLASSES];
+        // SAFETY: `list` is open on this thread's copy allocator; the caller
+        // keeps the buffers alive until `number` has finished; what is
+        // emitted is inside the copies given, no byte of it written twice.
+        let sent = unsafe {
+            crate::submitzones::host(|| -> windows::core::Result<()> {
+                copy_stream::latest(copies.len(), info, |i, at, len| {
+                    let c = &copies[i];
+                    list.CopyBufferRegion(c.to, at, c.from, c.offset + (at - c.at), len);
+                    local[2 * c.class as usize] += 1;
+                    local[2 * c.class as usize + 1] += len;
+                });
+                list.Close()?;
+                self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                Ok(())
+            })
+        };
+        if let Err(e) = sent {
+            fail(format_args!("copies could not be sent on the copy queue ({e})"));
+        }
+        keep_copy(number, (lease, list));
+        for (idx, val) in local.into_iter().enumerate() {
+            if val != 0 {
+                COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
+            }
+        }
+        COPY_COUNTS[COPY_RUN_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     }
 
     /// Signals [`Host::copy_fence`] once behind any unsignalled copy-queue
@@ -13156,6 +13238,13 @@ impl Host {
     pub(crate) fn signal_own(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // SAFETY: our queue and the caller's fence.
         unsafe { self.queues[crate::queues::GRAPHICS].Signal(fence, value) }
+    }
+
+    /// The graphics queue runs nothing sent to it from here on before `fence`
+    /// has `value` (`crate::dlssfg`, behind its compute queue).
+    pub(crate) fn wait_own(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: our queue and the caller's fence, whose signal is on another queue.
+        unsafe { self.queues[crate::queues::GRAPHICS].Wait(fence, value) }
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a

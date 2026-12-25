@@ -125,3 +125,65 @@ fn copy_engine_small_against_large_copies() {
         }
     }
 }
+
+/// The CPU's time to record copies like a driving frame's (350 to a list),
+/// by the order they come in and what they are aligned to.
+#[test]
+#[ignore = "a measurement on the PC's D3D12 hardware adapter"]
+fn copy_engine_recording() {
+    // SAFETY: the default adapter; every object outlives its use.
+    unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+        let device = device.unwrap();
+        let to = buffer(&device, D3D12_HEAP_TYPE_DEFAULT, 190 << 20, D3D12_RESOURCE_STATE_COMMON);
+        let ups: Vec<_> = (0..8).map(|_| buffer(&device, D3D12_HEAP_TYPE_UPLOAD, 4 << 20, D3D12_RESOURCE_STATE_GENERIC_READ)).collect();
+        let kind = D3D12_COMMAND_LIST_TYPE_COPY;
+        let mut seed = 3u64;
+        let mut rand = |m: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % m
+        };
+        for (name, grouped, align, most, sources) in [
+            ("sorted by place, 8 sources", false, 16, 4000, 8),
+            ("by source, then place", true, 16, 4000, 8),
+            ("one source", false, 16, 4000, 1),
+            ("aligned to 256", true, 256, 4000, 8),
+            ("lengths aligned to 256 too", true, 512, 3840, 8),
+            ("under 256 bytes", true, 16, 256, 8),
+        ] {
+            let mut v: Vec<(usize, u64, u64, u64)> = (0..350)
+                .map(|_| {
+                    let len = if align == 512 { (1 + rand(most / 256)) * 256 } else { 16 + rand(most) / 4 * 4 };
+                    (rand(sources) as usize, rand((180 << 20) / align) * align, rand((3 << 20) / align) * align, len)
+                })
+                .collect();
+            v.sort_by_key(|c| if grouped { (c.0, c.1) } else { (0, c.1) });
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
+            list.Close().unwrap();
+            let (mut copy, mut close, mut reset) = (0.0, 0.0, 0.0);
+            let rounds = 400;
+            for round in 0..rounds + 20 {
+                let t = Instant::now();
+                allocator.Reset().unwrap();
+                list.Reset(&allocator, None).unwrap();
+                let r = t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                for &(s, at, off, len) in &v {
+                    list.CopyBufferRegion(&to, at, &ups[s], off, len);
+                }
+                let c = t.elapsed().as_secs_f64();
+                let t = Instant::now();
+                list.Close().unwrap();
+                if round >= 20 {
+                    copy += c;
+                    close += t.elapsed().as_secs_f64();
+                    reset += r;
+                }
+            }
+            let us = |s: f64| s * 1e6 / rounds as f64;
+            println!("{name}: {:.3} us a copy, close {:.1} us, reset {:.1} us", us(copy) / 350.0, us(close), us(reset));
+        }
+    }
+}

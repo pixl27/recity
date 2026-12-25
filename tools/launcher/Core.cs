@@ -9,6 +9,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 
 namespace LarpLauncher;
@@ -24,6 +25,18 @@ public sealed class Config
     public string DataDir { get; set; } = Path.Combine(AppContext.BaseDirectory, "data");
     public string CacheDir { get; set; } = Path.Combine(AppContext.BaseDirectory, "cache");
     public string LogDir { get; set; } = Path.Combine(AppContext.BaseDirectory, "logs");
+    /// <summary>
+    /// What draws the game: "larp" (every call of the console translated) or "hustler" (CoinTosser's native PC
+    /// renderer with ReCity's frame generator, Reflex and pacing in its hustler_game.dll). Both read the same
+    /// saves and the same settings.ini.
+    /// </summary>
+    public string Engine { get; set; } = "larp";
+    /// <summary>
+    /// Hustler's folder, set up by its own PLAY.cmd: bin\hustler_vi.exe and bin\render.pack are made there from
+    /// the player's copy. Windows keeps half of the compiled pipelines by the program's path: moving the folder
+    /// compiles them all again.
+    /// </summary>
+    public string HustlerDir { get; set; } = Path.Combine(AppContext.BaseDirectory, "hustler");
     public string Console { get; set; } = "series-s";
     /// <summary>sdl: every pad SDL3 knows (Xbox, PlayStation, Switch Pro); xinput: Xbox pads only.</summary>
     public string Pads { get; set; } = "sdl";
@@ -65,6 +78,18 @@ public sealed class Config
     /// <summary>Ask GitHub for the latest release when the window opens (Updater).</summary>
     public bool CheckUpdates { get; set; } = true;
 
+    /// <summary>A switch of <see cref="Env"/> the window shows as on or off: on for `1`, `on`, `true` or `yes`.</summary>
+    public bool SwitchOn(string name) =>
+        Switches().Any(e => e.Key == name && e.Value.ToLowerInvariant() is "1" or "on" or "true" or "yes");
+    /// <summary>A switch's value, empty where <see cref="Env"/> has none.</summary>
+    public string Switch(string name) => Switches().FirstOrDefault(e => e.Key == name).Value ?? "";
+    public void SetSwitch(string name, string value)
+    {
+        foreach (var key in Env.Keys.Where(k => k.Trim().ToUpperInvariant() == name).ToList()) Env.Remove(key);
+        Env[name] = JsonSerializer.SerializeToElement(value);
+        Save();
+    }
+
     /// <summary>The Env entries as the game gets them: names starting with LARP_, in capitals, with a value.</summary>
     public List<KeyValuePair<string, string>> Switches()
     {
@@ -96,6 +121,9 @@ public sealed class Config
     /// <summary>The game executable: ReCityGame.exe, or larp.exe in a folder built before the rename.</summary>
     public string LarpExe => File.Exists(Path.Combine(LarpDir, Game.ExeName)) || !File.Exists(Path.Combine(LarpDir, "larp.exe"))
         ? Path.Combine(LarpDir, Game.ExeName) : Path.Combine(LarpDir, "larp.exe");
+    [JsonIgnore] public string HustlerExe => Path.Combine(HustlerDir, "bin", "hustler_vi.exe");
+    [JsonIgnore] public bool HustlerReady => File.Exists(HustlerExe) && File.Exists(Path.Combine(HustlerDir, "bin", "render.pack"));
+    [JsonIgnore] public bool Hustler => Engine == "hustler" && HustlerReady;
     public string GameExe => Path.Combine(GameDir, "game_scarlett_master.exe");
     public string SettingsFile => Path.Combine(DataDir, "7952987A", "settings.ini");
 
@@ -307,7 +335,7 @@ public sealed class Choices
     public static readonly string[] MoreKeys =
     {
         "frame_pacing", "upscaler_sharpening", "texture_detail", "vignette", "first_person", "weather_fix",
-        "pedestrian_density", "traffic_density", "object_detail_distance",
+        "pedestrian_density", "traffic_density", "object_detail_distance", "motion_blur",
     };
     public static readonly string[] MenuKeys = { "controls", "prompts" };
     /// <summary>
@@ -374,7 +402,7 @@ public sealed class Choices
         {
             // 40 and 60 break the picture (blocky shadows, golden hair; run f40 of 06/12): back to 30.
             Fps = ini.Get("frame_rate") is "40" or "60" ? "30" : ini.Get("frame_rate"),
-            Fg = V("frame_generation", "off") == "off" ? "off" : V("frame_generator", "fsr") == "dlss" ? "dlss" : "fsr",
+            Fg = V("frame_generation", "off") == "off" ? "off" : V("frame_generator", "fsr") switch { "dlss" => "dlss", "mvfg" => "mvfg", _ => "fsr" },
             Vsync = V("vsync", "off") == "on",
             Reflex = V("reflex", "on"),
             // The title's own output is 4K; every measured run here was at the screen's 1080p.
@@ -416,7 +444,7 @@ public sealed class Choices
         foreach (var key in MenuKeys.Where(moreChanged.Contains)) menu.Set(key, more[key] == "auto" ? null : more[key]);
         menu.Save();
         var others = string.Join(", ", MoreKeys.Concat(MenuKeys).Where(moreChanged.Contains).Select(k => $"{k} {more[k]}"));
-        Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}{(Fg is "dlss" or "xess" ? " " + Times : "")}, vsync {Vsync}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}{(others.Length > 0 ? "; changed here: " + others : "")}");
+        Log.Line($"settings.ini: frame_rate {Fps}, frame generation {Fg}{(Fg is "dlss" or "xess" or "mvfg" ? " " + Times : "")}, vsync {Vsync}, reflex {Reflex}, resolution {Res}, upscaler {Upscaler} {Mode}{(others.Length > 0 ? "; changed here: " + others : "")}");
     }
 }
 
@@ -810,7 +838,9 @@ public static class Checks
         var heap = NvHeap.Last;
         var list = new List<Check>
         {
-            new("Game engine", File.Exists(c.LarpExe), c.LarpExe, true),
+            new("Game engine", File.Exists(c.LarpExe), c.LarpExe, !c.Hustler),
+            new("Hustler", c.HustlerReady, c.HustlerExe, false,
+                $"set Hustler up with its PLAY.cmd in {c.HustlerDir}"),
             new("Game", File.Exists(c.GameExe), c.GameExe, true),
             new("Replacement shaders", Directory.Exists(replace), replace, true),
             new("Runtime D3D12", File.Exists(Path.Combine(c.LarpDir, "D3D12", "D3D12Core.dll")), Path.Combine(c.LarpDir, "D3D12"), true),
@@ -839,11 +869,18 @@ public static class Game
     /// <summary>The game executable's name since ReCity's rename (it was larp.exe).</summary>
     public const string ExeName = "ReCityGame.exe";
 
-    public static Process[] Running() => Process.GetProcessesByName("ReCityGame").Concat(Process.GetProcessesByName("larp")).Where(p =>
+    /// <summary>Hustler's folder, whose hustler_vi.exe counts as the game too.</summary>
+    public static string HustlerDir = "";
+
+    public static Process[] Running() =>
+        Under(Process.GetProcessesByName("ReCityGame").Concat(Process.GetProcessesByName("larp")), Dir)
+            .Concat(Under(Process.GetProcessesByName("hustler_vi"), HustlerDir)).ToArray();
+
+    static IEnumerable<Process> Under(IEnumerable<Process> found, string dir) => found.Where(p =>
     {
-        try { return Dir.Length == 0 || (p.MainModule?.FileName ?? "").StartsWith(Dir, StringComparison.OrdinalIgnoreCase); }
+        try { return dir.Length == 0 || (p.MainModule?.FileName ?? "").StartsWith(dir, StringComparison.OrdinalIgnoreCase); }
         catch { return false; }
-    }).ToArray();
+    });
 
     /// <summary>
     /// Starts larp through cmd, which writes its output to the log files: the game does not depend on the
@@ -862,12 +899,14 @@ public static class Game
 
         var cmd = Environment.GetEnvironmentVariable("ComSpec") ?? @"C:\Windows\System32\cmd.exe";
         var budget = c.StreamBudgetMb > 0 ? $" --stream-budget {c.StreamBudgetMb}" : "";
-        var line = $"\"\"{c.LarpExe}\" run \"{c.GameExe}\" --execute --console {c.Console}{budget} 1>\"{log}\" 2>\"{err}\"\"";
+        var line = c.Hustler
+            ? $"\"\"{c.HustlerExe}\" -skipToIIS 1>\"{log}\" 2>\"{err}\"\""
+            : $"\"\"{c.LarpExe}\" run \"{c.GameExe}\" --execute --console {c.Console}{budget} 1>\"{log}\" 2>\"{err}\"\"";
         var psi = new ProcessStartInfo(cmd, "/d /s /c " + line)
         {
             UseShellExecute = false,
             CreateNoWindow = true,
-            WorkingDirectory = c.LarpDir,
+            WorkingDirectory = c.Hustler ? c.HustlerDir : c.LarpDir,
         };
         foreach (var key in psi.Environment.Keys.Where(k => k.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)).ToList())
             psi.Environment.Remove(key);
@@ -880,6 +919,20 @@ public static class Game
         psi.Environment["LARP_LOG"] = "info";
         // Named at every start, so the switch here decides and not what Alt+Enter left in the menu's file.
         psi.Environment["LARP_DISPLAY_MODE"] = c.Fullscreen ? "borderless" : "windowed";
+        if (c.Hustler)
+        {
+            // Its own caches: the two never read each other's. What larp takes on its command line it takes here.
+            psi.Environment["LARP_CACHE_DIR"] = Path.Combine(c.HustlerDir, "cache");
+            psi.Environment["LARP_MODS_DIR"] = StreetLaw.Dir(c.LarpDir);
+            psi.Environment["LARP_CONSOLE"] = c.Console;
+            psi.Environment["LARP_PC_DLSS"] = "1";
+            if (c.StreamBudgetMb > 0) psi.Environment["LARP_STREAM_BUDGET_MB"] = c.StreamBudgetMb.ToString(CultureInfo.InvariantCulture);
+            if (c.PerfPanel) psi.Environment["LARP_PERF_OVERLAY"] = "1";
+            foreach (var w in CardPace.Switches(c.CardPace)) psi.Environment[w.Key] = w.Value;
+            Log.Line($"start: {c.HustlerExe}; stream budget {c.StreamBudgetMb}; perf panel {c.PerfPanel}; full screen {c.Fullscreen}; card pace {c.CardPace}; switches from launcher.json: {(extra.Count == 0 ? "none" : string.Join(", ", extra.Select(e => $"{e.Key}={e.Value}")))}; log {err}");
+            using var h = Process.Start(psi) ?? throw new InvalidOperationException("cmd does not start");
+            return err;
+        }
         // xinput: SDL3 looked for in a folder without it, so larp reads Xbox pads through XInput.
         if (c.Pads == "xinput") psi.Environment["LARP_SDL_PATH"] = Path.Combine(c.LarpDir, "sans-sdl");
         if (c.PerfPanel) psi.Environment["LARP_PERF_OVERLAY"] = "1";

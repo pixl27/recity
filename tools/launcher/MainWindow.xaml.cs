@@ -54,6 +54,7 @@ public partial class MainWindow : Window
         AskGameDir();
         Log.Dir = config.LogDir;
         Game.Dir = config.LarpDir;
+        Game.HustlerDir = config.HustlerDir;
         ini = Ini.Open(config.SettingsFile);
         // The full screen switch was a settings.ini line of earlier builds: its choice is kept.
         if (ini.Get("fullscreen") is "on" or "off") { config.Fullscreen = ini.Get("fullscreen") == "on"; config.Save(); }
@@ -295,29 +296,37 @@ public partial class MainWindow : Window
         syncs.Add(LawParts);
 
         // Performance
-        Row(RowFps, "Frame rate limit", "What the game aims for. 30 is the stable choice; 40 and 60 break the picture.",
+        Row(RowEngine, "Engine", "What draws the game. Hustler, written for the PC, is faster: 29.5 game fps driving against 22.5 for larp, and the world in about 70 s instead of 140 (same route, RTX 3060 Ti, 25/12). larp stays as the other choice. Takes effect at the next start.",
+            Seg(() => config.Engine, v => { config.Engine = v; config.Save(); Refresh(); }, null,
+                ("larp", "larp", true, "Every graphics call of the console translated for the PC"),
+                ("hustler", "Hustler", config.HustlerReady, config.HustlerReady
+                    ? "CoinTosser's renderer written for the PC, with ReCity's frame generator, Reflex and pacing"
+                    : $"Needs Hustler set up with its PLAY.cmd in {config.HustlerDir} (bin\\hustler_vi.exe and bin\\render.pack), with ReCity's hustler_game.dll")));
+        Row(RowFps, "Frame rate limit", "What the game aims for. 120 lets it run as fast as the PC allows; 40 and 60 break the picture.",
             Seg(() => c.Fps, v => { c.Fps = v; Keep(); }, null, ("30", "30", true, ""),
                 ("40", "40", false, "Disabled: the game drops to about 23 fps and draws blocky shadows"),
                 ("60", "60", false, "Disabled: same mode as 40"),
+                ("120", "120", true, "No real cap: above 30 when the scene is light"),
                 ("default", "Game", true, "The game's own value")));
-        Row(RowFg, "Frame generation", "Pictures made between two of the game's. DLSS and XeSS give the same frame rate and delay; XeSS costs the card a little less. Takes effect at the next start.",
+        Row(RowFg, "Frame generation", "Pictures made between two of the game's. larp: ReCity's own generator, sharpest when driving, no flickering shadow under the car, and the cheapest for the card. DLSS and XeSS give the same frame rate and delay. Takes effect at the next start.",
             Seg(() => c.Fg, v => { c.Fg = v; FgEnabled(); Keep(); }, fgButtons,
                 ("off", "Off", true, ""),
                 ("fsr", "FSR", true, "AMD FSR frame generation: one generated picture per game picture, works on any card"),
                 ("dlss", "DLSS", dlssFg, dlssFg ? "DLSS Frame Generation, also on RTX 20 and 30 cards through dlssg_sm86"
                     : "Needs dlssg_sm86 beside larp.exe; missing " + string.Join(", ", DlssFg.Missing(config.LarpDir))),
                 ("xess", "XeSS", xessFg, xessFg ? "Intel XeSS frame generation through the same proxy (dlssg_sm86): softer edges in fast turns"
-                    : "Needs dlssg_sm86 and its xefg folder beside larp.exe")));
+                    : "Needs dlssg_sm86 and its xefg folder beside larp.exe"),
+                ("mvfg", "larp", true, "ReCity's generator (MVFG). Measured driving: its pictures keep 75-99 % of the game's detail (XeSS 53-79 %), no flicker under the car, 1.5 ms of card per game picture at 3x instead of 2.05")));
         // A file's 5x or 6x (DLSS only) is larp's menu's: shown here only when the file has it.
         var times = new List<(string, string, bool, string)>
         {
             ("2x", "2x", true, "One generated picture per game picture"),
             ("3x", "3x", true, "Two generated pictures: smoother, a few ms more delay"),
             ("4x", "4x", true, "Three generated pictures: smoothest, about 10 ms more delay than 2x"),
-            ("auto", "Auto", true, "larp picks while you play: 4x when the game falls under 20 fps, 3x above 24.5"),
+            ("auto", "Auto", true, "Picked while you play. ReCity's generator: 4x under 23.5 game fps, 3x above 26; DLSS and XeSS: 4x under 20, 3x above 24.5. With Hustler, by the screen: on 100 Hz, 4x up to 25, 3x up to 40, 2x above"),
         };
         if (c.Times is "5x" or "6x") times.Add((c.Times, c.Times, true, "Set in the file: DLSS only"));
-        Row(RowTimes, "Frame generation multiplier", "For DLSS and XeSS; FSR always makes one. Higher looks smoother and adds a little controller delay.",
+        Row(RowTimes, "Frame generation multiplier", "For larp, DLSS and XeSS; FSR always makes one. Higher looks smoother and adds a little controller delay.",
             Seg(() => c.Times, v => { c.Times = v; Keep(); }, timesButtons, times.ToArray()));
         // The held choices (1 to 4) are larp's menu's: shown here only when the file has one.
         var held = c.More("frame_pacing") is "1" or "2" or "3" or "4" ? c.More("frame_pacing") : "";
@@ -357,6 +366,15 @@ public partial class MainWindow : Window
             Seg(() => c.Upscaler, v => { c.Upscaler = v; FgEnabled(); Keep(); }, null, ("dlss", "DLSS", true, ""), ("fsr", "FSR", true, ""), ("off", "Game", true, "The game's own upscaler (2/3 size)")));
         Row(RowMode, "Upscaler quality", "Render size: Performance is half of each side.",
             Seg(() => c.Mode, v => { c.Mode = v; Keep(); }, null, ("quality", "Quality", true, ""), ("balanced", "Balanced", true, ""), ("performance", "Performance", true, ""), ("ultra performance", "Ultra perf.", true, "")));
+        // Three models of one library: K and M upscale (LARP_DLSS_PRESET), Ray Reconstruction cleans the light too (LARP_RR).
+        Row(RowRr, "DLSS model", "Sharp: the most detail, clean behind a moving car. Ray Reconstruction also cleans reflections but costs 2 ms more of card per game picture and softens the picture. Takes effect at the next start.",
+            Seg(() => config.SwitchOn("LARP_RR") ? "rr" : config.Switch("LARP_DLSS_PRESET").ToUpperInvariant() is "M" or "13" ? "m" : "k",
+                v => { config.SetSwitch("LARP_RR", v == "rr" ? "1" : "0"); config.SetSwitch("LARP_DLSS_PRESET", v == "k" ? "K" : "M"); }, null,
+                ("k", "Fast", true, "Preset K: 1.15 ms of card a picture, 29.3 game fps on the scene measured; grain on the road behind the car, mostly at night"),
+                ("m", "Sharp", true, "Preset M: 3.1 ms of card, 27.8 game fps on the same scene; the most detail, no grain behind the car"),
+                ("rr", "Ray Reconstruction", true, "5.1 ms of card, 26.2 game fps on the same scene; cleanest light and reflections, a little less detail")));
+        Row(RowBlur, "Motion blur", "The game's own. It is made for 25 game pictures a second: with frame generation it smears the road and the walls without smoothing anything. Takes effect at the next start.",
+            MoreSwitch("motion_blur", v => v != "off", on => on ? "default" : "off"));
         Row(RowSharp, "Upscaler sharpening", "Sharpening of the upscaled picture: FSR's own, or NVIDIA Image Scaling with DLSS.",
             More("upscaler_sharpening", null, ("default", "Auto", true, "larp's value"), ("off", "Off", true, ""), ("0.3", "0.3", true, ""), ("0.5", "0.5", true, ""), ("0.8", "0.8", true, "")));
         Row(RowTextures, "Texture detail", "One step down removes about three quarters of the memory of near textures: for a card whose memory fills up (VRAM line of the F9 panel).",
@@ -384,6 +402,7 @@ public partial class MainWindow : Window
             Seg(() => config.StreamBudgetMb.ToString(), v => { config.StreamBudgetMb = int.Parse(v); config.Save(); }, null,
                 ("0", "Auto", true, "larp's choice: categories at a third of the card's memory"),
                 ("3000", "3000 MB", true, "More detail kept, more card memory"),
+                ("3500", "3500 MB", true, "17 % more textures kept than at 3000; an 8 GB card stayed within its budget in a short test"),
                 ("4000", "Game", true, "The game's own categories (3977 MB in all): for cards with 10 GB or more")));
 
         // Controller
@@ -468,10 +487,11 @@ public partial class MainWindow : Window
             if ((string)b.Tag == "fsr") b.IsEnabled = c.Upscaler != "off";
             else if ((string)b.Tag == "dlss") b.IsEnabled = c.Upscaler != "off" && dlssFg;
             else if ((string)b.Tag == "xess") b.IsEnabled = c.Upscaler != "off" && xessFg;
+            else if ((string)b.Tag == "mvfg") b.IsEnabled = c.Upscaler != "off";
         if ((c.Upscaler == "off" && c.Fg != "off") || (c.Fg == "dlss" && !dlssFg) || (c.Fg == "xess" && !xessFg))
             fgButtons.First(b => (string)b.Tag == "off").IsChecked = true;
         // The multiplier is DLSS's and XeSS's; its value stays as it is for the others.
-        foreach (var b in timesButtons) b.IsEnabled = c.Fg is "dlss" or "xess" && c.Upscaler != "off";
+        foreach (var b in timesButtons) b.IsEnabled = c.Fg is "dlss" or "xess" or "mvfg" && c.Upscaler != "off";
         // The pacing of generated pictures means nothing without them; its value stays as it is.
         foreach (var b in pacingButtons) b.IsEnabled = c.Fg != "off" && c.Upscaler != "off";
     }
@@ -482,7 +502,7 @@ public partial class MainWindow : Window
         var parts = new List<string>
         {
             c.Fps == "default" ? "Game FPS" : $"{c.Fps} FPS",
-            c.Upscaler == "off" ? "No FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => $"DLSS FG {Times()}", "xess" => $"XeSS FG {Times()}", _ => "No FG" },
+            c.Upscaler == "off" ? "No FG" : c.Fg switch { "fsr" => "FSR FG 2x", "dlss" => $"DLSS FG {Times()}", "xess" => $"XeSS FG {Times()}", "mvfg" => $"larp FG {Times()}", _ => "No FG" },
             c.Upscaler == "off" ? "Game upscaler" : $"{c.Upscaler.ToUpperInvariant()} {ModeName()}",
             c.Res == "default" ? "Game resolution" : c.Res.Replace("x", "×"),
         };

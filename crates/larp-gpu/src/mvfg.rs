@@ -30,16 +30,27 @@ use crate::host::transition;
 
 const SOURCE: &str = include_str!("mvfg.hlsl");
 
+/// The shader's text; in tests, that of the file `LARP_MVFG_SOURCE` names.
+fn source() -> std::borrow::Cow<'static, str> {
+    #[cfg(test)]
+    if let Some(text) = std::env::var_os("LARP_MVFG_SOURCE").and_then(|path| std::fs::read_to_string(path).ok()) {
+        return text.into();
+    }
+    SOURCE.into()
+}
+
 /// The most frames generated to one of the title's.
 pub(crate) const MOST: u32 = 5;
 
 /// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
 
-/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
-/// u9 (the output).
-const TABLE: u32 = 16;
-const SRVS: u32 = 6;
+/// Descriptors in one generated frame's table: t0-t5, t6-t9 (both pictures softened and more so), then u0 (dilated
+/// motion), u1 (keys), u2-u8 (the levels), u9 (the output), u10 (the frame before its last pass), u11 and u12 (this
+/// picture softened, being made), u13 (the frame before's dilated motion).
+const TABLE: u32 = 24;
+const SRVS: u32 = 10;
+const OUTPUT: u32 = SRVS + 9;
 
 /// Tables in our heap, used as a ring: each lasts until its list has run.
 const TABLES: u32 = 96;
@@ -56,15 +67,18 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
-const PASSES: usize = 8;
+const SOFT: usize = 8;
+const WIDE: usize = 9;
+const FINISH: usize = 10;
+const MARK: usize = 11;
+const PASSES: usize = 12;
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
-const F_HDR: u32 = 2;
 const F_SHOW_B: u32 = 4;
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
-/// (nogap, noedge, noshade, nocore, noboth, nofringe), and `mvflip` for vectors that point the other way.
+/// (nogap, noedge, noshade, nocore, nofinish, nostill, nofringe), and `mvflip` for vectors that point the other way.
 fn switches() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
@@ -76,8 +90,9 @@ fn switches() -> u32 {
                 "noedge" => 16,
                 "noshade" => 32,
                 "nocore" => 64,
-                "noboth" => 128,
                 "mvflip" => 256,
+                "nofinish" => 512,
+                "nostill" => 1024,
                 "nofringe" => 0x8000_0000,
                 _ => 0,
             };
@@ -127,7 +142,7 @@ pub(crate) struct Frame<'a> {
     pub reset: bool,
 }
 
-/// The root signature, the pipelines and the heap, made once for the run.
+/// The root signature, the pipelines and the heap, made once for the run and each kind of picture (linear HDR or not).
 struct Shared {
     root: ID3D12RootSignature,
     pipelines: Vec<ID3D12PipelineState>,
@@ -143,13 +158,20 @@ unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
 
-fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
-    static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
-    SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+/// `hdr`: for linear HDR pictures. Known to the compiler, not a flag: the shader took the PQ curve of every sample it
+/// read either way (1 ms of 2.6 for two generated 1080p frames on an RTX 3060 Ti).
+fn shared(device: &ID3D12Device, hdr: bool) -> Result<&'static Shared, String> {
+    static SHARED: [OnceLock<Result<Shared, String>>; 2] = [const { OnceLock::new() }; 2];
+    SHARED[usize::from(hdr)].get_or_init(|| Shared::new(device, hdr)).as_ref().map_err(Clone::clone)
+}
+
+/// Whether pictures of `format` are linear HDR ones.
+fn is_hdr(format: DXGI_FORMAT) -> bool {
+    read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT
 }
 
 impl Shared {
-    fn new(device: &ID3D12Device) -> Result<Shared, String> {
+    fn new(device: &ID3D12Device, hdr: bool) -> Result<Shared, String> {
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: count,
@@ -217,7 +239,7 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
+            let source = format!("#define PASS {pass}\n#define HDR {hdr}\n{}", source());
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
@@ -256,6 +278,8 @@ struct History {
     render: [u32; 2],
     vectors_scale: [f32; 2],
     valid: bool,
+    /// The set of [`Context::softened`] this frame's picture goes into.
+    turn: usize,
 }
 
 /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
@@ -263,10 +287,15 @@ pub(crate) struct Context {
     size: [u32; 2],
     format: DXGI_FORMAT,
     render: [u32; 2],
-    dilated: ID3D12Resource,
+    /// The last two frames', in turn as [`Context::softened`].
+    dilated: [ID3D12Resource; 2],
     keys: ID3D12Resource,
     levels: Vec<ID3D12Resource>,
     level_size: Vec<[u32; 2]>,
+    /// The generated frame before its last pass; alpha: at an edge of the motion.
+    rough: ID3D12Resource,
+    /// The last two pictures, at half and at an eighth of their size.
+    softened: [[ID3D12Resource; 2]; 2],
     history: Mutex<History>,
     /// The card memory it took, in bytes.
     pub(crate) memory: u64,
@@ -337,14 +366,28 @@ pub(crate) fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
+/// The format of [`Context::rough`]: one every card's shaders also read as storage.
+fn rough_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+    match read_format(format) {
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R10G10B10A2_UNORM => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        _ => DXGI_FORMAT_R8G8B8A8_UNORM,
+    }
+}
+
+/// The sizes of [`Context::softened`]: half the picture's, and an eighth.
+fn soft_size(size: [u32; 2], level: usize) -> [u32; 2] {
+    size.map(|s| s.div_ceil([2, 8][level]).max(1))
+}
+
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
         let host = crate::host::host().ok_or("no host device")?;
-        shared(&host.device)?;
+        shared(&host.device, is_hdr(format))?;
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
+        let dilated = || make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion");
+        let dilated = [dilated()?, dilated()?];
         let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
         let keys_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -370,7 +413,13 @@ impl Context {
             level_size.push(s);
         }
         let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
-        let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
+        let rough = make_resource(&texture_desc(size, rough_format(format), uav), state, "the frame before its last pass")?;
+        let soft = |l: usize| {
+            make_resource(&texture_desc(soft_size(size, l), DXGI_FORMAT_R10G10B10A2_UNORM, uav), HISTORY_REST, "a picture softened")
+        };
+        let softened = [[soft(0)?, soft(1)?], [soft(0)?, soft(1)?]];
+        let texels = u64::from(size[0]) * u64::from(size[1]);
+        let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 3 + elements * 4 + 4 * texels * 2 + 2 * texels;
         Ok(Context {
             size,
             format,
@@ -379,6 +428,8 @@ impl Context {
             keys,
             levels,
             level_size,
+            rough,
+            softened,
             history: Mutex::new(History {
                 picture,
                 depth: None,
@@ -386,6 +437,7 @@ impl Context {
                 render: [0, 0],
                 vectors_scale: [0.0, 0.0],
                 valid: false,
+                turn: 0,
             }),
             memory,
         })
@@ -396,7 +448,7 @@ impl Context {
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
-        let shared = shared(device)?;
+        let shared = shared(device, is_hdr(f.format))?;
         if f.size != self.size || f.format != self.format || f.render[0] > self.render[0] || f.render[1] > self.render[1] {
             return Err(format!(
                 "the frame ({}x{} format {}, render {}x{}) does not fit the context",
@@ -436,9 +488,6 @@ impl Context {
         let mut flags = switches();
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
-        }
-        if read_format(f.format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
-            flags |= F_HDR;
         }
         if show_b {
             flags |= F_SHOW_B;
@@ -486,6 +535,7 @@ impl Context {
             // SAFETY: a live resource.
             unsafe { r.GetDesc() }.Format
         };
+        let (before, now) = (&self.softened[history.turn ^ 1], &self.softened[history.turn]);
         let mut tables = Vec::with_capacity(count);
         for k in 0..count {
             let slot = (first + k as u32) % TABLES * TABLE;
@@ -496,7 +546,13 @@ impl Context {
             srv(f.vectors, format_of(f.vectors), cpu(3));
             srv(&depth_a, format_of(&depth_a), cpu(4));
             srv(&vectors_a, format_of(&vectors_a), cpu(5));
-            uav_tex(&self.dilated, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(6));
+            for (l, (before, now)) in before.iter().zip(now).enumerate() {
+                srv(before, DXGI_FORMAT_R10G10B10A2_UNORM, cpu(6 + 2 * l as u32));
+                srv(now, DXGI_FORMAT_R10G10B10A2_UNORM, cpu(7 + 2 * l as u32));
+                uav_tex(now, DXGI_FORMAT_R10G10B10A2_UNORM, cpu(SRVS + 11 + l as u32));
+            }
+            uav_tex(&self.dilated[history.turn], DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS));
+            uav_tex(&self.dilated[history.turn ^ 1], DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS + 13));
             let keys = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_UINT,
                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -509,11 +565,12 @@ impl Context {
                 },
             };
             // SAFETY: a live buffer and a slot of our heap.
-            unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(7)) };
+            unsafe { device.CreateUnorderedAccessView(&self.keys, None::<&ID3D12Resource>, Some(&keys), cpu(SRVS + 1)) };
             for (l, level) in self.levels.iter().enumerate() {
-                uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(8 + l as u32));
+                uav_tex(level, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu(SRVS + 2 + l as u32));
             }
-            uav_tex(&f.outputs[k], write_format(f.format), cpu(15));
+            uav_tex(&f.outputs[k], write_format(f.format), cpu(OUTPUT));
+            uav_tex(&self.rough, rough_format(f.format), cpu(OUTPUT + 1));
             tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
         }
 
@@ -536,12 +593,17 @@ impl Context {
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
                 list.ResourceBarrier(std::slice::from_ref(&all_uav));
+                #[cfg(test)]
+                replay::mark(list, pass);
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
-            if !show_b {
-                dispatch(PREP, tables[0], &base, f.render);
+            for (l, texture) in now.iter().enumerate() {
+                list.ResourceBarrier(&[transition(texture, HISTORY_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                dispatch(SOFT + l, tables[0], &base, soft_size(f.size, l));
+                list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, HISTORY_REST)]);
             }
+            dispatch(PREP, tables[0], &base, f.render);
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
@@ -558,8 +620,10 @@ impl Context {
                         dispatch(UP, table, &c, self.level_size[l]);
                     }
                     c.level = 0;
+                    dispatch(MARK, table, &c, f.render);
                 }
                 dispatch(RESOLVE, table, &c, f.size);
+                dispatch(FINISH, table, &c, f.size);
             }
             // This frame becomes the frame before.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
@@ -580,13 +644,14 @@ impl Context {
         history.render = f.render;
         history.vectors_scale = f.vectors_scale;
         history.valid = true;
+        history.turn ^= 1;
         Ok(())
     }
 }
 
 /// Whether [`interface`] can run: its shader compiled (the first call compiles it).
 pub(crate) fn interface_ready() -> bool {
-    crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
+    crate::host::host().is_some_and(|host| shared(&host.device, false).is_ok())
 }
 
 /// Records on `list` the title's interface put back over `outputs`, frames generated from its pictures without it:
@@ -604,7 +669,7 @@ pub(crate) fn interface(
 ) -> Result<(), String> {
     let host = crate::host::host().ok_or("no host device")?;
     let device = &host.device;
-    let shared = shared(device)?;
+    let shared = shared(device, is_hdr(format))?;
     // SAFETY: live resources.
     let (a, b) = unsafe { (picture.GetDesc(), hudless.GetDesc()) };
     if (a.Width, a.Height) != (b.Width, b.Height) || read_format(a.Format) != read_format(b.Format) {
@@ -616,11 +681,7 @@ pub(crate) fn interface(
     if outputs.is_empty() {
         return Ok(());
     }
-    let mut flags = 0;
-    if read_format(format) == DXGI_FORMAT_R16G16B16A16_FLOAT {
-        flags |= F_HDR;
-    }
-    let constants = Constants { osz: size, flags, ..Default::default() };
+    let constants = Constants { osz: size, ..Default::default() };
     // One table a frame: t0 the picture, t1 the one without the interface, u9 the frame; the pass reads no other.
     let first = shared.next.fetch_add(outputs.len() as u32, Relaxed);
     let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -644,7 +705,7 @@ pub(crate) fn interface(
         unsafe {
             device.CreateShaderResourceView(picture, Some(&srv), cpu(0));
             device.CreateShaderResourceView(hudless, Some(&srv), cpu(1));
-            device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(15));
+            device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&uav), cpu(OUTPUT));
         }
         tables.push(D3D12_GPU_DESCRIPTOR_HANDLE { ptr: shared.gpu + u64::from(slot * shared.step) });
     }
@@ -672,3 +733,7 @@ pub(crate) fn interface(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "mvfg/replay.rs"]
+mod replay;

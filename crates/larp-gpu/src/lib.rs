@@ -61,6 +61,7 @@ pub mod dlssfg;
 mod cardpace;
 mod framecamera;
 mod fgtimes;
+mod gameclock;
 /// NVIDIA Reflex 2 Frame Warp (`frame_warp`, `LARP_FRAME_WARP`), off by default.
 pub mod framewarp;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
@@ -112,6 +113,8 @@ mod mmcss;
 pub mod nvapi;
 mod indirect;
 pub mod list;
+mod live;
+mod fgdump;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 pub mod object;

@@ -18,6 +18,7 @@ public partial class App : Application
             var config = Config.Load();
             Log.Dir = config.LogDir;
             Game.Dir = config.LarpDir;
+            Game.HustlerDir = config.HustlerDir;
             var missing = Checks.Run(config).Where(c => c.Needed && !c.Ok).ToList();
             if (missing.Count > 0)
             {

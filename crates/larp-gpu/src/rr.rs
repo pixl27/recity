@@ -147,7 +147,7 @@ pub fn asked() -> bool {
 
 /// Asked, NGX has the feature, and it was not given up.
 pub(crate) fn ready() -> bool {
-    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+    asked() && crate::live::rr() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
 }
 
 /// The start's line: on or off, and why.
@@ -238,6 +238,9 @@ enum NotF {
 /// `LARP_RR_PRESET`'s preset for the feature (read once): F by default, E
 /// with an NVIDIA driver below 580.00 or an `nvngx_dlssd.dll` below 310.9.
 pub(crate) fn preset() -> u32 {
+    if let Some(live) = crate::live::rr_preset() {
+        return live;
+    }
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| {
         let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();

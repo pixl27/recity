@@ -297,6 +297,7 @@
               <Border Style="{StaticResource CardBox}" Tag="Performance">
                 <StackPanel>
                   <TextBlock Text="Performance" Style="{StaticResource CardTitle}"/>
+                  <Grid x:Name="RowEngine" Margin="0,0,0,14"/>
                   <Grid x:Name="RowFps" Margin="0,0,0,14"/>
                   <Grid x:Name="RowFg" Margin="0,0,0,14"/>
                   <Grid x:Name="RowTimes" Margin="0,0,0,14"/>
@@ -315,6 +316,8 @@
                   <Grid x:Name="RowRes" Margin="0,0,0,14"/>
                   <Grid x:Name="RowUpscaler" Margin="0,0,0,14"/>
                   <Grid x:Name="RowMode" Margin="0,0,0,14"/>
+                  <Grid x:Name="RowRr" Margin="0,0,0,14"/>
+                  <Grid x:Name="RowBlur" Margin="0,0,0,14"/>
                   <Grid x:Name="RowSharp" Margin="0,0,0,14"/>
                   <Grid x:Name="RowTextures" Margin="0,0,0,14"/>
                   <Grid x:Name="RowVignette"/>

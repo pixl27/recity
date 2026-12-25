@@ -83,12 +83,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+    D3D12_COMMAND_LIST_TYPE, D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC,
+    D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12CommandQueue, ID3D12Fence,
     ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
@@ -109,11 +110,34 @@ const MOST_GENERATED: u32 = 5;
 const INPUT_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
 /// The state our pictures (the kept frame and the generated ones) are in
-/// between the lists that use them: the two they are shown from, a copy
-/// where a picture has the window's size and nothing lies over it, a draw
-/// where not.
-const PICTURE_REST: D3D12_RESOURCE_STATES =
-    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
+/// between the lists that use them: the one every queue takes a texture in,
+/// the graphics, the compute ([`Presenting::run_compute`]) and the present
+/// queue, whose lists read them from it without a transition, by a copy or a
+/// draw.
+const PICTURE_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_COMMON;
+
+/// `LARP_FG_ASYNC=1`: larp's own generation ([`crate::mvfg`]) runs on a compute
+/// queue of its own, beside the title's next frame, instead of on the
+/// graphics queue ahead of it. Off: on an RTX 3060 Ti at 3x it gave 1 % more
+/// title frames standing (25.1 to 26.3 against 24.9 to 26.0) and took 2.5 %
+/// of them driving (23.1 against 23.7), 25/12.
+static ON_COMPUTE: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn on_compute() -> bool {
+    match ON_COMPUTE.load(Relaxed) {
+        u32::MAX => {
+            let on = std::env::var("LARP_FG_ASYNC").is_ok_and(|v| v.trim() == "1");
+            ON_COMPUTE.store(u32::from(on), Relaxed);
+            on
+        }
+        on => on != 0,
+    }
+}
+
+/// For `crate::live`.
+pub(crate) fn live_compute(on: bool) {
+    ON_COMPUTE.store(u32::from(on), Relaxed);
+}
 
 /// The state our copies of the planes over the picture are in between the
 /// lists that use them: the one they are drawn from.
@@ -294,9 +318,8 @@ pub fn ask(count: u32) -> u32 {
         if !AUTO_ASKED.swap(true, Relaxed) {
             ASKED.store(AUTO_FEW, Relaxed);
             AUTO_STREAK.store(0, Relaxed);
-            let (slow, fast) = auto_bounds();
             tracing::info!(
-                "frame generation: auto, {}x while the title makes more than {fast} frames a second, {}x below {slow}",
+                "frame generation: auto, {}x or {}x by the title's rate (LARP_FG_AUTO_FPS)",
                 AUTO_FEW + 1,
                 AUTO_MANY + 1
             );
@@ -316,15 +339,21 @@ const AUTO_MANY: u32 = 3;
 /// [`AUTO_MANY`] pictures, above `fast` [`AUTO_FEW`]; between, the count
 /// stays. 20 and 24.5 unless `LARP_FG_AUTO_FPS=<slow>,<fast>` says (21 and 23
 /// before 24/12: the player's sessions of 22-23/12 changed 27 to 141 times,
-/// often back within ten seconds).
+/// often back within ten seconds). The layer's own generator makes a third
+/// picture for 0.75 ms of the card where the others take over a millisecond
+/// (runs co1/co2 of 24/12): there 23.5 and 26, so that a screen of 100 Hz
+/// gets close to a new picture at each of its turns up to 26 title frames.
 fn auto_bounds() -> (f64, f64) {
-    static BOUNDS: OnceLock<(f64, f64)> = OnceLock::new();
-    *BOUNDS.get_or_init(|| auto_bounds_from(std::env::var("LARP_FG_AUTO_FPS").ok().as_deref()))
+    static BOUNDS: OnceLock<[(f64, f64); 2]> = OnceLock::new();
+    let bounds = BOUNDS.get_or_init(|| {
+        let text = std::env::var("LARP_FG_AUTO_FPS").ok();
+        [(20.0, 24.5), (23.5, 26.0)].map(|default| auto_bounds_from(text.as_deref(), default))
+    });
+    bounds[usize::from(chosen() == Generator::Mvfg)]
 }
 
-fn auto_bounds_from(text: Option<&str>) -> (f64, f64) {
-    const DEFAULT: (f64, f64) = (20.0, 24.5);
-    let Some(text) = text else { return DEFAULT };
+fn auto_bounds_from(text: Option<&str>, default: (f64, f64)) -> (f64, f64) {
+    let Some(text) = text else { return default };
     let mut parts = text.split(',').map(|p| p.trim().parse::<f64>().ok());
     match (parts.next().flatten(), parts.next().flatten(), parts.next()) {
         (Some(slow), Some(fast), None) if (5.0..=120.0).contains(&slow) && (slow..=120.0).contains(&fast) => {
@@ -333,9 +362,11 @@ fn auto_bounds_from(text: Option<&str>) -> (f64, f64) {
         _ => {
             tracing::warn!(
                 text,
-                "LARP_FG_AUTO_FPS: not <slow>,<fast> frames a second (5 to 120, the slower first); 20,24.5 kept"
+                "LARP_FG_AUTO_FPS: not <slow>,<fast> frames a second (5 to 120, the slower first); {},{} kept",
+                default.0,
+                default.1
             );
-            DEFAULT
+            default
         }
     }
 }
@@ -1415,6 +1446,36 @@ fn pace(
     if now >= at { Pace::Show(next) } else { Pace::Wait((at - now).min(POLL)) }
 }
 
+/// [`pace`] by the game's clock (`crate::gameclock`): picture `next` is to
+/// be in the window at `due`, and is sent `lead` ahead; `base` when the
+/// frame's first was seen there; none of the others goes before that, nor any
+/// within half a step of the one before.
+#[allow(clippy::too_many_arguments)]
+fn pace_clock(
+    next: u32,
+    each: u32,
+    due: Instant,
+    base: Option<Instant>,
+    last: Option<Instant>,
+    step: Duration,
+    lead: Duration,
+    behind: bool,
+    now: Instant,
+) -> Pace {
+    if next > 0 {
+        if behind {
+            return Pace::CatchUp(each.saturating_sub(next));
+        }
+        if base.is_none() {
+            return Pace::Wait(POLL);
+        }
+    }
+    let after = if next == 1 { base.max(last) } else { last };
+    let at = due.checked_sub(lead.min(step / 2)).unwrap_or(due);
+    let at = after.map_or(at, |after| at.max(after + step / 2));
+    if now >= at { Pace::Show(next) } else { Pace::Wait(at - now) }
+}
+
 /// How long a picture takes from being sent to being in the window,
 /// smoothed: three quarters of the one before and a quarter of the last
 /// (at most 20 ms).
@@ -1914,13 +1975,14 @@ mod even_tests {
 
     #[test]
     fn auto_bounds_are_the_slower_rate_then_the_faster() {
-        assert_eq!(auto_bounds_from(None), (20.0, 24.5));
-        assert_eq!(auto_bounds_from(Some("20, 24")), (20.0, 24.0));
-        assert_eq!(auto_bounds_from(Some("22,22")), (22.0, 22.0));
-        assert_eq!(auto_bounds_from(Some("24,20")), (20.0, 24.5));
-        assert_eq!(auto_bounds_from(Some("x")), (20.0, 24.5));
-        assert_eq!(auto_bounds_from(Some("20,22,24")), (20.0, 24.5));
-        assert_eq!(auto_bounds_from(Some("2,22")), (20.0, 24.5));
+        let default = (23.5, 26.0);
+        assert_eq!(auto_bounds_from(None, default), default);
+        assert_eq!(auto_bounds_from(Some("20, 24"), default), (20.0, 24.0));
+        assert_eq!(auto_bounds_from(Some("22,22"), default), (22.0, 22.0));
+        assert_eq!(auto_bounds_from(Some("24,20"), default), default);
+        assert_eq!(auto_bounds_from(Some("x"), default), default);
+        assert_eq!(auto_bounds_from(Some("20,22,24"), default), default);
+        assert_eq!(auto_bounds_from(Some("2,22"), default), default);
     }
 
     #[test]
@@ -2023,6 +2085,22 @@ mod pace_tests {
     }
 
     #[test]
+    fn by_the_games_clock_each_picture_goes_a_lead_ahead_of_its_moment() {
+        use super::pace_clock;
+        let t = Instant::now();
+        let (step, lead) = (ms(12), ms(3));
+        // The first waits for its moment, made or not, and not for the card.
+        assert_eq!(pace_clock(0, 2, t + ms(20), None, None, step, lead, false, t), Pace::Wait(ms(17)));
+        assert_eq!(pace_clock(0, 2, t + ms(20), None, None, step, lead, false, t + ms(17)), Pace::Show(0));
+        // The second not before the first is in the window, and half a step behind it when that was late.
+        assert_eq!(pace_clock(1, 2, t + ms(32), None, Some(t + ms(17)), step, lead, false, t + ms(29)), Pace::Wait(POLL));
+        assert_eq!(pace_clock(1, 2, t + ms(32), Some(t + ms(20)), Some(t + ms(17)), step, lead, false, t + ms(29)), Pace::Show(1));
+        assert_eq!(pace_clock(1, 2, t + ms(32), Some(t + ms(27)), Some(t + ms(17)), step, lead, false, t + ms(29)), Pace::Wait(ms(4)));
+        // Late, the title's own goes at once.
+        assert_eq!(pace_clock(1, 2, t + ms(32), Some(t + ms(20)), Some(t + ms(17)), step, lead, true, t + ms(21)), Pace::CatchUp(1));
+    }
+
+    #[test]
     fn the_card_interval_moves_a_quarter_of_the_way_and_stays_bounded() {
         assert_eq!(smoothed(ms(40), ms(48)), ms(42));
         assert_eq!(smoothed(ms(40), ms(1000)), ms(70));
@@ -2061,6 +2139,17 @@ struct Presenting {
     /// Per set, the present line's value behind the last show that read it:
     /// the graphics queue waits for it before it writes that set again.
     released: [u64; 2],
+    /// The compute queue the generation runs on ([`Presenting::run_compute`]),
+    /// made at its first; none where it could not be made.
+    compute: Option<Option<ID3D12CommandQueue>>,
+    compute_lists: Vec<ShowList>,
+    /// Our fence's value behind the last list there, until the graphics
+    /// queue was told to go behind it ([`Presenting::behind_compute`]).
+    computing: u64,
+    /// Per set, copies of its frame's depth and motion vectors for that
+    /// queue, and what they were made like: the title's next frame writes
+    /// ours again while the generation still reads them.
+    compute_inputs: [Option<([ID3D12Resource; 2], [(u64, u32, i32); 2])>; 2],
     /// Per set, Frame Warp's copy of its frame's depth, and what it was made
     /// like ([`Presenting::warp_depth_for`]).
     warp_depth: [Option<(ID3D12Resource, (u64, u32, i32))>; 2],
@@ -2097,9 +2186,13 @@ struct Presenting {
     anew: bool,
     /// The time between the title's last two presents.
     step: Duration,
+    /// The game's time of the frame being presented.
+    tick: Option<Instant>,
     failures: u32,
     /// Even pacing: the picture in the swap chain's buffer, to present.
     staged: Option<Staged>,
+    /// The game's clock, which the pictures follow (`crate::gameclock`).
+    clock: crate::gameclock::Clock,
 }
 
 /// A list of ours that shows a picture from the present queue, and the
@@ -2113,10 +2206,15 @@ struct ShowList {
 
 /// A closed direct list of ours and its allocator.
 fn own_list(host: &Host) -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+    list_of(host, D3D12_COMMAND_LIST_TYPE_DIRECT)
+}
+
+/// A closed list of `kind` of ours and its allocator.
+fn list_of(host: &Host, kind: D3D12_COMMAND_LIST_TYPE) -> windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation.
     unsafe {
-        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
         list.Close()?;
         Ok((allocator, list))
     }
@@ -2136,6 +2234,10 @@ struct Frame {
     aim: Option<Arc<crate::framewarp::FrameAim>>,
     /// Its number for `crate::fgtimes` (0: not timed).
     times: u64,
+    /// The game's time it shows (`crate::reflex::take_presented_tick`), and
+    /// when the pacer found its pictures made (`crate::gameclock`).
+    tick: Option<Instant>,
+    made_at: Option<Instant>,
 }
 
 /// The frame the pacer shows: the next of its pictures to show, the
@@ -2146,11 +2248,16 @@ struct Current {
     next: u32,
     first: Option<(ID3D12Fence, u64)>,
     base: Option<Instant>,
+    /// When its pictures are due by the game's clock, and whether what it
+    /// needed of the delay was counted.
+    due: Option<crate::gameclock::Due>,
+    needed: bool,
 }
 
 impl Current {
-    fn of(frame: Frame) -> Current {
-        Current { frame, next: 0, first: None, base: None }
+    fn of(frame: Frame, clock: &mut crate::gameclock::Clock) -> Current {
+        let due = clock.take_up(frame.tick, frame.each);
+        Current { frame, next: 0, first: None, base: None, due, needed: false }
     }
 }
 
@@ -2166,6 +2273,13 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
 /// Told when [`Presenting::frames`] gains a frame.
 static WAITING: Condvar = Condvar::new();
+
+fn wake_pacer() {
+    match crate::gameclock::nap() {
+        Some(nap) => nap.wake(),
+        None => WAITING.notify_one(),
+    }
+}
 
 impl Presenting {
     fn new(
@@ -2190,6 +2304,10 @@ impl Presenting {
             pictures: [None, None],
             slot: 0,
             released: [0; 2],
+            compute: None,
+            compute_lists: Vec::new(),
+            computing: 0,
+            compute_inputs: [None, None],
             warp_depth: [None, None],
             feature: None,
             refused: None,
@@ -2206,8 +2324,10 @@ impl Presenting {
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
+            tick: None,
             failures: 0,
             staged: None,
+            clock: Default::default(),
         })
     }
 
@@ -2246,6 +2366,7 @@ impl Presenting {
         after: Option<u64>,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+        self.behind_compute(host);
         self.drop_retired();
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
@@ -2298,6 +2419,110 @@ impl Presenting {
                 false
             }
         }
+    }
+
+    /// What the graphics queue is sent from here on runs behind the last list
+    /// of [`Self::run_compute`], and so do our fence's signals from there: its
+    /// values only go up. (A frame later: that list has long run.)
+    fn behind_compute(&mut self, host: &Host) {
+        let last = std::mem::take(&mut self.computing);
+        // SAFETY: our fence.
+        if last != 0
+            && unsafe { self.fence.GetCompletedValue() } < last
+            && let Err(e) = host.wait_own(&self.fence, last)
+        {
+            tracing::warn!(error = %e, "frame generation: the graphics queue was not put behind the compute queue");
+        }
+    }
+
+    /// Whether [`Self::run_compute`] has a queue: made at the first question.
+    fn has_compute(&mut self, host: &Host) -> bool {
+        self.compute
+            .get_or_insert_with(|| {
+                let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COMPUTE, ..Default::default() };
+                // SAFETY: plain object creation.
+                match unsafe { host.device.CreateCommandQueue::<ID3D12CommandQueue>(&desc) } {
+                    Ok(queue) => {
+                        tracing::info!(
+                            "frame generation: on a compute queue of its own, beside the title's next frame \
+                             (LARP_FG_ASYNC=0: ahead of it)"
+                        );
+                        Some(queue)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "frame generation: no compute queue; it runs on the graphics queue");
+                        None
+                    }
+                }
+            })
+            .is_some()
+    }
+
+    /// As [`Self::run`], on the compute queue, behind everything our fence
+    /// was signalled for so far.
+    fn run_compute(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        let Some(queue) = self.compute.clone().flatten() else { return false };
+        // SAFETY: our fence.
+        let finished = unsafe { self.fence.GetCompletedValue() };
+        let index = match self.compute_lists.iter().position(|l| l.shown <= finished) {
+            Some(i) => i,
+            None => match list_of(host, D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+                Ok((allocator, list)) => {
+                    self.compute_lists.push(ShowList { allocator, list, shown: 0 });
+                    self.compute_lists.len() - 1
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "frame generation: no compute list");
+                    return false;
+                }
+            },
+        };
+        let own = &mut self.compute_lists[index];
+        // SAFETY: the list's last run has finished; `record` records into an
+        // open list, closed before it runs; our queue and fence.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                own.allocator.Reset()?;
+                own.list.Reset(&own.allocator, None)?;
+                record(&own.list);
+                own.list.Close()?;
+                queue.Wait(&self.fence, self.sent)?;
+                queue.ExecuteCommandLists(&[Some(own.list.cast()?)]);
+                queue.Signal(&self.fence, self.sent + 1)
+            })()
+        };
+        match ran {
+            Ok(()) => {
+                self.sent += 1;
+                own.shown = self.sent;
+                self.computing = self.sent;
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: a compute list of ours did not run");
+                false
+            }
+        }
+    }
+
+    /// The copies of a frame's depth and motion vectors `from` for set `set`
+    /// ([`Presenting::compute_inputs`]), at [`PICTURE_REST`]: those there if
+    /// they fit, else new ones.
+    fn compute_inputs_for(&mut self, set: usize, from: [&ID3D12Resource; 2]) -> Option<[ID3D12Resource; 2]> {
+        let [(depth, depth_key), (vectors, vectors_key)] = from.map(describe);
+        let keys = [depth_key, vectors_key];
+        if let Some((made, _)) = self.compute_inputs[set].as_ref().filter(|(_, made_for)| *made_for == keys) {
+            return Some(made.clone());
+        }
+        let like = |mut desc: D3D12_RESOURCE_DESC| {
+            desc.Alignment = 0;
+            texture(&desc, PICTURE_REST)
+        };
+        let made = [like(depth)?, like(vectors)?];
+        if let Some(old) = self.compute_inputs[set].replace((made.clone(), keys)) {
+            self.retire(Box::new(old));
+        }
+        Some(made)
     }
 
     /// Makes one of the features the world's first frame will ask for
@@ -2571,7 +2796,7 @@ impl Presenting {
     fn flush(&mut self, host: &Host) {
         self.finish_current(host);
         while let Some(frame) = self.frames.pop_front() {
-            self.current = Some(Current::of(frame));
+            self.current = Some(Current::of(frame, &mut self.clock));
             self.finish_current(host);
         }
         // The next gap between frames made is not one frame's.
@@ -2584,7 +2809,7 @@ impl Presenting {
         while self.current.as_ref().is_some_and(|c| c.frame.set == set) || self.frames.iter().any(|f| f.set == set) {
             if self.current.is_none() {
                 let Some(frame) = self.frames.pop_front() else { break };
-                self.current = Some(Current::of(frame));
+                self.current = Some(Current::of(frame, &mut self.clock));
             }
             self.finish_current(host);
         }
@@ -2625,6 +2850,8 @@ impl Presenting {
             each: 0,
             aim: None,
             times: 0,
+            tick: self.tick,
+            made_at: None,
         });
         self.slot ^= 1;
         true
@@ -2691,12 +2918,21 @@ impl Presenting {
         }
         if self.current.is_none() {
             let frame = self.frames.pop_front()?;
-            self.current = Some(Current::of(frame));
+            self.current = Some(Current::of(frame, &mut self.clock));
         }
         let now = Instant::now();
         // SAFETY: our fence.
         let made = unsafe { self.fence.GetCompletedValue() };
         let current = self.current.as_mut()?;
+        for frame in std::iter::once(&mut current.frame).chain(self.frames.iter_mut()) {
+            if made >= frame.made_by {
+                frame.made_at.get_or_insert(now);
+            }
+        }
+        if let (Some(due), Some(at), false) = (current.due, current.frame.made_at, current.needed) {
+            current.needed = true;
+            self.clock.made(due, at + self.lead.min(due.step / 2));
+        }
         // The first picture is in the window: the others go at their steps
         // from now, and the time between frames made is measured from it.
         if current.base.is_none()
@@ -2720,7 +2956,20 @@ impl Presenting {
         // in order; the screen spaces them.
         let holding = held_interval().is_some();
         let even = if self.own_queue { even() } else { None };
-        let decision = if holding {
+        let clocked = (crate::gameclock::on() && !holding && even.is_none())
+            .then(|| current.due.and_then(|due| Some((due.step, self.clock.at(due, current.next)?))))
+            .flatten();
+        let decision = if let Some((step, due)) = clocked {
+            // Late: the next frame's first picture is made and due before
+            // this one's next (each frame's are due before the next's).
+            let behind = self.frames.len() >= 2
+                || (now > due + step + step / 2 && self.frames.front().is_some_and(|f| made >= f.made_by));
+            let seen = current.frame.made_at.is_some() && self.probe.is_none();
+            match pace_clock(current.next, each, due, current.base, self.last_shown, step, self.lead, behind, now) {
+                Pace::Wait(wait) if !seen => Pace::Wait(wait.min(POLL)),
+                other => other,
+            }
+        } else if holding {
             Pace::Show(current.next)
         } else if even.is_some() {
             // SAFETY: the present line's fence.
@@ -2753,6 +3002,7 @@ impl Presenting {
                     Some((interval, _)) if k == 0 => (Sent::Present(Some(interval)), None),
                     Some(staged) => (Sent::Copy, Some(staged)),
                 };
+                crate::fgtimes::sent(times, k.min(each));
                 let first = self.show(host, &pictures, set, made_by, shown, send, aim.as_ref());
                 if let Some((fence, value)) = &first {
                     crate::fgtimes::watch(times, crate::fgtimes::What::Shown(k.min(each)), fence, *value);
@@ -3547,6 +3797,7 @@ pub(crate) fn present(
     // For `crate::fgtimes`: the title's present, and its frame's pads read.
     let title_at = Instant::now();
     let title_read = crate::reflex::take_presented_read();
+    let title_tick = crate::reflex::take_presented_tick();
     // The frame's colour without the interface: this present's texture joins the
     // ring of textures the title presents, and the first copy submitted for it
     // since its last present, if any, is it (`crate::hudless`). Consumed
@@ -3586,7 +3837,8 @@ pub(crate) fn present(
     }
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
-    log_pacing(p.card_interval, p.lead);
+    p.tick = title_tick;
+    log_pacing(p.card_interval, p.lead, p.clock.delay());
     if p.swap_chain != *swap_chain || p.own_queue != own_queue {
         // Another swap chain (the window it was made for went): what still
         // waits goes to the one it was made for first.
@@ -3637,7 +3889,7 @@ pub(crate) fn present(
         p.anew = true;
         p.earlier = None;
         if p.own_queue && p.queue_as_is(host, shown, over, size, format, each as usize) {
-            WAITING.notify_one();
+            wake_pacer();
             return true;
         }
         p.flush(host);
@@ -3745,6 +3997,7 @@ pub(crate) fn present(
     // On the present queue, the set's last show may still be to read it.
     // `crate::cardpace`: the card's mark once the title's work of this frame
     // has run, ahead of our list.
+    p.behind_compute(host);
     if crate::cardpace::on() && host.signal_own(&p.fence, p.sent + 1).is_ok() {
         p.sent += 1;
         crate::cardpace::title_done(&p.fence, p.sent);
@@ -3761,7 +4014,79 @@ pub(crate) fn present(
     } else {
         None
     };
-    let ran = p.run(host, CARD_KEPT, after, |list, zones| {
+    // Larp's own generation, beside the title's next frame: only the copies
+    // of what it reads are made on the graphics queue.
+    let beside = if generator == Generator::Mvfg
+        && on_compute()
+        && p.own_queue
+        && warp_depth.is_none()
+        && !crate::fgdump::wanted()
+        && p.has_compute(host)
+    {
+        p.compute_inputs_for(slot, [&inputs.copies.depth, &inputs.copies.vectors])
+    } else {
+        None
+    };
+    let ran = if let Some([depth, vectors]) = &beside {
+        let copied = p.run(host, CARD_KEPT, after, |list, _| {
+            copy_in(list, shown, over, &pictures, PICTURE_REST);
+            // SAFETY: an open list of ours; ours all, in their states of rest
+            // and left there.
+            unsafe {
+                let (from, to) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                let copies = &inputs.copies;
+                list.ResourceBarrier(&[
+                    transition(&copies.depth, INPUT_REST, from),
+                    transition(&copies.vectors, INPUT_REST, from),
+                    transition(depth, PICTURE_REST, to),
+                    transition(vectors, PICTURE_REST, to),
+                ]);
+                list.CopyResource(depth, &copies.depth);
+                list.CopyResource(vectors, &copies.vectors);
+                list.ResourceBarrier(&[
+                    transition(&copies.depth, from, INPUT_REST),
+                    transition(&copies.vectors, from, INPUT_REST),
+                    transition(depth, to, PICTURE_REST),
+                    transition(vectors, to, PICTURE_REST),
+                ]);
+            }
+        });
+        copied
+            && p.run_compute(host, |list| {
+                if feature.is_none() {
+                    made = Some(make_feature(list, wanted).map(Arc::new));
+                    feature = made.clone().flatten();
+                }
+                let Some(Of::Mvfg(context)) = feature.as_ref().map(|f| &f.of) else { return };
+                let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                let turn = |back: bool| {
+                    let ends = |r: &ID3D12Resource, used| {
+                        if back { transition(r, used, PICTURE_REST) } else { transition(r, PICTURE_REST, used) }
+                    };
+                    let mut all = vec![ends(&pictures.kept, read), ends(depth, read), ends(vectors, read)];
+                    all.extend(pictures.generated.iter().map(|g| ends(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)));
+                    // SAFETY: an open list of ours; ours all, in their states of rest.
+                    unsafe { list.ResourceBarrier(&all) };
+                };
+                turn(false);
+                let frame = crate::mvfg::Frame {
+                    depth,
+                    vectors,
+                    picture: &pictures.kept,
+                    outputs: &pictures.generated,
+                    size,
+                    format,
+                    render: inputs.vectors_size,
+                    vectors_scale: inputs.vectors_scale,
+                    planes: inputs.planes,
+                    depth_inverted: inputs.depth_inverted,
+                    reset,
+                };
+                failure = context.generate(list, &frame).err();
+                turn(true);
+            })
+    } else {
+        p.run(host, CARD_KEPT, after, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
@@ -3891,6 +4216,32 @@ pub(crate) fn present(
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
                 list.ResourceBarrier(&to_show);
+                if crate::fgdump::wanted() {
+                    let mut textures = vec![
+                        ("pic", &pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        ("dep", &inputs.copies.depth, INPUT_REST),
+                        ("mv", &inputs.copies.vectors, INPUT_REST),
+                    ];
+                    let names = ["g1", "g2", "g3", "g4", "g5"];
+                    textures.extend(pictures.generated.iter().zip(names).map(|(g, name)| (name, g, PICTURE_REST)));
+                    let text = format!(
+                        "generator={}\neach={each}\nrender={} {}\nvectors_size={} {}\nvectors_scale={} {}\njitter={} {}\n\
+                         planes={} {}\ndepth_inverted={}\nreset={reset}\nframe_ms={frame_ms}\n",
+                        generator.name(),
+                        inputs.render[0],
+                        inputs.render[1],
+                        inputs.vectors_size[0],
+                        inputs.vectors_size[1],
+                        inputs.vectors_scale[0],
+                        inputs.vectors_scale[1],
+                        inputs.jitter[0],
+                        inputs.jitter[1],
+                        inputs.planes[0],
+                        inputs.planes[1],
+                        inputs.depth_inverted,
+                    );
+                    crate::fgdump::frame(list, text, &textures);
+                }
                 if let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
                         hudless,
@@ -3901,9 +4252,10 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
-    });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+        })
+    };
+    // What the lists name, until they have run.
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), beside)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -3975,7 +4327,7 @@ pub(crate) fn present(
         generated,
         over.len(),
     );
-    let times = crate::fgtimes::frame(title_at, title_read, generated);
+    let times = crate::fgtimes::frame(title_at, title_read, title_tick, generated);
     crate::fgtimes::watch(times, crate::fgtimes::What::Made, &p.fence, made_by);
     p.frames.push_back(Frame {
         pictures,
@@ -3984,10 +4336,12 @@ pub(crate) fn present(
         each: generated,
         aim,
         times,
+        tick: title_tick,
+        made_at: None,
     });
     p.slot ^= 1;
     drop(presenting);
-    WAITING.notify_one();
+    wake_pacer();
     true
 }
 
@@ -4028,7 +4382,7 @@ pub(crate) fn flip_for_test() {
 /// pictures shown late and generated ones let go, the frames presented as
 /// they are, the card's smoothed time between frames and how far ahead of
 /// their steps the pictures after a frame's first are sent.
-fn log_pacing(card_interval: Duration, lead: Duration) {
+fn log_pacing(card_interval: Duration, lead: Duration, delay: Duration) {
     static LAST: Mutex<Option<(Instant, [u64; 5])>> = Mutex::new(None);
     let counts = [
         TITLE_FRAMES.load(Relaxed),
@@ -4076,6 +4430,7 @@ fn log_pacing(card_interval: Duration, lead: Duration) {
             aside = d[4],
             card_interval_ms = format_args!("{:.1}", card_interval.as_secs_f64() * 1000.0),
             lead_ms = format_args!("{:.1}", lead.as_secs_f64() * 1000.0),
+            clock_delay_ms = format_args!("{:.1}", delay.as_secs_f64() * 1000.0),
             "frame generation: pacing"
         );
     }
@@ -4134,7 +4489,17 @@ fn pacer() {
     let Some(host) = crate::host::host() else { return };
     let mut presenting = held(&PRESENTING);
     loop {
+        crate::gameclock::keep_priority();
         let next = presenting.as_mut().and_then(|p| p.pace_once(host));
+        if let Some(nap) = crate::gameclock::nap() {
+            if next.is_none_or(|wait| !wait.is_zero()) {
+                // (Woken in between: the event stays set until it sleeps.)
+                drop(presenting);
+                nap.sleep(next);
+                presenting = held(&PRESENTING);
+            }
+            continue;
+        }
         presenting = match next {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
             Some(wait) if wait.is_zero() => presenting,

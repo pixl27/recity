@@ -278,6 +278,17 @@ impl Staging {
     }
 }
 
+impl<B> Staging<B> {
+    /// Copies out of a piece cut from arena `arena` go with submission
+    /// `number`, and the piece is still cut from (`crate::heapfeed`'s
+    /// lanes): the arena waits for that submission too, and for the piece's
+    /// [`Staging::taken`].
+    pub(crate) fn sent(&mut self, arena: usize, number: u64) {
+        let usage = &mut self.arenas[arena].as_mut().unwrap().usage;
+        usage.sent_in = usage.sent_in.max(number);
+    }
+}
+
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
 /// its own of `len` bytes.
 pub(crate) struct Want {

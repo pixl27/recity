@@ -51,7 +51,12 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 135] = [
+const RUNTIME_ONLY: [&str; 146] = [
+    "LARP_FG_ASYNC",
+    "LARP_FG_CLOCK",
+    "LARP_FG_PACER_PRIORITY",
+    "LARP_FG_TIMES",
+    "LARP_FG_TIMES_FILE",
     "LARP_FIRST_PICTURE",
     "LARP_TEXTURES_TOGETHER",
     "LARP_UPSCALER_AHEAD",
@@ -128,6 +133,8 @@ const RUNTIME_ONLY: [&str; 135] = [
     "LARP_DLSS_COMPOSITION",
     // The preset taken while it rains (a feature remade, nothing of a pipeline).
     "LARP_DLSS_RAIN_PRESET",
+    // The preset itself (`crate::dlss`), the launcher's choice of the DLSS model since 25/12.
+    "LARP_DLSS_PRESET",
     // `LARP_ANISO` (`crate::aniso`): the anisotropy of the same heap
     // samplers, as far from a pipeline's description as their bias.
     "LARP_ANISO",
@@ -168,6 +175,11 @@ const RUNTIME_ONLY: [&str; 135] = [
     "LARP_FG_CARD_PACE",
     "LARP_FG_CARD_PACE_KICK",
     "LARP_FG_CARD_PACE_EASE",
+    // When the automatic multiplier changes (`crate::dlssfg`), the layer's own generator's
+    // rules (`crate::mvfg`) and the bench's file of live switches (`crate::live`).
+    "LARP_FG_AUTO_FPS",
+    "LARP_MVFG_OFF",
+    "LARP_LIVE_FILE",
     "LARP_FRAME_CAMERA",
     "LARP_PC_HEAPS",
     "LARP_SUBMIT_PRIORITY",
@@ -209,6 +221,8 @@ const RUNTIME_ONLY: [&str; 135] = [
     "LARP_TURN_LIMIT",
     // Where the card-side copies of small title buffers are placed and how
     // many threads make one at a time (`crate::copyslab`).
+    "LARP_COPY_PUMP",
+    "LARP_HEAP_LANES",
     "LARP_COPY_SLABS",
     "LARP_COPY_SLABS_MB",
     "LARP_ONE_MAKER",
@@ -1055,6 +1069,8 @@ mod tests {
             "LARP_RAIN_FIX",
             "LARP_DLSS_COMPOSITION",
             "LARP_DLSS_RAIN_PRESET",
+            "LARP_DLSS_PRESET",
+            "LARP_FG_AUTO_FPS",
             "LARP_GEOMETRY_CHUNK_MB",
             "LARP_BUFFER_SEQ_ISOLATE",
             "LARP_RT_TRANSIENT_POOL",

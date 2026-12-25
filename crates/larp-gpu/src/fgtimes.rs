@@ -60,8 +60,51 @@ struct Times {
     made: Option<Instant>,
     /// By picture: `0..each` generated, `each` the title's.
     shown: Vec<Option<Instant>>,
+    /// When the pacer sent each, and the frame's tick (for [`trace`]).
+    sent: Vec<Option<Instant>>,
+    tick: Option<Instant>,
     /// Its title's picture went by a catch-up (the next frame was there).
     late: bool,
+}
+
+/// `LARP_FG_TIMES_FILE=<path>`, with `LARP_FG_TIMES=1`: each frame's moments
+/// as they are, a line a frame: its number, how many generated, whether it was
+/// late, then microseconds since the first (-1: none) of its pads read, its
+/// present, its generation done, each picture shown, each sent, and its tick.
+fn trace(number: u64, t: &Times) {
+    use std::io::Write;
+    let Some((zero, file)) = trace_file() else { return };
+    let us = |at: Option<Instant>| at.map_or(-1, |at| at.saturating_duration_since(*zero).as_micros() as i64);
+    let mut line = format!("{number} {} {} {} {} {}", t.each, u8::from(t.late), us(t.read), us(Some(t.present)), us(t.made));
+    for &at in t.shown.iter().chain(&t.sent).chain([&t.tick]) {
+        line.push_str(&format!(" {}", us(at)));
+    }
+    let mut file = file.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = writeln!(file, "{line}");
+    if number % 64 == 0 {
+        let _ = file.flush();
+    }
+}
+
+fn trace_file() -> Option<&'static (Instant, Mutex<std::io::BufWriter<std::fs::File>>)> {
+    static FILE: OnceLock<Option<(Instant, Mutex<std::io::BufWriter<std::fs::File>>)>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let file = std::fs::File::create(std::env::var_os("LARP_FG_TIMES_FILE")?).ok()?;
+        Some((Instant::now(), Mutex::new(std::io::BufWriter::new(file))))
+    })
+    .as_ref()
+}
+
+/// The same file's lines of the ticks: `#`, then the moments the update
+/// thread came to the tick, had slept the driver's sleep and `LARP_TICK_DELAY`'s, and went on.
+pub(crate) fn tick(moments: [Instant; 4]) {
+    use std::io::Write;
+    if !on() {
+        return;
+    }
+    let Some((zero, file)) = trace_file() else { return };
+    let [a, b, c, d] = moments.map(|at| at.saturating_duration_since(*zero).as_micros());
+    let _ = writeln!(file.lock().unwrap_or_else(|e| e.into_inner()), "# {a} {b} {c} {d}");
 }
 
 /// The steps a line gives, in its order.
@@ -155,7 +198,7 @@ fn inbox() -> Option<&'static Inbox> {
 /// A new frame of the title's, presented at `present` (pads read at
 /// `read`), with `each` pictures generated before its own: its number, to
 /// give its moments under ([`watch`]); 0 while the times are not kept.
-pub(crate) fn frame(present: Instant, read: Option<Instant>, each: u32) -> u64 {
+pub(crate) fn frame(present: Instant, read: Option<Instant>, tick: Option<Instant>, each: u32) -> u64 {
     if !on() || inbox().is_none() {
         return 0;
     }
@@ -164,7 +207,7 @@ pub(crate) fn frame(present: Instant, read: Option<Instant>, each: u32) -> u64 {
     s.next += 1;
     s.frames.insert(
         number,
-        Times { read, present, each, made: None, shown: vec![None; each as usize + 1], late: false },
+        Times { read, present, each, made: None, shown: vec![None; each as usize + 1], sent: vec![None; each as usize + 1], tick, late: false },
     );
     number
 }
@@ -179,6 +222,16 @@ pub(crate) fn watch(frame: u64, what: What, fence: &ID3D12Fence, value: u64) {
     // SAFETY: our event.
     unsafe {
         let _ = SetEvent(inbox.wake);
+    }
+}
+
+/// The pacer sends frame `frame`'s picture `k` now.
+pub(crate) fn sent(frame: u64, k: u32) {
+    if frame == 0 {
+        return;
+    }
+    if let Some(slot) = state().frames.get_mut(&frame).and_then(|t| t.sent.get_mut(k as usize)) {
+        *slot = Some(Instant::now());
     }
 }
 
@@ -282,6 +335,7 @@ fn note(passed: &[(u64, What)], now: Instant) {
         };
         if title {
             let t = s.frames.remove(&frame).expect("found above");
+            trace(frame, &t);
             let last = s.last.filter(|(number, _, _)| *number + 1 == frame);
             count(&mut s.sums, &t, last.map(|(_, read, shown)| (read, shown)));
             if let Some(shown) = t.shown.last().copied().flatten() {
@@ -422,6 +476,8 @@ mod tests {
             each: 2,
             made: Some(t0 + ms(70)),
             shown: vec![Some(t0 + ms(72)), Some(t0 + ms(82)), Some(t0 + ms(93))],
+            sent: Vec::new(),
+            tick: None,
             late: false,
         };
         count(&mut sums, &t, Some((Some(t0), t0 + ms(62))));
@@ -449,6 +505,8 @@ mod tests {
             each: 2,
             made: Some(t0 + ms(70)),
             shown: vec![Some(t0 + ms(72)), None, Some(t0 + ms(92))],
+            sent: Vec::new(),
+            tick: None,
             late: true,
         };
         count(&mut sums, &t, Some((Some(t0), t0 + ms(62))));
@@ -466,6 +524,8 @@ mod tests {
             each: 1,
             made: Some(t0 + ms(40)),
             shown: vec![Some(t0 + ms(41)), Some(t0 + ms(60))],
+            sent: Vec::new(),
+            tick: None,
             late: false,
         };
         count(&mut sums, &t, None);

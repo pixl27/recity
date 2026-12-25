@@ -450,6 +450,7 @@ fn sleep_enabled() -> bool {
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
+    let entered = Instant::now();
     let frame = number();
     if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
@@ -465,9 +466,13 @@ pub fn tick_begin() {
         }
         slept(before.elapsed().as_micros() as u64);
     }
+    let slept = Instant::now();
     delay_tick();
+    let delayed = Instant::now();
     crate::cardpace::sleep();
     TICK.store(frame, Relaxed);
+    ticked(frame, entered);
+    crate::fgtimes::tick([entered, slept, delayed, Instant::now()]);
     stamp(frame, Leg::Tick);
     if tick_waits_wanted() {
         TICK_WAITS.with_borrow_mut(Vec::clear);
@@ -914,6 +919,27 @@ fn delay_tick() {
     }
 }
 
+/// The last ticks' frames and the game's time of each, and that of the
+/// ticked frame whose present began last, for `crate::gameclock`; taken
+/// once. The title reads its clock as its update thread comes to the tick,
+/// before the sleeps [`tick_begin`] adds: over 300 frames its steps
+/// (`GET_FRAME_TIME`) differed from those between these moments by 0.4 ms,
+/// and by 2.4 ms from those between the ends of the sleeps (25/12).
+static TICKS: Mutex<VecDeque<(u64, Instant)>> = Mutex::new(VecDeque::new());
+static PRESENTED_TICK: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn ticked(frame: u64, clock: Instant) {
+    let mut ticks = TICKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if ticks.len() >= 16 {
+        ticks.pop_front();
+    }
+    ticks.push_back((frame, clock));
+}
+
+pub(crate) fn take_presented_tick() -> Option<Instant> {
+    PRESENTED_TICK.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
 /// The pads read (else the tick) of the ticked frame whose present began
 /// last, for `crate::fgtimes`; taken once.
 static PRESENTED_READ: Mutex<Option<Instant>> = Mutex::new(None);
@@ -1285,6 +1311,9 @@ pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let ((frame, ticked), submitted) = submitting().present_begun(number);
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
+    *PRESENTED_TICK.lock().unwrap_or_else(PoisonError::into_inner) = ticked
+        .then(|| TICKS.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|t| t.0 == frame).map(|t| t.1))
+        .flatten();
     if ticked {
         stamp(frame, Leg::Present);
     }

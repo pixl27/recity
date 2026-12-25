@@ -1105,6 +1105,9 @@ fn rain_preset() -> Option<u32> {
 /// The preset a feature is made with now: the rain preset while it rains
 /// at the camera, else NGX's.
 fn preset_now(ngx: &Ngx) -> u32 {
+    if let Some(live) = crate::live::sr_preset() {
+        return live;
+    }
     match rain_preset() {
         Some(rain) if WET.load(Relaxed) => rain,
         _ => ngx.preset,
@@ -2410,6 +2413,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
     let Some(ngx) = NGX.get() else { return FFX_ERROR };
+    crate::live::poll();
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
@@ -2601,6 +2605,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                             && render[1] <= f.render[1]
                             && (f.auto_exposure || !auto_exposure)
                             && f.rr_packed == Some(guides.packed)
+                            && f.preset == crate::rr::preset()
                     });
                     let mut refused = ctx.rr_refused.lock().unwrap_or_else(|e| e.into_inner());
                     if fits {
