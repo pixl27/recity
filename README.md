@@ -10,6 +10,9 @@ with a launcher that sets the game up, keeps track of your sessions and screensh
 
 ## Built for frame generation
 
+- **ReCity's own frame generator (MVFG)**, 2x to 4x on any DirectX 12 card: its pictures keep 75-99 % of the
+  game's detail when driving (XeSS-FG 53-79 %), no flickering shadow under the car, and 1.5 ms of card per game
+  picture at 3x (XeSS-FG 2.05 ms). Pictures are shown on the game's own clock.
 - **DLSS and XeSS frame generation on RTX 20/30 cards**, 2x to 4x, and FSR frame generation on any card.
   *Auto* picks 4x when the game drops under ~20 fps and 3x above ~24.5; switching between them caused no hitch
   that could be measured.
@@ -20,6 +23,27 @@ with a launcher that sets the game up, keeps track of your sessions and screensh
 - **Reflex 2 Frame Warp without edge artifacts.** The game renders a margin outside the screen, so turning shows
   real pixels at the edge instead of a smeared strip.
 - **Rain fix.** Rain actually falls, and DLSS no longer erases the streaks (preset M).
+
+## What's new in 2026.12.25
+
+Since v2026.12.24 (release [v2026.12.25](https://github.com/pixl27/recity/releases/tag/v2026.12.25)):
+
+- **Hustler as a second engine.** The launcher can start [Hustler](https://git.gtahub.st/pixl27/CoinTosser)
+  (CoinTosser's renderer written for the PC) instead of larp, with ReCity's frame generator, Reflex and pacing
+  ported into it and its stutter of every session fixed. Same route, no frame generation: about **29.5 game fps
+  driving against 22.5** for larp, and the world after 61-83 s instead of 123-160 s. On foot in the street
+  33-37 game fps, about 108 pictures a second with frame generation. Hustler is set up with its own `PLAY.cmd`
+  in `hustler\` next to the launcher (it makes its programs from your copy, about 20 minutes once).
+- **ReCity's own frame generator (MVFG)**, *larp* in the launcher: sharper when driving and the shadow under the
+  car no longer flickers (ground blocks in the wrong light 4.9 % → 0.3 %). Its pictures follow the game's own
+  clock: 89-93 % of them within 3 ms of the game's step instead of 64-72 %, for 4-6 ms more delay.
+- **Faster build** (profile-guided): 24.8 → 26.0 game fps standing and on foot (+4.6 %), driving level.
+- **DLSS model** in the launcher: *Sharp* (preset M, the default now), *Fast* (K) or Ray Reconstruction. On one
+  standing scene: RR 26.2, M 27.8, K 29.3 game fps. Driving, RR + XeSS-FG 23.3 → M + ReCity's generator 24.3 fps.
+- **Motion blur switch**: the game's blur is made for 25 fps and only smears the road with frame generation.
+- **120 fps cap and a 3500 MB streaming budget** offered in the launcher.
+
+Not checked yet: a long session with these settings.
 
 ## What's new in 2026.12.24
 
@@ -46,7 +70,7 @@ Every figure here was measured on one PC. Your results depend on your hardware.
 | GPU | NVIDIA RTX 3060 Ti (8 GB) |
 | RAM | 16 GB |
 | Display | 1080p, 100 Hz, VSync off |
-| Settings | DLSS Quality, XeSS frame generation (Auto), Reflex Boost, streaming memory 3000 MB |
+| Settings | DLSS Quality, XeSS frame generation (Auto), Reflex Boost, streaming memory 3000 MB; the rows of 25/12 with DLSS preset M, ReCity's generator and 3500 MB |
 
 | Measure | Result |
 |---|---|
@@ -55,9 +79,12 @@ Every figure here was measured on one PC. Your results depend on your hardware.
 | Controller to screen, median, XeSS 3x, walking | ~122 ms *Normal* → ~105 ms *Reduced* → ~97 ms *Minimal* (about 1 ms more per frame) |
 | Generated frame gaps within 3 ms of ideal (VSync off) | 84-87 % |
 | Camera lag when turning, with Frame Warp | about 47 % less, no measurable fps loss |
+| Game frame rate driving, no frame generation | larp ~22.5 fps, Hustler ~29.5 fps |
+| Hustler on foot in the street, ReCity's generator | 33-37 game fps, about 108 pictures shown per second |
 
 Frame generation makes the game smooth and responsive for its base frame rate, but that base is still the limit:
-on this hardware the game does not reach a native 30 fps.
+with larp the game does not reach a native 30 fps on this hardware; with Hustler it is close to it when driving
+and above it on foot.
 
 ## Download
 
@@ -102,7 +129,8 @@ Folders created next to the launcher: `data\` (saves, `settings.ini`), `cache\`,
 - The first start compiles shaders and takes a while.
 - Tuned and tested on NVIDIA; AMD is untested.
 - Frame Warp's margin assumes a 16:9 screen.
-- The frame-generation proxy (`dlssg_sm86`) and the weather mod are third-party.
+- The frame-generation proxy (`dlssg_sm86`) and the weather mod are third-party; StreetLaw is experimental.
+- Hustler is not in the zip: it is set up from its own repository, and its keys are its own (`bin\bindings.ini`).
 
 Feedback and logs are welcome, especially from other graphics cards.
 
@@ -123,5 +151,6 @@ ReCity is maintained by [pixl27](https://github.com/pixl27). It is a fork of
 [LarpCity](https://github.com/larpcity/larp) and carries code adapted from vodka (`skuza-oss/vodka`) and
 [larp-more-better](https://git.gtahub.st/larp-more-better/larp-more-better), both GPL-3.0-or-later; the commits that
 port their work name the version or the commit it comes from. LarpCity's own documentation, with its license
-notice, is in [docs/larpcity-README.md](docs/larpcity-README.md).
+notice, is in [docs/larpcity-README.md](docs/larpcity-README.md). The Hustler engine the launcher can start is
+CoinTosser's (GPL-3.0-or-later); ReCity's changes to it are in [pixl27/CoinTosser](https://git.gtahub.st/pixl27/CoinTosser).
 Licensed under GPL-3.0-or-later, see [LICENSE](LICENSE).
