@@ -24,6 +24,14 @@ with a launcher that sets the game up, keeps track of your sessions and screensh
   real pixels at the edge instead of a smeared strip.
 - **Rain fix.** Rain actually falls, and DLSS no longer erases the streaks (preset M).
 
+## What's new in 2026.12.25.2
+
+- **Hustler in the zip, and the default engine.** Its tools are in `hustler\bin` (built from
+  [CoinTosser's `main`](https://git.gtahub.st/pixl27/CoinTosser)). At the first Play the launcher prepares it from
+  your own copy of the game, once: the game's PC program, then its graphics programs (about 11 minutes on a
+  Ryzen 5 5500, progress in the status line). No `PLAY.cmd`, nothing to download: the Microsoft and NVIDIA files
+  come from the `larp\` folder. larp stays in *Settings › Engine*.
+
 ## What's new in 2026.12.25
 
 Since v2026.12.24 (release [v2026.12.25](https://github.com/pixl27/recity/releases/tag/v2026.12.25)):
@@ -130,7 +138,8 @@ Folders created next to the launcher: `data\` (saves, `settings.ini`), `cache\`,
 - Tuned and tested on NVIDIA; AMD is untested.
 - Frame Warp's margin assumes a 16:9 screen.
 - The frame-generation proxy (`dlssg_sm86`) and the weather mod are third-party; StreetLaw is experimental.
-- Hustler is not in the zip: it is set up from its own repository, and its keys are its own (`bin\bindings.ini`).
+- Hustler needs Microsoft's [Visual C++ runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe), and its keys are
+  its own (`hustler\bin\bindings.ini`, F10 › Controls in the game).
 
 Feedback and logs are welcome, especially from other graphics cards.
 

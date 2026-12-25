@@ -24,6 +24,8 @@ public partial class MainWindow : Window
     readonly DispatcherTimer tick = new() { Interval = TimeSpan.FromMilliseconds(500) };
     DateTime? runningSince;
     bool starting;
+    /// <summary>What Hustler's first preparing is doing, while it runs.</summary>
+    string? preparing;
     string lastLog = "";
 
     // The choices, as larp's settings file names them.
@@ -299,9 +301,11 @@ public partial class MainWindow : Window
         Row(RowEngine, "Engine", "What draws the game. Hustler, written for the PC, is faster: 29.5 game fps driving against 22.5 for larp, and the world in about 70 s instead of 140 (same route, RTX 3060 Ti, 25/12). larp stays as the other choice. Takes effect at the next start.",
             Seg(() => config.Engine, v => { config.Engine = v; config.Save(); Refresh(); }, null,
                 ("larp", "larp", true, "Every graphics call of the console translated for the PC"),
-                ("hustler", "Hustler", config.HustlerReady, config.HustlerReady
+                ("hustler", "Hustler", config.HustlerReady || HustlerSetup.CanSetup(config), config.HustlerReady
                     ? "CoinTosser's renderer written for the PC, with ReCity's frame generator, Reflex and pacing"
-                    : $"Needs Hustler set up with its PLAY.cmd in {config.HustlerDir} (bin\\hustler_vi.exe and bin\\render.pack), with ReCity's hustler_game.dll")));
+                    : HustlerSetup.CanSetup(config)
+                        ? "CoinTosser's renderer written for the PC. The first Play prepares it from your game folder: about 12 minutes, once"
+                        : $"Needs Hustler's files in {HustlerSetup.Bin(config)} (hustler.exe, shadermaker.exe, hustler_game.dll)")));
         Row(RowFps, "Frame rate limit", "What the game aims for. 120 lets it run as fast as the PC allows; 40 and 60 break the picture.",
             Seg(() => c.Fps, v => { c.Fps = v; Keep(); }, null, ("30", "30", true, ""),
                 ("40", "40", false, "Disabled: the game drops to about 23 fps and draws blocky shadows"),
@@ -642,9 +646,13 @@ public partial class MainWindow : Window
                 RestartPads();
                 ShowHome();
             }
+            else if (preparing is not null)
+            {
+                SetStatus("Preparing Hustler", preparing, "Warn");
+            }
             else if (starting)
             {
-                SetStatus("Starting…", "larp opens its window in a few seconds.", "Warn");
+                SetStatus("Starting…", "The game opens its window in a few seconds.", "Warn");
             }
             else if (!ready)
             {
@@ -654,7 +662,7 @@ public partial class MainWindow : Window
             {
                 SetStatus("Ready", LastPlayed(), "Good");
             }
-            PlayText.Text = starting ? "Starting…" : "Play";
+            PlayText.Text = preparing is not null ? "Preparing…" : starting ? "Starting…" : "Play";
             PlayIcon.Text = "\uF5B0";
             PlayButton.IsEnabled = ready && !starting;
             RunningButtons.Visibility = Visibility.Collapsed;
@@ -1159,6 +1167,18 @@ public partial class MainWindow : Window
             starting = true;
             Refresh();
             Write();
+            if (config.Engine == "hustler" && !config.HustlerReady && HustlerSetup.CanSetup(config))
+            {
+                // The first time, out of the player's own game: then the game starts as any other time.
+                preparing = "Getting ready…";
+                Refresh();
+                try
+                {
+                    await HustlerSetup.Run(config, s => Dispatcher.Invoke(() => { preparing = s; SetStatus("Preparing Hustler", s, "Warn"); }));
+                }
+                finally { preparing = null; }
+                Refresh();
+            }
             pads?.Dispose();
             pads = null;
             lastLog = Game.Start(config);

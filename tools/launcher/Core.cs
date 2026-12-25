@@ -11,6 +11,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace LarpLauncher;
 
@@ -122,7 +123,8 @@ public sealed class Config
     public string LarpExe => File.Exists(Path.Combine(LarpDir, Game.ExeName)) || !File.Exists(Path.Combine(LarpDir, "larp.exe"))
         ? Path.Combine(LarpDir, Game.ExeName) : Path.Combine(LarpDir, "larp.exe");
     [JsonIgnore] public string HustlerExe => Path.Combine(HustlerDir, "bin", "hustler_vi.exe");
-    [JsonIgnore] public bool HustlerReady => File.Exists(HustlerExe) && File.Exists(Path.Combine(HustlerDir, "bin", "render.pack"));
+    [JsonIgnore] public bool HustlerReady => File.Exists(HustlerExe) && File.Exists(Path.Combine(HustlerDir, "bin", "render.pack"))
+        && !File.Exists(Path.Combine(HustlerDir, "bin", "setup.txt"));
     [JsonIgnore] public bool Hustler => Engine == "hustler" && HustlerReady;
     public string GameExe => Path.Combine(GameDir, "game_scarlett_master.exe");
     public string SettingsFile => Path.Combine(DataDir, "7952987A", "settings.ini");
@@ -549,6 +551,107 @@ public static class FrameWarp
 }
 
 /// <summary>
+/// Prepares Hustler the first time it is played, the way its PLAY.cmd does, from the player's own game folder: the
+/// Microsoft and NVIDIA files copied from the larp folder (the same files, no download), the game's PC program
+/// (hustler.exe pc-program, under a second) and the graphics programs (shadermaker.exe make, about 11 minutes on a
+/// Ryzen 5 5500). bin\setup.txt stays while it works, so a half-made render.pack is never taken as ready; a closed
+/// launcher goes on from shadermaker's cache the next time.
+/// </summary>
+public static class HustlerSetup
+{
+    public static string Bin(Config c) => Path.Combine(c.HustlerDir, "bin");
+    public static string Marker(Config c) => Path.Combine(Bin(c), "setup.txt");
+
+    /// <summary>The files of the port that make the rest are there.</summary>
+    public static bool CanSetup(Config c) =>
+        new[] { "hustler.exe", "shadermaker.exe", "hustler_game.dll" }.All(f => File.Exists(Path.Combine(Bin(c), f)));
+
+    /// <summary>Microsoft's Visual C++ runtime, which Hustler's programs need.</summary>
+    public static string? MissingRuntime() =>
+        new[] { "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll" }
+            .FirstOrDefault(f => !File.Exists(Path.Combine(Environment.SystemDirectory, f)));
+
+    public static async Task Run(Config c, Action<string> status)
+    {
+        var bin = Bin(c);
+        if (MissingRuntime() is string dll)
+            throw new InvalidOperationException($"Microsoft's Visual C++ runtime is missing ({dll}): install https://aka.ms/vs/17/release/vc_redist.x64.exe, then press Play again");
+        if (!File.Exists(c.GameExe) || !File.Exists(Path.Combine(c.GameDir, "shaders.rpf")))
+            throw new InvalidOperationException($"no whole game in {c.GameDir} (game_scarlett_master.exe and shaders.rpf)");
+        File.WriteAllText(Marker(c), "Hustler is being prepared; this file goes when it is done.\n");
+        Directory.CreateDirectory(c.LogDir);
+        var log = Path.Combine(c.LogDir, "hustler-setup.log");
+        Log.Line($"hustler setup: {bin} from {c.GameDir}, output in {log}");
+
+        status("Copying the Microsoft and NVIDIA files");
+        Copy(Path.Combine(c.LarpDir, "D3D12", "D3D12Core.dll"), Path.Combine(bin, "D3D12", "D3D12Core.dll"), true);
+        Copy(Path.Combine(c.LarpDir, "nvngx_dlss.dll"), Path.Combine(bin, "dlss", "nvngx_dlss.dll"), false);
+        Copy(Path.Combine(c.LarpDir, "nvngx_dlssd.dll"), Path.Combine(bin, "dlss", "nvngx_dlssd.dll"), false);
+
+        status("Making the game's PC program");
+        await Tool(Path.Combine(bin, "hustler.exe"), $"pc-program \"{c.GameExe}\" \"{c.HustlerExe}\" d137", c.HustlerDir, log, _ => { });
+
+        status("Making the graphics programs, once: about 11 minutes");
+        var threads = Environment.GetEnvironmentVariable("SHADER_THREADS") is string t && int.TryParse(t, out var n) ? $" --threads {n}" : "";
+        await Tool(Path.Combine(bin, "shadermaker.exe"),
+            $"make \"{c.GameDir}\" \"{Path.Combine(bin, "render.pack")}\" --cache \"{Path.Combine(c.HustlerDir, "cache")}\"{threads}",
+            c.HustlerDir, log, line =>
+            {
+                // shadermaker's progress: "  992 of 25905 programs (3%), about 6 minutes left".
+                if (line.Contains(" programs (") && line.Contains('%'))
+                    status($"Making the graphics programs, once: {line.Trim()}");
+            });
+        File.Delete(Marker(c));
+        Log.Line("hustler setup: done");
+    }
+
+    static void Copy(string from, string to, bool needed)
+    {
+        if (File.Exists(to)) return;
+        if (!File.Exists(from))
+        {
+            if (needed) throw new InvalidOperationException($"{from} is missing: unpack the whole download again");
+            return;
+        }
+        Directory.CreateDirectory(Path.GetDirectoryName(to)!);
+        File.Copy(from, to);
+    }
+
+    static async Task Tool(string exe, string args, string dir, string log, Action<string> line)
+    {
+        var psi = new ProcessStartInfo(exe, args)
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = dir,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+        };
+        foreach (var key in psi.Environment.Keys.Where(k => k.StartsWith("LARP_", StringComparison.OrdinalIgnoreCase)).ToList())
+            psi.Environment.Remove(key);
+        using var w = new StreamWriter(log, append: true) { AutoFlush = true };
+        var gate = new object();
+        void Take(string? s)
+        {
+            if (s == null) return;
+            lock (gate) w.WriteLine(s);
+            line(s);
+        }
+        lock (gate) w.WriteLine($"> {Path.GetFileName(exe)} {args}");
+        using var p = Process.Start(psi) ?? throw new InvalidOperationException($"{exe} does not start");
+        p.OutputDataReceived += (_, e) => Take(e.Data);
+        p.ErrorDataReceived += (_, e) => Take(e.Data);
+        p.BeginOutputReadLine();
+        p.BeginErrorReadLine();
+        await p.WaitForExitAsync();
+        p.WaitForExit();
+        lock (gate) w.WriteLine($"< exit {p.ExitCode}");
+        if (p.ExitCode != 0)
+            throw new InvalidOperationException($"{Path.GetFileName(exe)} ended with code {p.ExitCode}: see {log}");
+    }
+}
+
+/// <summary>
 /// Frame generation's card pacing (larp's crates/larp-gpu/src/cardpace.rs): while frames are generated, the
 /// game's tick sleeps before reading the pads for as long as keeps about 12 ms ("12", Réduite) or 8 ms ("8",
 /// Minimale) of the game's work of a frame still queued on the card when the next frame begins, instead of up to a
@@ -840,7 +943,7 @@ public static class Checks
         {
             new("Game engine", File.Exists(c.LarpExe), c.LarpExe, !c.Hustler),
             new("Hustler", c.HustlerReady, c.HustlerExe, false,
-                $"set Hustler up with its PLAY.cmd in {c.HustlerDir}"),
+                HustlerSetup.CanSetup(c) ? "prepared at the first Play (about 12 minutes, once)" : $"missing the port's files in {HustlerSetup.Bin(c)}"),
             new("Game", File.Exists(c.GameExe), c.GameExe, true),
             new("Replacement shaders", Directory.Exists(replace), replace, true),
             new("Runtime D3D12", File.Exists(Path.Combine(c.LarpDir, "D3D12", "D3D12Core.dll")), Path.Combine(c.LarpDir, "D3D12"), true),
