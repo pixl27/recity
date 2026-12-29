@@ -24,6 +24,21 @@ with a launcher that sets the game up, keeps track of your sessions and screensh
   real pixels at the edge instead of a smeared strip.
 - **Rain fix.** Rain actually falls, and DLSS no longer erases the streaks (preset M).
 
+## What's new in 2026.12.29
+
+The release is now the build played here on 29/12, file for file:
+
+- **Hustler** `hustler_game.dll` de973b82, built from [CoinTosser's `main`](https://git.gtahub.st/pixl27/CoinTosser)
+  (c0ec2077): the fixes of 26-28/12 to ReCity's frame generator inside it (ghosting, blur, glass, the shadows round
+  the character and of the driven car) and chosen ideas of the Darner and Tequila forks, each behind a `LARP_...`
+  switch and credited in its commit. The launcher now gives Hustler larp's frame-generation proxy (`LARP_FG_PROXY`).
+- **Two new mods in `mods\`**: [Carnage](https://github.com/pixl27/Carnage) (finishers, dismemberment, blood,
+  slow motion; launcher card *Violence*) and [PaxPayne](https://github.com/pixl27/PaxPayne) (shoot dodges, bullet
+  time; settings in `PaxPayne.ini`). StreetLaw's help when you are attacked is on, as played here.
+- **Ray Reconstruction on** in the release's `launcher.json` (`LARP_RR=1`), as played here.
+
+Not checked on another PC; Carnage and PaxPayne not through whole story missions or long sessions yet.
+
 ## What's new in 2026.12.25.2
 
 - **Hustler in the zip, and the default engine.** Its tools are in `hustler\bin` (built from

@@ -294,6 +294,19 @@
                 </StackPanel>
               </Border>
 
+              <Border Style="{StaticResource CardBox}" Tag="Mods">
+                <StackPanel>
+                  <TextBlock Text="Violence" Style="{StaticResource CardTitle}"/>
+                  <Grid x:Name="RowCarnage" Margin="0,0,0,14"/>
+                  <Grid x:Name="RowCarnageGore" Margin="0,0,0,14"/>
+                  <Grid x:Name="RowCarnageFinish" Margin="0,0,0,14"/>
+                  <Grid x:Name="RowCarnageCamera" Margin="0,0,0,14"/>
+                  <Grid x:Name="RowCarnageKill" Margin="0,0,0,14"/>
+                  <Grid x:Name="RowCarnageDealt" Margin="0,0,0,14"/>
+                  <Grid x:Name="RowCarnageTaken"/>
+                </StackPanel>
+              </Border>
+
               <Border Style="{StaticResource CardBox}" Tag="Performance">
                 <StackPanel>
                   <TextBlock Text="Performance" Style="{StaticResource CardTitle}"/>

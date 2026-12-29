@@ -146,6 +146,8 @@ public partial class MainWindow : Window
         var s = At(StreetLaw.IniFile(config.LarpDir));
         if (b > a) a = b;
         if (s > a) a = s;
+        var g = At(Carnage.IniFile(config.LarpDir));
+        if (g > a) a = g;
         return e > a ? e : a;
     }
 
@@ -296,6 +298,46 @@ public partial class MainWindow : Window
             LawSwitch("incidents", true));
         LawParts();
         syncs.Add(LawParts);
+
+        // Carnage: the mod's switch, and its settings under it, greyed while it is off or not installed.
+        var gore = Carnage.Ready(config.LarpDir);
+        var goreParts = new List<UIElement>();
+        void GoreParts() { foreach (var p in goreParts) p.IsEnabled = Carnage.On(config.LarpDir); }
+        void SetGore(string key, string value)
+        {
+            Carnage.Set(config.LarpDir, key, value);
+            syncing = true;
+            try { foreach (var sync in syncs) sync(); }
+            finally { syncing = false; }
+        }
+        StackPanel GoreSeg(string key, bool number, params (string value, string text, bool on, string tip)[] choices)
+        {
+            var seg = Seg(() => number ? Carnage.Number(config.LarpDir, key) : Carnage.Get(config.LarpDir, key), v => SetGore(key, v), null, choices);
+            goreParts.Add(seg);
+            return seg;
+        }
+        var goreSwitch = Switch(() => Carnage.On(config.LarpDir), on => SetGore("enabled", on ? "1" : "0"));
+        goreSwitch.IsEnabled = gore;
+        if (!gore)
+        {
+            goreSwitch.ToolTip = $"Needs Carnage.dll and Carnage.ini in {StreetLaw.Dir(config.LarpDir)}";
+            ToolTipService.SetShowOnDisabled(goreSwitch, true);
+        }
+        Row(RowCarnage, "Carnage", "Dismemberment, blood, finishers and cinematic cameras. During story missions only the blood and the torn limbs stay. Takes effect at the next start.", goreSwitch);
+        Row(RowCarnageGore, "Dismemberment", "What weapons tear off. Realistic: big calibres and explosions. Extreme: heads and limbs go even with a pistol.",
+            GoreSeg("gore", false, ("off", "Off", true, ""), ("realistic", "Realistic", true, ""), ("strong", "Strong", true, ""), ("extreme", "Extreme", true, "")));
+        Row(RowCarnageFinish, "Finishers", "T or X key, or the pad's X button, in front of an enemy who is hurt, down or taken from behind; with a firearm, up to 9 m. Anyone: also someone in full health.",
+            GoreSeg("when", false, ("weak", "Weakened", true, ""), ("any", "Anyone", true, "")));
+        Row(RowCarnageCamera, "Finisher camera", "Close-ups, cuts and slow motion during a finisher.",
+            GoreSeg("cinematics", false, ("always", "Always", true, ""), ("sometimes", "Sometimes", true, "One time in two"), ("last", "Last", true, "The last enemy only"), ("off", "Off", true, "")));
+        Row(RowCarnageKill, "Kill camera", "The view goes for a moment to the one you just shot.",
+            GoreSeg("kill_cam", false, ("always", "Always", true, ""), ("sometimes", "Sometimes", true, "One in four, and the last"), ("last", "Last", true, "The last enemy only"), ("off", "Off", true, "")));
+        Row(RowCarnageDealt, "Damage dealt", "A bullet in the head always kills.",
+            GoreSeg("damage_dealt", true, ("1", "Game", true, ""), ("1.25", "+25 %", true, ""), ("1.5", "+50 %", true, ""), ("2", "x2", true, "")));
+        Row(RowCarnageTaken, "Damage taken", "From the enemies who fight you.",
+            GoreSeg("damage_taken", true, ("0.5", "Half", true, ""), ("1", "Game", true, ""), ("1.5", "+50 %", true, ""), ("2", "x2", true, "")));
+        GoreParts();
+        syncs.Add(GoreParts);
 
         // Performance
         Row(RowEngine, "Engine", "What draws the game. Hustler, written for the PC, is faster: 29.5 game fps driving against 22.5 for larp, and the world in about 70 s instead of 140 (same route, RTX 3060 Ti, 25/12). larp stays as the other choice. Takes effect at the next start.",

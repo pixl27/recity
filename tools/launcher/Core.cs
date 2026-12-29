@@ -508,6 +508,58 @@ public static class StreetLaw
 }
 
 /// <summary>
+/// Carnage (28/12): the violence mod (https://github.com/pixl27/Carnage), a DLL loaded from `&lt;root&gt;\mods` like
+/// StreetLaw. Its file Carnage.ini is read when the game starts; a line that is missing counts as the mod's own default.
+/// </summary>
+public static class Carnage
+{
+    public static string Dll(string larpDir) => Path.Combine(StreetLaw.Dir(larpDir), "Carnage.dll");
+    public static string IniFile(string larpDir) => Path.Combine(StreetLaw.Dir(larpDir), "Carnage.ini");
+    public static bool Ready(string larpDir) => File.Exists(Dll(larpDir)) && File.Exists(IniFile(larpDir));
+
+    /// <summary>The section and the mod's default of each key the launcher writes.</summary>
+    static readonly Dictionary<string, (string Section, string Default)> Keys = new()
+    {
+        ["enabled"] = ("general", "1"), ["gore"] = ("gore", "extreme"), ["finishers"] = ("finishers", "1"), ["when"] = ("finishers", "weak"),
+        ["cinematics"] = ("cinema", "always"), ["kill_cam"] = ("cinema", "last"), ["slow_motion"] = ("cinema", "1"),
+        ["damage_dealt"] = ("combat", "1.25"), ["damage_taken"] = ("combat", "1.0"),
+    };
+
+    public static string Get(string larpDir, string key)
+    {
+        if (!Ready(larpDir)) return "";
+        try
+        {
+            var v = Ini.Open(IniFile(larpDir)).Get(key).Trim().ToLowerInvariant();
+            return v.Length > 0 ? v : Keys[key].Default;
+        }
+        catch (Exception e) { Log.Line($"Carnage: {IniFile(larpDir)} not read: {e.Message}"); return ""; }
+    }
+
+    public static bool Flag(string larpDir, string key) => Get(larpDir, key) is not ("" or "0" or "off" or "false" or "no");
+    public static bool On(string larpDir) => Flag(larpDir, "enabled");
+
+    /// <summary>A number of the file as one of the launcher's choices, "" when it is none of them.</summary>
+    public static string Number(string larpDir, string key) =>
+        double.TryParse(Get(larpDir, key), NumberStyles.Float, CultureInfo.InvariantCulture, out var n)
+            ? n.ToString("0.##", CultureInfo.InvariantCulture) : "";
+
+    public static bool Set(string larpDir, string key, string value)
+    {
+        if (!Ready(larpDir)) return false;
+        try
+        {
+            var ini = Ini.Open(IniFile(larpDir));
+            ini.Set(key, value, Keys[key].Section);
+            ini.Save();
+            Log.Line($"Carnage: {key} = {value}");
+            return true;
+        }
+        catch (Exception e) { Log.Line($"Carnage: {key} not written: {e.Message}"); return false; }
+    }
+}
+
+/// <summary>
 /// NVIDIA Reflex 2 Frame Warp: larp turns each shown picture, the generated ones too, to the camera the right
 /// stick asks for at its show (NGX feature 15, nvngx_latewarp.dll beside larp.exe or in its dlss\ folder).
 /// "4" is the cap the player chose on 13/12: LARP_FRAME_WARP_MAX_DEG 15, about 4 degrees at most in third
@@ -1029,6 +1081,9 @@ public static class Game
             psi.Environment["LARP_MODS_DIR"] = StreetLaw.Dir(c.LarpDir);
             psi.Environment["LARP_CONSOLE"] = c.Console;
             psi.Environment["LARP_PC_DLSS"] = "1";
+            // DLSS and XeSS frame generation: Hustler takes the proxy (winmm.dll, dlssg_sm86\, dlssg_sm86.ini) from
+            // larp's folder, as the player's install does, unless launcher.json names another.
+            if (!extra.Any(e => e.Key == "LARP_FG_PROXY")) psi.Environment["LARP_FG_PROXY"] = c.LarpDir;
             if (c.StreamBudgetMb > 0) psi.Environment["LARP_STREAM_BUDGET_MB"] = c.StreamBudgetMb.ToString(CultureInfo.InvariantCulture);
             if (c.PerfPanel) psi.Environment["LARP_PERF_OVERLAY"] = "1";
             foreach (var w in CardPace.Switches(c.CardPace)) psi.Environment[w.Key] = w.Value;
