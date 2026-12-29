@@ -1,6 +1,6 @@
 # ReCity
 
-ReCity is a fork of [LarpCity (`larp`)](https://github.com/larpcity/larp) that runs your own copy of the
+ReCity is a fork of Larp that runs your own copy of the
 Xbox Series build of GTA VI on Windows. Its focus is **frame generation that feels right on a mid-range PC**:
 even frame pacing, lower latency and fewer artifacts, rather than a bigger number on the fps counter. It comes
 with a launcher that sets the game up, keeps track of your sessions and screenshots, and updates itself.
